@@ -1,0 +1,128 @@
+name: Build ABANTO-KERNEL v9.0
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: abanto-kernel-v9-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-package:
+    name: Build Universal Kernel & UEFI Image
+    runs-on: ubuntu-latest
+
+    env:
+      WORKSPACE_DIR: abanto-kernel-v9-workspace
+      CARGO_TERM_COLOR: always
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Rust nightly toolchain (bare-metal build-std)
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src, llvm-tools-preview
+          targets: x86_64-unknown-none, aarch64-unknown-none, riscv64gc-unknown-none-elf
+
+      - name: Cache Cargo registry and target directory
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ${{ env.WORKSPACE_DIR }}/target
+          key: ak9-cargo-${{ runner.os }}-${{ hashFiles('abanto-kernel-v9.py') }}
+          restore-keys: |
+            ak9-cargo-${{ runner.os }}-
+
+      - name: Generate ABANTO-KERNEL v9.0 workspace
+        run: python3 abanto-kernel-v9.py --output-dir "${{ env.WORKSPACE_DIR }}"
+
+      - name: Audit #![no_std], zero-heap, and zero-hardcoded-MMIO constraints
+        run: python3 "${{ env.WORKSPACE_DIR }}/tools/pack_image.py" --audit-only
+
+      - name: Build x86_64, ARM64, and RISC-V 64 crates
+        working-directory: ${{ env.WORKSPACE_DIR }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for arch in x86_64 aarch64 riscv64; do
+            echo "::group::Building ${arch}"
+            cargo build --release \
+              -Z build-std=core \
+              -Z build-std-features=compiler-builtins-mem \
+              --target "targets/${arch}-abanto.json" \
+              -p abanto-kernel \
+              -p abanto-os \
+              -p abanto-drivers \
+              -p asutra-gui
+            cp "target/${arch}-abanto/release/libabanto_kernel.a" "dist/abanto-kernel-${arch}.a"
+            cp "target/${arch}-abanto/release/libabanto_os.a" "dist/abanto-os-${arch}.a"
+            cp "target/${arch}-abanto/release/libabanto_drivers.a" "dist/abanto-drivers-${arch}.a"
+            cp "target/${arch}-abanto/release/libasutra_gui.a" "dist/asutra-gui-${arch}.a"
+            echo "::endgroup::"
+          done
+
+      - name: Pack abanto-kernel.akb and GPT/FAT32 UEFI image
+        run: python3 "${{ env.WORKSPACE_DIR }}/tools/pack_image.py" --out dist/abanto-v9-uefi.img
+
+      - name: Verify AKB9 64-byte polyglot header and GPT/FAT32 image
+        working-directory: ${{ env.WORKSPACE_DIR }}
+        run: |
+          python3 - <<'PY'
+          import pathlib, struct, zlib
+
+          akb_path = pathlib.Path("dist/abanto-kernel.akb")
+          img_path = pathlib.Path("dist/abanto-v9-uefi.img")
+          akb = akb_path.read_bytes()
+          img = img_path.read_bytes()
+
+          assert len(akb) > 64, "abanto-kernel.akb is unexpectedly small"
+          hdr = struct.unpack("<4sIIIQQQQII8s", akb[:64])
+          magic, major, flags, hdr_size, x86_off, arm_off, rv_off, reloc_base, payload_crc, reserved, sig = hdr
+
+          assert magic == b"AKB9", f"Invalid magic: {magic!r}"
+          assert major == 9, f"Unexpected version: {major}"
+          assert flags == 0x7, f"Expected all 3 ISA bits set, got {hex(flags)}"
+          assert hdr_size == 64, f"Expected 64-byte header, got {hdr_size}"
+          assert sig == b"ABANTO90", f"Unexpected signature: {sig!r}"
+          assert reserved == 0, f"Reserved field must be zero, got {reserved}"
+          computed_crc = zlib.crc32(akb[64:]) & 0xFFFFFFFF
+          assert computed_crc == payload_crc, f"CRC mismatch: {hex(computed_crc)} != {hex(payload_crc)}"
+
+          assert img[510:512] == b"\x55\xaa", "Missing protective MBR signature"
+          assert img[512:520] == b"EFI PART", "Missing GPT header signature"
+          assert img[64 * 512 + 82:64 * 512 + 90] == b"FAT32   ", "Missing FAT32 filesystem label"
+
+          print(f"Verified AKB9 ({len(akb)} bytes) and GPT/FAT32 image ({len(img)} bytes).")
+          print(f"ISA offsets -> x86_64: {x86_off}, aarch64: {arm_off}, riscv64: {rv_off}, CRC32: {hex(payload_crc)}")
+          PY
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: abanto-kernel-v9-dist
+          path: |
+            ${{ env.WORKSPACE_DIR }}/dist/abanto-kernel.akb
+            ${{ env.WORKSPACE_DIR }}/dist/abanto-v9-uefi.img
+            ${{ env.WORKSPACE_DIR }}/dist/*.a
+          if-no-files-found: error
+          retention-days: 30
