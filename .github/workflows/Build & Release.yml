@@ -31,46 +31,115 @@ jobs:
         with:
           components: rust-src, llvm-tools-preview
 
-      - name: 3. Install QEMU, OVMF, Limine & Image Tools
+      - name: 3. Install QEMU, OVMF UEFI Firmware & Disk Tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 qemu-system-arm qemu-system-misc ovmf mtools dosfstools gdisk socat imagemagick python3
+          sudo apt-get install -y qemu-system-x86 qemu-system-arm qemu-system-misc ovmf mtools dosfstools gdisk curl tar python3 socat imagemagick
 
       - name: 4. Generate AK v9.0 Workspace
         run: |
           python3 abanto-kernel-v9.py
 
-      - name: 4.5. Fetch Official Limine UEFI Bootloaders
-        run: |
-          mkdir -p "$WORKSPACE_DIR/efi/BOOT"
-          git clone --depth=1 --branch v8.x-binary https://github.com/limine-bootloader/limine.git limine-dist
-          cp limine-dist/BOOTX64.EFI "$WORKSPACE_DIR/efi/BOOT/"
-          cp limine-dist/BOOTAA64.EFI "$WORKSPACE_DIR/efi/BOOT/"
-          cp limine-dist/BOOTRISCV64.EFI "$WORKSPACE_DIR/efi/BOOT/"
-
-      - name: 5. Build Native Multi-ISA Binaries & UEFI Image
+      - name: 5. Build AKB9-IR Kernel, Synthesizing UEFI Loaders & Independent Modules
         run: |
           cd "$WORKSPACE_DIR" && chmod +x build.sh && ./build.sh
 
-      - name: 6. Verify ELF64 PIE Kernel & Standalone GUI
+      - name: 6. Verify Pure AKB9-IR (Zero Machine Code), UEFI Loaders & Independence
         run: |
           python3 -c '
+          import struct, zlib
           from pathlib import Path
-          akb = Path("abanto-kernel-v9-workspace/dist/abanto-kernel.akb").read_bytes()
-          gui = Path("abanto-kernel-v9-workspace/dist/asutra-gui.aui").read_bytes()
-          assert akb[:4] == b"\x7fELF" and b"AKB9" in akb, "Invalid AKB9 kernel!"
-          assert gui[:4] == b"\x7fELF", "Invalid GUI module!"
-          print(f"Verified AKB9 ({len(akb)}B) and ASUTRA-GUI ({len(gui)}B)")
+
+          ws = Path("abanto-kernel-v9-workspace")
+          dist = ws / "dist"
+
+          # 1. Verify NO split per-architecture files exist in dist/
+          split = [
+              p.name for p in dist.iterdir()
+              if any(tag in p.name for tag in ("-x86_64", "-aarch64", "-riscv64"))
+          ]
+          assert not split, f"ERROR: Split per-arch files found in dist/: {split}"
+
+          # 2. Verify dist/abanto-kernel.akb is PURE architecture-neutral AKB9-IR
+          #    (ZERO ELF headers, ZERO PE/COFF headers, ZERO pre-compiled machine code)
+          akb = (dist / "abanto-kernel.akb").read_bytes()
+          assert len(akb) >= 64, f"AKB9-IR too small ({len(akb)} bytes)"
+          assert b"\x7fELF" not in akb, "ERROR: Pre-compiled ELF found in abanto-kernel.akb!"
+          assert akb[:2] != b"MZ", "ERROR: PE/COFF binary found in abanto-kernel.akb!"
+          magic, ir_isa, ir_ver, _flags, hdr_sz, inst_cnt, inst_sz, ir_crc, _abi, prof_magic, _res = struct.unpack_from(
+              "<4sHHIIIIII8s24s", akb, 0
+          )
+          assert magic == b"AKB9", f"Bad AKB9-IR magic: {magic!r}"
+          assert ir_isa == 0x0000, f"Expected ir_isa=0x0000 (neutral), got {ir_isa:#x}"
+          assert ir_ver == 9 and hdr_sz == 64, f"Bad header ver={ir_ver} hdr_sz={hdr_sz}"
+          assert inst_cnt >= 12 and inst_sz == inst_cnt * 16 and 64 + inst_sz == len(akb)
+          assert (zlib.crc32(akb[64:]) & 0xFFFFFFFF) == ir_crc, "AKB9-IR CRC32 mismatch!"
+          assert prof_magic == b"AHWP9\x00\x00\x00", f"Bad profile_magic: {prof_magic!r}"
+          opcodes = {struct.unpack_from("<H", akb, 64 + i * 16)[0] for i in range(inst_cnt)}
+          for req_op in (0x0001, 0x0002, 0x0003, 0x0004, 0x0005, 0x0006, 0x0007, 0x0008, 0x0009, 0x000A, 0x000B, 0x00FF):
+              assert req_op in opcodes, f"Missing required AKB9-IR opcode {req_op:#06x}"
+          for leaked in (b"ASUTRA-GUI v9.0 Desktop", b"AK v9.0 Hardware Telemetry"):
+              assert leaked not in akb, f"GUI text leaked into AKB9-IR: {leaked!r}"
+          print(f"Verified abanto-kernel.akb (PURE AKB9-IR, {len(akb)}B, insts={inst_cnt}, crc={ir_crc:#010x}, ZERO machine code)")
+
+          # 3. Verify independent universal 3-ISA module containers (ALL 3 ET_DYN ELF64 PIE)
+          def verify_fat(path, expected_magic, require_elf=True, require_bytes=()):
+              assert path.exists(), f"ERROR: {path} not found!"
+              data = path.read_bytes()
+              magic, version, slice_count, hdr_size = struct.unpack_from("<4sIII", data, 0)
+              assert magic == expected_magic and version == 9 and slice_count == 3 and hdr_size == 128
+              total_size, hdr_crc, _flags = struct.unpack_from("<QII", data, 112)
+              assert total_size == len(data)
+              assert (zlib.crc32(data[:120]) & 0xFFFFFFFF) == hdr_crc
+              for i in range(3):
+                  isa_id, scrc, off, size, entry = struct.unpack_from("<IIQQQ", data, 16 + i * 32)
+                  assert off + size <= len(data) and size > 0
+                  sl = data[off:off + size]
+                  assert (zlib.crc32(sl) & 0xFFFFFFFF) == scrc
+                  if require_elf:
+                      assert sl[:4] == b"\x7fELF" and sl[4] == 2 and sl[5] == 1
+                      assert struct.unpack_from("<H", sl, 16)[0] == 3
+                      assert entry < size
+              for needle in require_bytes:
+                  assert needle in data, f"{path}: missing required string {needle!r}"
+              print(f"Verified {path.name} ({expected_magic.decode()} 3-ISA container, {len(data)} bytes)")
+
+          verify_fat(
+              dist / "asutra-gui.aui",
+              b"AUI9",
+              require_elf=True,
+              require_bytes=(
+                  b"AKB9-IR (ZERO PRE-COMPILED MACHINE CODE)",
+                  b"CODE SYNTHESIS: LIVE JIT/AOT EMITTED FOR",
+                  b"SYNTHESIZED BYTES:",
+                  b"NATIVE CACHE:",
+              ),
+          )
+          verify_fat(dist / "abanto-os.aos", b"AOS9", require_elf=True)
+          verify_fat(dist / "abanto-drivers.adm", b"ADM9", require_elf=True)
+
+          # 4. Verify all 3 pure #![no_std] synthesizing UEFI loaders
+          for efi_name in ("BOOTX64.EFI", "BOOTAA64.EFI", "BOOTRISCV64.EFI"):
+              efi_path = ws / "efi" / "BOOT" / efi_name
+              assert efi_path.exists(), f"ERROR: Missing UEFI loader {efi_path}"
+              efi_bytes = efi_path.read_bytes()
+              assert efi_bytes[:2] == b"MZ", f"ERROR: {efi_name} is not PE/COFF MZ!"
+              if efi_name == "BOOTRISCV64.EFI":
+                  pe_off = struct.unpack_from("<I", efi_bytes, 0x3C)[0]
+                  assert efi_bytes[pe_off:pe_off + 4] == b"PE\x00\x00"
+                  mach = struct.unpack_from("<H", efi_bytes, pe_off + 4)[0]
+                  assert mach == 0x5064, f"Expected RISC-V PE machine 0x5064, got {mach:#06x}"
+              print(f"Verified {efi_name} (PE/COFF MZ synthesizer loader, {len(efi_bytes)} bytes)")
           '
 
-      - name: 7. QEMU Bare-Metal UEFI Boot & Screenshot Capture
+      - name: 7. QEMU Bare-Metal UEFI Cold Boot & Framebuffer Verify
         run: |
           IMG_PATH="abanto-kernel-v9-workspace/dist/abanto-v9-uefi.img"
           qemu-system-x86_64 \
             -bios /usr/share/ovmf/OVMF.fd \
             -machine q35 -m 512M -smp 4 \
             -drive format=raw,file="$IMG_PATH" \
-            -usb -device qemu-xhci -device usb-kbd \
+            -usb -device qemu-xhci -device usb-kbd -device usb-mouse \
             -display none \
             -serial file:qemu_v9_boot.log \
             -monitor unix:qemu-mon.sock,server,nowait \
@@ -80,9 +149,13 @@ jobs:
           echo "screendump boot_screen.ppm" | socat - UNIX-CONNECT:qemu-mon.sock || true
           sleep 1
           kill -TERM $QEMU_PID 2>/dev/null || true
-          if [ -f "boot_screen.ppm" ]; then
-            convert boot_screen.ppm boot_screen.png || true
+          if [ -f boot_screen.ppm ]; then
+            (command -v magick >/dev/null 2>&1 && magick boot_screen.ppm boot_screen.png) || convert boot_screen.ppm boot_screen.png || true
           fi
+          echo "=== QEMU Serial Boot Log ==="
+          cat qemu_v9_boot.log || true
+          ls -lh boot_screen.ppm boot_screen.png || true
+          test -s boot_screen.png
 
       - name: 8. Upload Build Artifacts
         uses: actions/upload-artifact@v4
@@ -90,9 +163,15 @@ jobs:
           name: abanto-kernel-v9-artifacts
           path: |
             abanto-kernel-v9-workspace/dist/abanto-kernel.akb
+            abanto-kernel-v9-workspace/dist/abanto-os.aos
+            abanto-kernel-v9-workspace/dist/abanto-drivers.adm
             abanto-kernel-v9-workspace/dist/asutra-gui.aui
             abanto-kernel-v9-workspace/dist/abanto-v9-uefi.img
+            abanto-kernel-v9-workspace/efi/BOOT/BOOTX64.EFI
+            abanto-kernel-v9-workspace/efi/BOOT/BOOTAA64.EFI
+            abanto-kernel-v9-workspace/efi/BOOT/BOOTRISCV64.EFI
             boot_screen.png
+            boot_screen.ppm
             qemu_v9_boot.log
           if-no-files-found: warn
 
@@ -103,13 +182,18 @@ jobs:
           tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v9.0.0-build.{0}', github.run_number) }}
           name: "ABANTO-KERNEL v9.0 (AK v9.0) — ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('Build #{0}', github.run_number) }}"
           body: |
-            ### ABANTO-KERNEL v9.0 (AK v9.0) Bare-Metal Release
+            ### ABANTO-KERNEL v9.0 (AK v9.0) Bare-Metal AKB9-IR Release
             - **Zero Prior Knowledge & Auto-Discovery:** Dynamic ACPI/DTB/PCIe/USB enumeration with atomic `AHWP9` hardware profile persistence.
-            - **Multi-ISA Native Binaries:** `x86_64`, `ARM64 (aarch64)`, and `RISC-V 64` compiled in pure `#![no_std]` Rust with PIE + KASLR (`kaslr: yes`).
-            - **Strict Independence (`Kernel != OS != GUI`):** Includes standalone `abanto-kernel.akb`, `asutra-gui.aui`, and bootable GPT/FAT32 Limine image (`abanto-v9-uefi.img`).
+            - **Architecture-Neutral `AKB9-IR` Kernel:** `abanto-kernel.akb` contains zero pre-compiled machine code; native `x86_64`, `aarch64`, and `riscv64` machine code is synthesized live at boot by the pure `#![no_std]` UEFI bootstrapper (`BOOTX64.EFI`, `BOOTAA64.EFI`, `BOOTRISCV64.EFI`).
+            - **Strict Independence (`Kernel != OS != GUI`):** Includes standalone 3-ISA containers (`abanto-os.aos`, `abanto-drivers.adm`, `asutra-gui.aui`) and bootable GPT/FAT32 UEFI image (`abanto-v9-uefi.img`).
           files: |
             abanto-kernel-v9-workspace/dist/abanto-kernel.akb
+            abanto-kernel-v9-workspace/dist/abanto-os.aos
+            abanto-kernel-v9-workspace/dist/abanto-drivers.adm
             abanto-kernel-v9-workspace/dist/asutra-gui.aui
             abanto-kernel-v9-workspace/dist/abanto-v9-uefi.img
+            abanto-kernel-v9-workspace/efi/BOOT/BOOTX64.EFI
+            abanto-kernel-v9-workspace/efi/BOOT/BOOTAA64.EFI
+            abanto-kernel-v9-workspace/efi/BOOT/BOOTRISCV64.EFI
             boot_screen.png
             qemu_v9_boot.log
