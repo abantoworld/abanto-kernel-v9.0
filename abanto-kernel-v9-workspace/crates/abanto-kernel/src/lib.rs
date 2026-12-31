@@ -12,5 +12,6 @@ pub mod hal;
 pub mod hotplug;
 pub mod ipc;
 pub mod memory;
+pub mod module_loader;
 pub mod profile;
 pub mod scheduler;

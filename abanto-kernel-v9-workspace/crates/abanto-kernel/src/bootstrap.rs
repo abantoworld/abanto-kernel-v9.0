@@ -2,9 +2,12 @@
 //! Zero external crates, zero hardcoded MMIO/port addresses.
 //! Supports x86_64 (BIOS/UEFI), ARM64 (UEFI/DTB), and RISC-V 64 via Limine.
 
-use crate::{capability, discovery, hal, hotplug, ipc, memory, profile, scheduler};
+use crate::{capability, discovery, hal, hotplug, ipc, memory, module_loader, profile, scheduler};
 use abanto_abi::{
-    Akb9Header, BootHandoff, BootModule, FbInfo, IsaKind, MemRegion, AKB9_MAGIC, MAX_BOOT_MODULES,
+    Akb9Header, BootHandoff, BootModule, CapPerm, DeviceClass, FbInfo, GuiAbiEntryFn,
+    GuiAbiHandshake, GuiSurfaceGrant, IsaKind, KernelTelemetryView, MemRegion,
+    SavedHardwareProfile, TelemetryNodeSummary, AKB9_MAGIC, GUI_ABI_VERSION, MAX_BOOT_MODULES,
+    MAX_TELEMETRY_NODES,
 };
 use core::cell::UnsafeCell;
 use core::ptr::write_volatile;
@@ -465,30 +468,6 @@ fn collect_limine_handoff() -> BootHandoff {
     bh
 }
 
-/// Paints a visual boot status band onto the Limine framebuffer (zero hardcoded addresses).
-fn render_boot_banner(fb: &FbInfo, ok: bool) {
-    if fb.phys_addr == 0 || fb.width == 0 || fb.height == 0 || fb.stride_pixels == 0 {
-        return;
-    }
-    let bar_h = fb.height.min(18);
-    let color: u32 = if ok { 0x000E_A5E9 } else { 0x00EF_4444 };
-    let base = fb.phys_addr as *mut u32;
-    let max_px = (fb.size_bytes / 4) as usize;
-    let mut y = 0u32;
-    while y < bar_h {
-        let mut x = 0u32;
-        while x < fb.width {
-            let idx = (y as usize) * (fb.stride_pixels as usize) + (x as usize);
-            if idx < max_px {
-                // SAFETY: Bounded by `max_px` from Limine framebuffer pitch * height.
-                unsafe { write_volatile(base.add(idx), color) };
-            }
-            x += 1;
-        }
-        y += 1;
-    }
-}
-
 /// Emits a zero-hardcoded-address boot message to ACPI SPCR / DTB-discovered UART if present.
 fn emit_dynamic_serial(addr_space: u8, base: u64, hhdm_offset: u64, msg: &[u8]) {
     if addr_space == 0 || base == 0 {
@@ -517,6 +496,96 @@ fn emit_dynamic_serial(addr_space: u8, base: u64, hhdm_offset: u64, msg: &[u8]) 
     }
 }
 
+/// Builds the read-only `KernelTelemetryView` exported across the `Kernel -> GUI` ABI.
+fn build_telemetry_view(handoff: &BootHandoff, active: &SavedHardwareProfile) -> KernelTelemetryView {
+    let mut total_ram_bytes: u64 = 0;
+    let mut r = 0usize;
+    while r < handoff.region_count && r < handoff.regions.len() {
+        let reg = handoff.regions[r];
+        if reg.kind == 1 || reg.kind == 3 {
+            total_ram_bytes = total_ram_bytes.saturating_add(reg.length);
+        }
+        r += 1;
+    }
+
+    let req_runtime_addr = (&LIMINE_REQ_START as *const LimineMarkersStart) as u64;
+    let kaslr_active = if req_runtime_addr != 0xFFFF_FFFF_8000_0000 { 1u8 } else { 0u8 };
+    let rsdp_or_dtb_phys = if handoff.rsdp_phys != 0 { handoff.rsdp_phys } else { handoff.dtb_phys };
+
+    let mut view = KernelTelemetryView::empty();
+    view.isa = active.isa;
+    view.kaslr_active = kaslr_active;
+    view.node_count = active.node_count;
+    view.total_ram_mb = total_ram_bytes / (1024 * 1024);
+    view.rsdp_or_dtb_phys = rsdp_or_dtb_phys;
+    view.ecam_base = active.ecam_base;
+    view.intc_base = active.intc_base;
+    view.timer_base = active.timer_base;
+    view.profile_crc32 = active.crc32;
+
+    let count = (active.node_count as usize).min(MAX_TELEMETRY_NODES);
+    let mut i = 0usize;
+    while i < count {
+        let n = active.nodes[i];
+        view.nodes[i] = TelemetryNodeSummary {
+            bus: n.bus,
+            dev: n.device,
+            func: n.function,
+            logical_class: n.logical_class,
+            irq_vector: n.irq_vector,
+            bar0_phys: n.bars[0].phys_addr,
+        };
+        i += 1;
+    }
+    view
+}
+
+/// Dispatches the independent `asutra-gui.aui` ELF64 module via capability-gated GUI ABI.
+fn dispatch_independent_gui(handoff: &BootHandoff, active: &SavedHardwareProfile) -> i32 {
+    let mut gui_mod = BootModule::empty();
+    let mut i = 0usize;
+    while i < handoff.module_count && i < MAX_BOOT_MODULES {
+        if handoff.modules[i].kind == 3 && handoff.modules[i].addr != 0 {
+            gui_mod = handoff.modules[i];
+            break;
+        }
+        i += 1;
+    }
+    if gui_mod.addr == 0 {
+        return -10;
+    }
+
+    let Some(entry_addr) =
+        module_loader::load_elf64_module(gui_mod.addr, gui_mod.size, handoff.hhdm_offset)
+    else {
+        return -11;
+    };
+
+    let fb_cap = capability::mint_for_node(
+        0,
+        DeviceClass::DisplayGpu,
+        handoff.fb.phys_addr,
+        handoff.fb.size_bytes,
+        0,
+        CapPerm::MMIO_READ | CapPerm::MMIO_WRITE | CapPerm::FB_PRESENT,
+    );
+
+    let handshake = GuiAbiHandshake {
+        abi_version: GUI_ABI_VERSION,
+        _pad: 0,
+        surface: GuiSurfaceGrant {
+            cap: fb_cap,
+            fb: handoff.fb,
+            hid_event_ring: &ipc::GUI_EVENT_RING as *const _,
+        },
+        telemetry: build_telemetry_view(handoff, active),
+    };
+
+    // SAFETY: `entry_addr` is a validated, relocated `ET_DYN` ELF64 entry point matching `GuiAbiEntryFn`.
+    let entry_fn: GuiAbiEntryFn = unsafe { core::mem::transmute(entry_addr) };
+    entry_fn(&handshake)
+}
+
 /// Primary Limine ELF64 entry point referenced by `ENTRY(abanto_limine_entry)`.
 #[no_mangle]
 #[link_section = ".text.boot"]
@@ -533,13 +602,12 @@ pub extern "C" fn abanto_limine_entry() -> ! {
 }
 
 /// Single unified Rust core entered across x86_64, ARM64, and RISC-V 64.
+/// Strictly UI-free: all graphics and font rendering live inside `asutra-gui.aui`.
 #[no_mangle]
 pub extern "Rust" fn abanto_universal_main(mut handoff: BootHandoff) -> ! {
     if handoff.isa == IsaKind::Unknown {
         handoff.isa = detect_isa();
     }
-
-    render_boot_banner(&handoff.fb, true);
 
     // 1. Initialize static frame allocator from Limine memory map.
     memory::init_from_handoff(&handoff);
@@ -566,7 +634,7 @@ pub extern "Rust" fn abanto_universal_main(mut handoff: BootHandoff) -> ! {
         handoff.serial_addr_space,
         handoff.serial_base,
         handoff.hhdm_offset,
-        b"[ABANTO-KERNEL v9.0] Limine boot OK; dynamic discovery complete.\r\n",
+        b"[ABANTO-KERNEL v9.0] Limine PIE/KASLR boot OK; zero-knowledge scan sealed.\r\n",
     );
 
     // 5. Initialize interrupt controller & timer via HHDM-translated dynamic bases.
@@ -575,7 +643,21 @@ pub extern "Rust" fn abanto_universal_main(mut handoff: BootHandoff) -> ! {
     let timer_virt = if active.timer_base != 0 { active.timer_base + handoff.hhdm_offset } else { 0 };
     hal::init_platform(active.isa, intc_virt, timer_virt);
 
-    // 6. Start live hot-plug monitor loop and dispatch Ring-3 scheduler ticks.
+    // 6. Invoke independent `asutra-gui.aui` across capability-gated GUI ABI boundary.
+    let gui_rc = dispatch_independent_gui(&handoff, &active);
+    let gui_msg = if gui_rc == 0 {
+        b"[ABANTO-KERNEL v9.0] GUI ABI handoff OK (asutra-gui.aui active).\r\n".as_slice()
+    } else {
+        b"[ABANTO-KERNEL v9.0] GUI ABI handoff skipped/failed (headless mode).\r\n".as_slice()
+    };
+    emit_dynamic_serial(
+        handoff.serial_addr_space,
+        handoff.serial_base,
+        handoff.hhdm_offset,
+        gui_msg,
+    );
+
+    // 7. Start live hot-plug monitor loop and dispatch Ring-3 scheduler ticks.
     hotplug::init_monitor();
     scheduler::spawn_core_service(1, 0); // Ring-3 abanto-os.aos
     scheduler::spawn_core_service(2, 1); // Ring-3 abanto-drivers.adm

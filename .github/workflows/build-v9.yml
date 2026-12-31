@@ -30,7 +30,7 @@ jobs:
       - name: 3. Install QEMU, OVMF UEFI Firmware & Disk Tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 qemu-system-arm qemu-system-misc ovmf mtools dosfstools gdisk curl tar python3 socat
+          sudo apt-get install -y qemu-system-x86 qemu-system-arm qemu-system-misc ovmf mtools dosfstools gdisk curl tar python3 socat imagemagick
 
       - name: 4. Generate ABANTO-KERNEL v9.0 (AK v9.0) Workspace
         run: |
@@ -54,16 +54,24 @@ jobs:
             cd "$WORKSPACE_DIR" && chmod +x build.sh && ./build.sh
           fi
 
-      - name: 6. Verify AKB9 Header & Generated Artifacts
+      - name: 6. Verify AKB9 Header, Standalone GUI ELF64 & Independence
         run: |
           python3 -c '
           from pathlib import Path
           akb_path = Path("abanto-kernel-v9-workspace/dist/abanto-kernel.akb")
+          gui_path = Path("abanto-kernel-v9-workspace/dist/asutra-gui.aui")
           assert akb_path.exists(), f"ERROR: {akb_path} not found!"
-          data = akb_path.read_bytes()
-          assert data[:4] == b"\x7fELF", f"Not an ELF binary: {data[:4]!r}"
-          assert b"AKB9" in data, "AKB9 header missing inside kernel!"
-          print(f"Verified {akb_path} (ELF64 + AKB9, {len(data)} bytes)")
+          assert gui_path.exists(), f"ERROR: {gui_path} not found!"
+          akb = akb_path.read_bytes()
+          gui = gui_path.read_bytes()
+          assert akb[:4] == b"\x7fELF", f"Kernel not ELF64: {akb[:4]!r}"
+          assert gui[:4] == b"\x7fELF", f"asutra-gui.aui not ELF64: {gui[:4]!r}"
+          assert b"AKB9" in akb, "AKB9 header missing inside kernel!"
+          assert b"ASUTRA-GUI v9.0 Desktop" not in akb, "GUI text leaked into kernel!"
+          assert b"AK v9.0 Hardware Telemetry" not in akb, "Telemetry UI leaked into kernel!"
+          assert b"ASUTRA-GUI v9.0 Desktop" in gui, "Desktop renderer missing from asutra-gui.aui!"
+          print(f"Verified {akb_path} (UI-free ELF64 + AKB9, {len(akb)} bytes)")
+          print(f"Verified {gui_path} (independent ELF64 PIE GUI, {len(gui)} bytes)")
           '
 
       - name: 7. QEMU Bare-Metal UEFI Cold Boot & Framebuffer Verify
@@ -85,9 +93,12 @@ jobs:
           echo "screendump boot_screen.ppm" | socat - UNIX-CONNECT:qemu-mon.sock || true
           sleep 1
           kill -TERM $QEMU_PID 2>/dev/null || true
+          if [ -f boot_screen.ppm ]; then
+            (command -v magick >/dev/null 2>&1 && magick boot_screen.ppm boot_screen.png) || convert boot_screen.ppm boot_screen.png || true
+          fi
           echo "=== QEMU Serial Boot Log ==="
           cat qemu_v9_boot.log || true
-          ls -lh boot_screen.ppm || true
+          ls -lh boot_screen.ppm boot_screen.png || true
 
       - name: 8. Upload AK v9.0 Build Artifacts & Boot Logs
         uses: actions/upload-artifact@v4
@@ -100,5 +111,6 @@ jobs:
             **/asutra-gui.aui
             **/*.img
             qemu_v9_boot.log
+            boot_screen.png
             boot_screen.ppm
           if-no-files-found: warn

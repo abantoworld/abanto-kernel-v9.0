@@ -85,8 +85,19 @@ def audit_workspace(root: Path) -> bool:
             if re.search(re.escape(addr) + r"\b", text):
                 print(f"[AUDIT FAIL] Hardcoded hardware address {addr} in {rs}")
                 ok = False
+        if "abanto-kernel" in rs.parts:
+            for ui_tok in ("font8x8", "FONT8X8", "asutra_gui::", "render_boot_banner", "draw_window"):
+                if ui_tok in text:
+                    print(f"[AUDIT FAIL] Kernel/GUI independence violated ({ui_tok!r}) in {rs}")
+                    ok = False
+    gui_lib = root / "crates" / "asutra-gui" / "src" / "lib.rs"
+    if gui_lib.exists():
+        gui_text = gui_lib.read_text(encoding="utf-8")
+        if "CapPerm::FB_PRESENT" not in gui_text or "asutra_gui_abi_entry" not in gui_text:
+            print("[AUDIT FAIL] asutra-gui missing capability-gated asutra_gui_abi_entry")
+            ok = False
     if ok:
-        print("[AUDIT OK] All crates pass #![no_std], zero-heap, deny(unsafe_op_in_unsafe_fn), zero-hardcoded-MMIO checks.")
+        print("[AUDIT OK] All crates pass #![no_std], zero-heap, deny(unsafe_op_in_unsafe_fn), zero-hardcoded-MMIO, and Kernel!=OS!=GUI independence checks.")
     return ok
 
 

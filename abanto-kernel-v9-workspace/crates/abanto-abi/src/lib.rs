@@ -481,3 +481,94 @@ impl<T: Copy, const N: usize> SpscRing<T, N> {
         self.len() == 0
     }
 }
+
+// ---------------------------------------------------------------------------
+// Independent Capability-Gated GUI ABI (`Kernel <-> asutra-gui.aui`)
+// ---------------------------------------------------------------------------
+
+pub const GUI_ABI_VERSION: u32 = 9;
+pub const MAX_TELEMETRY_NODES: usize = 16;
+
+/// Capability-gated framebuffer & HID event ring granted by Ring-0 to `asutra-gui.aui`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GuiSurfaceGrant {
+    pub cap: CapabilityToken,
+    pub fb: FbInfo,
+    pub hid_event_ring: *const SpscRing<IpcMessage, 64>,
+}
+
+/// Compact read-only summary of one dynamically discovered hardware node.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TelemetryNodeSummary {
+    pub bus: u8,
+    pub dev: u8,
+    pub func: u8,
+    pub logical_class: DeviceClass,
+    pub irq_vector: u32,
+    pub bar0_phys: u64,
+}
+
+impl TelemetryNodeSummary {
+    pub const fn empty() -> Self {
+        Self {
+            bus: 0,
+            dev: 0,
+            func: 0,
+            logical_class: DeviceClass::Unknown,
+            irq_vector: 0,
+            bar0_phys: 0,
+        }
+    }
+}
+
+/// Read-only hardware discovery telemetry exported across the `Kernel -> GUI` ABI.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct KernelTelemetryView {
+    pub isa: IsaKind,
+    pub kaslr_active: u8,
+    pub _pad0: [u8; 2],
+    pub node_count: u32,
+    pub total_ram_mb: u64,
+    pub rsdp_or_dtb_phys: u64,
+    pub ecam_base: u64,
+    pub intc_base: u64,
+    pub timer_base: u64,
+    pub profile_crc32: u32,
+    pub _pad1: u32,
+    pub nodes: [TelemetryNodeSummary; MAX_TELEMETRY_NODES],
+}
+
+impl KernelTelemetryView {
+    pub const fn empty() -> Self {
+        Self {
+            isa: IsaKind::Unknown,
+            kaslr_active: 0,
+            _pad0: [0; 2],
+            node_count: 0,
+            total_ram_mb: 0,
+            rsdp_or_dtb_phys: 0,
+            ecam_base: 0,
+            intc_base: 0,
+            timer_base: 0,
+            profile_crc32: 0,
+            _pad1: 0,
+            nodes: [TelemetryNodeSummary::empty(); MAX_TELEMETRY_NODES],
+        }
+    }
+}
+
+/// Top-level ABI handshake passed from `abanto-kernel.akb` to `asutra_gui_abi_entry`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GuiAbiHandshake {
+    pub abi_version: u32,
+    pub _pad: u32,
+    pub surface: GuiSurfaceGrant,
+    pub telemetry: KernelTelemetryView,
+}
+
+/// Function pointer signature for the independent `asutra-gui.aui` module entry point.
+pub type GuiAbiEntryFn = extern "C" fn(*const GuiAbiHandshake) -> i32;

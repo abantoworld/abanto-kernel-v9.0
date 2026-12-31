@@ -1,9 +1,26 @@
-//! Zero-Heap 2D/3D Window Compositor with Optional Ray-Tracing Hook Interface.
+//! Zero-Heap 2D/3D Cyber-Slate Desktop Compositor (`asutra-gui.aui`).
+//! Renders the dual-window desktop and live `KernelTelemetryView` using the
+//! embedded `font8x8` bitmap font over the capability-granted framebuffer.
 
-use abanto_abi::FbInfo;
+use crate::font8x8;
+use abanto_abi::{DeviceClass, FbInfo, IsaKind, KernelTelemetryView, MAX_TELEMETRY_NODES};
 use core::cell::UnsafeCell;
 
 pub const MAX_WINDOWS: usize = 16;
+
+// Dark cyber-slate palette (#0B1120 desktop, #0F172A topbar, #111827 window surface)
+const COL_BG: u32 = 0x000B_1120;
+const COL_GRID: u32 = 0x0013_1C31;
+const COL_TOPBAR: u32 = 0x000F_172A;
+const COL_BORDER: u32 = 0x0033_4155;
+const COL_WIN_BODY: u32 = 0x0011_1827;
+const COL_CARD: u32 = 0x0018_2234;
+const COL_SKY: u32 = 0x000E_A5E9;
+const COL_EMERALD: u32 = 0x0010_B981;
+const COL_AMBER: u32 = 0x00F5_9E0B;
+const COL_SLATE_TXT: u32 = 0x0094_A3B8;
+const COL_WHITE: u32 = 0x00F8_FAFC;
+const COL_MUTED_RED: u32 = 0x00EF_4444;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -33,7 +50,7 @@ struct CompositorState {
 
 struct SyncCompositor(UnsafeCell<CompositorState>);
 
-// SAFETY: Owned exclusively by the Ring-3 GUI compositor thread.
+// SAFETY: Owned exclusively by the independent GUI compositor module.
 unsafe impl Sync for SyncCompositor {}
 
 static COMP: SyncCompositor = SyncCompositor(UnsafeCell::new(CompositorState {
@@ -47,63 +64,387 @@ pub fn init(fb: &FbInfo) {
     let st = unsafe { &mut *COMP.0.get() };
     st.width = fb.width;
     st.height = fb.height;
+
+    let pad: u32 = if fb.width >= 960 { 24 } else { 12 };
+    let top_y: u32 = 44;
+    let avail_w = fb.width.saturating_sub(pad * 3);
+    let left_w = (avail_w * 42) / 100;
+    let right_w = avail_w.saturating_sub(left_w);
+    let win_h = fb.height.saturating_sub(top_y + 24);
+
     st.windows[0] = WindowSurface {
         id: 1,
         visible: 1,
         z_order: 1,
-        x: 64,
-        y: 64,
-        w: 640,
-        h: 400,
+        x: pad as i32,
+        y: top_y as i32,
+        w: left_w,
+        h: win_h,
         depth_z: 10,
-        accent_argb: 0xFF00_B4D8,
+        accent_argb: COL_SKY,
     };
     st.windows[1] = WindowSurface {
         id: 2,
         visible: 1,
         z_order: 2,
-        x: 180,
-        y: 120,
-        w: 520,
-        h: 320,
+        x: (pad * 2 + left_w) as i32,
+        y: top_y as i32,
+        w: right_w,
+        h: win_h,
         depth_z: 20,
-        accent_argb: 0xFF10_B981,
+        accent_argb: COL_EMERALD,
     };
 }
 
-/// Renders visible windows directly into the dynamically granted framebuffer surface.
-pub fn render_desktop_frame(fb: &FbInfo) {
+#[inline]
+fn put_pixel(fb: &FbInfo, x: i32, y: i32, color: u32) {
+    if x < 0 || y < 0 || (x as u32) >= fb.width || (y as u32) >= fb.height {
+        return;
+    }
+    let idx = (y as usize) * (fb.stride_pixels as usize) + (x as usize);
+    let max_px = (fb.size_bytes / 4) as usize;
+    if idx < max_px {
+        let base = fb.phys_addr as *mut u32;
+        // SAFETY: Bounded strictly by `max_px` derived from `fb.size_bytes`.
+        unsafe { core::ptr::write_volatile(base.add(idx), color) };
+    }
+}
+
+fn fill_rect(fb: &FbInfo, x: i32, y: i32, w: u32, h: u32, color: u32) {
+    let mut dy = 0u32;
+    while dy < h {
+        let py = y + dy as i32;
+        if py >= 0 && (py as u32) < fb.height {
+            let mut dx = 0u32;
+            while dx < w {
+                put_pixel(fb, x + dx as i32, py, color);
+                dx += 1;
+            }
+        }
+        dy += 1;
+    }
+}
+
+fn stroke_rect(fb: &FbInfo, x: i32, y: i32, w: u32, h: u32, color: u32) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    fill_rect(fb, x, y, w, 1, color);
+    fill_rect(fb, x, y + (h as i32) - 1, w, 1, color);
+    fill_rect(fb, x, y, 1, h, color);
+    fill_rect(fb, x + (w as i32) - 1, y, 1, h, color);
+}
+
+fn draw_char(fb: &FbInfo, x: i32, y: i32, ch: u8, color: u32, scale: i32) {
+    let bits = font8x8::glyph(ch);
+    let mut row = 0usize;
+    while row < 8 {
+        let b = bits[row];
+        let mut col = 0usize;
+        while col < 8 {
+            if (b & (1 << col)) != 0 {
+                let mut sy = 0;
+                while sy < scale {
+                    let mut sx = 0;
+                    while sx < scale {
+                        put_pixel(
+                            fb,
+                            x + (col as i32) * scale + sx,
+                            y + (row as i32) * scale + sy,
+                            color,
+                        );
+                        sx += 1;
+                    }
+                    sy += 1;
+                }
+            }
+            col += 1;
+        }
+        row += 1;
+    }
+}
+
+fn draw_text(fb: &FbInfo, x: i32, y: i32, text: &[u8], color: u32, scale: i32) {
+    let advance = 8 * scale;
+    let mut cx = x;
+    let mut i = 0usize;
+    while i < text.len() {
+        draw_char(fb, cx, y, text[i], color, scale);
+        cx += advance;
+        i += 1;
+    }
+}
+
+fn push_bytes(buf: &mut [u8], pos: &mut usize, src: &[u8]) {
+    let mut i = 0usize;
+    while i < src.len() && *pos < buf.len() {
+        buf[*pos] = src[i];
+        *pos += 1;
+        i += 1;
+    }
+}
+
+fn push_u64_dec(buf: &mut [u8], pos: &mut usize, mut val: u64) {
+    let mut tmp = [0u8; 20];
+    if val == 0 {
+        push_bytes(buf, pos, b"0");
+        return;
+    }
+    let mut n = 0usize;
+    while val > 0 && n < tmp.len() {
+        tmp[n] = b'0' + (val % 10) as u8;
+        val /= 10;
+        n += 1;
+    }
+    while n > 0 {
+        n -= 1;
+        push_bytes(buf, pos, &[tmp[n]]);
+    }
+}
+
+fn push_hex(buf: &mut [u8], pos: &mut usize, val: u64, digits: usize) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut shift = digits.saturating_mul(4);
+    while shift > 0 {
+        shift -= 4;
+        let nib = ((val >> shift) & 0xF) as usize;
+        push_bytes(buf, pos, &[HEX[nib]]);
+    }
+}
+
+fn isa_label(isa: IsaKind) -> &'static [u8] {
+    match isa {
+        IsaKind::X86_64 => b"x86_64 (UEFI/Limine)",
+        IsaKind::AArch64 => b"AArch64 (UEFI/DTB)",
+        IsaKind::RiscV64 => b"RISC-V 64 (Limine)",
+        IsaKind::Unknown => b"UNKNOWN",
+    }
+}
+
+fn class_label(cls: DeviceClass) -> &'static [u8] {
+    match cls {
+        DeviceClass::StorageNvme => b"NVME",
+        DeviceClass::StorageAhci => b"AHCI",
+        DeviceClass::StorageUfs => b"UFS ",
+        DeviceClass::UsbXhci => b"XHCI",
+        DeviceClass::UsbHid => b"HID ",
+        DeviceClass::NetworkEth => b"ETH ",
+        DeviceClass::NetworkWifi => b"WIFI",
+        DeviceClass::DisplayGpu => b"GPU ",
+        DeviceClass::Audio => b"AUD ",
+        DeviceClass::I2cBus => b"I2C ",
+        DeviceClass::InterruptCtrl => b"INTC",
+        DeviceClass::Timer => b"TMR ",
+        DeviceClass::PcieBridge => b"BRG ",
+        DeviceClass::Unknown => b"DEV ",
+    }
+}
+
+fn draw_window_chrome(fb: &FbInfo, win: &WindowSurface, title: &[u8]) {
+    fill_rect(fb, win.x, win.y, win.w, win.h, COL_WIN_BODY);
+    fill_rect(fb, win.x, win.y, win.w, 28, win.accent_argb);
+    stroke_rect(fb, win.x, win.y, win.w, win.h, COL_BORDER);
+    draw_text(fb, win.x + 12, win.y + 10, title, COL_WHITE, 1);
+
+    // Window control indicators on title bar right edge
+    let cy = win.y + 9;
+    fill_rect(fb, win.x + win.w as i32 - 50, cy, 10, 10, COL_EMERALD);
+    fill_rect(fb, win.x + win.w as i32 - 34, cy, 10, 10, COL_AMBER);
+    fill_rect(fb, win.x + win.w as i32 - 18, cy, 10, 10, COL_MUTED_RED);
+}
+
+fn draw_desktop_window(fb: &FbInfo, win: &WindowSurface, tel: &KernelTelemetryView) {
+    draw_window_chrome(fb, win, b"ASUTRA-GUI v9.0 Desktop");
+
+    let lx = win.x + 16;
+    let mut y = win.y + 44;
+    let inner_w = win.w.saturating_sub(32);
+
+    // Independence guarantee banner card
+    fill_rect(fb, lx, y, inner_w, 44, COL_CARD);
+    stroke_rect(fb, lx, y, inner_w, 44, COL_SKY);
+    draw_text(fb, lx + 12, y + 10, b"INDEPENDENCE: KERNEL != OS != GUI", COL_SKY, 1);
+    draw_text(fb, lx + 12, y + 26, b"CAP GATE    : FB_PRESENT VERIFIED", COL_EMERALD, 1);
+    y += 58;
+
+    let mut line = [0u8; 64];
+    let mut n = 0usize;
+    push_bytes(&mut line, &mut n, b"SURFACE : ");
+    push_u64_dec(&mut line, &mut n, fb.width as u64);
+    push_bytes(&mut line, &mut n, b"x");
+    push_u64_dec(&mut line, &mut n, fb.height as u64);
+    push_bytes(&mut line, &mut n, b" @ ");
+    push_u64_dec(&mut line, &mut n, fb.pixel_format as u64);
+    push_bytes(&mut line, &mut n, b"bpp");
+    draw_text(fb, lx, y, &line[..n], COL_WHITE, 1);
+    y += 18;
+
+    draw_text(fb, lx, y, b"IPC RING: SPSC<IpcMessage, 64> OK", COL_SLATE_TXT, 1);
+    y += 18;
+    draw_text(fb, lx, y, b"RENDERER: Embedded 8x8 Bitmap Font", COL_SLATE_TXT, 1);
+    y += 18;
+    draw_text(fb, lx, y, b"MODULES : abanto-os | drivers | gui", COL_SLATE_TXT, 1);
+    y += 28;
+
+    // Visual architecture stack showing clean isolation
+    let box_h: u32 = 34;
+    if y + 130 < win.y + win.h as i32 {
+        fill_rect(fb, lx, y, inner_w, box_h, 0x000C_4A6E);
+        stroke_rect(fb, lx, y, inner_w, box_h, COL_SKY);
+        draw_text(fb, lx + 10, y + 13, b"ASUTRA-GUI (.aui) - Ring-3 Renderer", COL_WHITE, 1);
+        y += box_h as i32 + 8;
+
+        fill_rect(fb, lx, y, inner_w, box_h, 0x0006_4E3B);
+        stroke_rect(fb, lx, y, inner_w, box_h, COL_EMERALD);
+        draw_text(fb, lx + 10, y + 13, b"GUI ABI v9 (GuiAbiHandshake / Cap)", COL_WHITE, 1);
+        y += box_h as i32 + 8;
+
+        fill_rect(fb, lx, y, inner_w, box_h, 0x001E_293B);
+        stroke_rect(fb, lx, y, inner_w, box_h, COL_BORDER);
+        let klabel = if tel.kaslr_active != 0 {
+            b"AK v9.0 (.akb) UI-FREE + KASLR ON".as_slice()
+        } else {
+            b"AK v9.0 (.akb) UI-FREE + STATIC".as_slice()
+        };
+        draw_text(fb, lx + 10, y + 13, klabel, COL_SLATE_TXT, 1);
+    }
+}
+
+fn draw_telemetry_window(fb: &FbInfo, win: &WindowSurface, tel: &KernelTelemetryView) {
+    draw_window_chrome(fb, win, b"AK v9.0 Hardware Telemetry");
+
+    let lx = win.x + 16;
+    let mut y = win.y + 44;
+    let max_y = win.y + win.h as i32 - 16;
+    let mut line = [0u8; 80];
+
+    let mut n = 0usize;
+    push_bytes(&mut line, &mut n, b"ISA        : ");
+    push_bytes(&mut line, &mut n, isa_label(tel.isa));
+    draw_text(fb, lx, y, &line[..n], COL_WHITE, 1);
+    y += 16;
+
+    n = 0;
+    push_bytes(&mut line, &mut n, b"KASLR      : ");
+    push_bytes(
+        &mut line,
+        &mut n,
+        if tel.kaslr_active != 0 { b"ACTIVE (PIE ELF64)" } else { b"DISABLED" },
+    );
+    draw_text(
+        fb,
+        lx,
+        y,
+        &line[..n],
+        if tel.kaslr_active != 0 { COL_EMERALD } else { COL_AMBER },
+        1,
+    );
+    y += 16;
+
+    n = 0;
+    push_bytes(&mut line, &mut n, b"MEMORY     : ");
+    push_u64_dec(&mut line, &mut n, tel.total_ram_mb);
+    push_bytes(&mut line, &mut n, b" MB usable");
+    draw_text(fb, lx, y, &line[..n], COL_WHITE, 1);
+    y += 16;
+
+    n = 0;
+    push_bytes(&mut line, &mut n, b"ACPI/DTB   : 0x");
+    push_hex(&mut line, &mut n, tel.rsdp_or_dtb_phys, 16);
+    draw_text(fb, lx, y, &line[..n], COL_SLATE_TXT, 1);
+    y += 16;
+
+    n = 0;
+    push_bytes(&mut line, &mut n, b"ECAM BASE  : 0x");
+    push_hex(&mut line, &mut n, tel.ecam_base, 16);
+    draw_text(fb, lx, y, &line[..n], COL_SLATE_TXT, 1);
+    y += 16;
+
+    n = 0;
+    push_bytes(&mut line, &mut n, b"INTC BASE  : 0x");
+    push_hex(&mut line, &mut n, tel.intc_base, 16);
+    draw_text(fb, lx, y, &line[..n], COL_SLATE_TXT, 1);
+    y += 16;
+
+    n = 0;
+    push_bytes(&mut line, &mut n, b"TIMER BASE : 0x");
+    push_hex(&mut line, &mut n, tel.timer_base, 16);
+    draw_text(fb, lx, y, &line[..n], COL_SLATE_TXT, 1);
+    y += 16;
+
+    n = 0;
+    push_bytes(&mut line, &mut n, b"NODES      : ");
+    push_u64_dec(&mut line, &mut n, tel.node_count as u64);
+    push_bytes(&mut line, &mut n, b"   CRC32: 0x");
+    push_hex(&mut line, &mut n, tel.profile_crc32 as u64, 8);
+    draw_text(fb, lx, y, &line[..n], COL_SKY, 1);
+    y += 22;
+
+    if y + 14 < max_y {
+        fill_rect(fb, lx, y, win.w.saturating_sub(32), 1, COL_BORDER);
+        y += 8;
+        draw_text(fb, lx, y, b"BDF      CLS   BAR0 PHYS           IRQ", COL_EMERALD, 1);
+        y += 16;
+
+        let shown = (tel.node_count as usize).min(MAX_TELEMETRY_NODES);
+        let mut i = 0usize;
+        while i < shown && y + 10 < max_y {
+            let nd = tel.nodes[i];
+            n = 0;
+            push_hex(&mut line, &mut n, nd.bus as u64, 2);
+            push_bytes(&mut line, &mut n, b":");
+            push_hex(&mut line, &mut n, nd.dev as u64, 2);
+            push_bytes(&mut line, &mut n, b".");
+            push_hex(&mut line, &mut n, nd.func as u64, 1);
+            push_bytes(&mut line, &mut n, b"  ");
+            push_bytes(&mut line, &mut n, class_label(nd.logical_class));
+            push_bytes(&mut line, &mut n, b"  0x");
+            push_hex(&mut line, &mut n, nd.bar0_phys, 16);
+            push_bytes(&mut line, &mut n, b"  ");
+            push_u64_dec(&mut line, &mut n, nd.irq_vector as u64);
+            draw_text(fb, lx, y, &line[..n], COL_WHITE, 1);
+            y += 14;
+            i += 1;
+        }
+    }
+}
+
+/// Renders the dark cyber-slate desktop and live telemetry received over the GUI ABI.
+pub fn render_desktop_with_telemetry(fb: &FbInfo, tel: &KernelTelemetryView) {
     if fb.phys_addr == 0 || fb.width == 0 || fb.height == 0 || fb.stride_pixels == 0 {
         return;
     }
-    let st = unsafe { &*COMP.0.get() };
-    let base = fb.phys_addr as *mut u32;
-    let max_px = (fb.size_bytes / 4) as usize;
-    let mut w_idx = 0;
-    while w_idx < MAX_WINDOWS {
-        let win = st.windows[w_idx];
-        if win.visible != 0 {
-            let mut dy = 0u32;
-            while dy < win.h {
-                let py = win.y + dy as i32;
-                if py >= 0 && (py as u32) < fb.height {
-                    let mut dx = 0u32;
-                    while dx < win.w {
-                        let px = win.x + dx as i32;
-                        if px >= 0 && (px as u32) < fb.width {
-                            let idx = (py as usize) * (fb.stride_pixels as usize) + (px as usize);
-                            if idx < max_px {
-                                let color = if dy < 28 { win.accent_argb } else { 0xFF11_1827 };
-                                // SAFETY: Bounded by `max_px` derived from `fb.size_bytes`.
-                                unsafe { core::ptr::write_volatile(base.add(idx), color) };
-                            }
-                        }
-                        dx += 1;
-                    }
-                }
-                dy += 1;
-            }
+
+    // Background fill (#0B1120) with subtle cyber grid dots
+    fill_rect(fb, 0, 0, fb.width, fb.height, COL_BG);
+    let mut gy = 48u32;
+    while gy < fb.height {
+        let mut gx = 24u32;
+        while gx < fb.width {
+            put_pixel(fb, gx as i32, gy as i32, COL_GRID);
+            gx += 32;
         }
-        w_idx += 1;
+        gy += 32;
+    }
+
+    // Top system bar
+    fill_rect(fb, 0, 0, fb.width, 28, COL_TOPBAR);
+    fill_rect(fb, 0, 28, fb.width, 1, COL_BORDER);
+    draw_text(
+        fb,
+        16,
+        10,
+        b"ASUTRA-GUI v9.0  |  INDEPENDENT MODULE (asutra-gui.aui)  |  ABI v9",
+        COL_WHITE,
+        1,
+    );
+
+    // SAFETY: Single compositor thread.
+    let st = unsafe { &*COMP.0.get() };
+    if st.windows[0].visible != 0 {
+        draw_desktop_window(fb, &st.windows[0], tel);
+    }
+    if st.windows[1].visible != 0 {
+        draw_telemetry_window(fb, &st.windows[1], tel);
     }
 }

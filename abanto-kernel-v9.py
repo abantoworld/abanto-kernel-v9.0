@@ -390,6 +390,174 @@ SECTIONS
 )
 
 reg(
+    "linker/abanto_module.ld",
+    """
+OUTPUT_FORMAT(elf64-x86-64)
+ENTRY(asutra_gui_abi_entry)
+
+PHDRS
+{
+    text    PT_LOAD    FLAGS(5); /* R + X */
+    rodata  PT_LOAD    FLAGS(4); /* R */
+    data    PT_LOAD    FLAGS(6); /* R + W */
+    dynamic PT_DYNAMIC FLAGS(4); /* R */
+}
+
+SECTIONS
+{
+    . = 0x0;
+
+    .text : ALIGN(CONSTANT(MAXPAGESIZE)) {
+        KEEP(*(.text.entry))
+        *(.text .text.*)
+    } :text
+
+    . = ALIGN(CONSTANT(MAXPAGESIZE));
+
+    .rodata : ALIGN(CONSTANT(MAXPAGESIZE)) {
+        *(.rodata .rodata.*)
+    } :rodata
+
+    .dynamic : ALIGN(8) { *(.dynamic) } :rodata :dynamic
+    .rela.dyn : ALIGN(8) { *(.rela .rela.*) } :rodata
+
+    . = ALIGN(CONSTANT(MAXPAGESIZE));
+
+    .data.rel.ro : ALIGN(8) { *(.data.rel.ro .data.rel.ro.*) } :data
+    .got : ALIGN(8) { *(.got .got.*) } :data
+    .got.plt : ALIGN(8) { *(.got.plt) } :data
+
+    .data : ALIGN(CONSTANT(MAXPAGESIZE)) {
+        *(.data .data.*)
+    } :data
+
+    .bss : ALIGN(CONSTANT(MAXPAGESIZE)) {
+        *(.bss .bss.*)
+        *(COMMON)
+    } :data
+
+    /DISCARD/ : {
+        *(.eh_frame*)
+        *(.note .note.*)
+        *(.comment*)
+    }
+}
+""",
+)
+
+reg(
+    "linker/abanto_module_arm64.ld",
+    """
+OUTPUT_FORMAT(elf64-littleaarch64)
+ENTRY(asutra_gui_abi_entry)
+
+PHDRS
+{
+    text    PT_LOAD    FLAGS(5);
+    rodata  PT_LOAD    FLAGS(4);
+    data    PT_LOAD    FLAGS(6);
+    dynamic PT_DYNAMIC FLAGS(4);
+}
+
+SECTIONS
+{
+    . = 0x0;
+
+    .text : ALIGN(CONSTANT(MAXPAGESIZE)) {
+        KEEP(*(.text.entry))
+        *(.text .text.*)
+    } :text
+
+    . = ALIGN(CONSTANT(MAXPAGESIZE));
+
+    .rodata : ALIGN(CONSTANT(MAXPAGESIZE)) {
+        *(.rodata .rodata.*)
+    } :rodata
+
+    .dynamic : ALIGN(8) { *(.dynamic) } :rodata :dynamic
+    .rela.dyn : ALIGN(8) { *(.rela .rela.*) } :rodata
+
+    . = ALIGN(CONSTANT(MAXPAGESIZE));
+
+    .data.rel.ro : ALIGN(8) { *(.data.rel.ro .data.rel.ro.*) } :data
+    .got : ALIGN(8) { *(.got .got.*) } :data
+    .got.plt : ALIGN(8) { *(.got.plt) } :data
+
+    .data : ALIGN(CONSTANT(MAXPAGESIZE)) {
+        *(.data .data.*)
+    } :data
+
+    .bss : ALIGN(CONSTANT(MAXPAGESIZE)) {
+        *(.bss .bss.*)
+        *(COMMON)
+    } :data
+
+    /DISCARD/ : {
+        *(.eh_frame*)
+        *(.note .note.*)
+        *(.comment*)
+    }
+}
+""",
+)
+
+reg(
+    "linker/abanto_module_rv64.ld",
+    """
+OUTPUT_FORMAT(elf64-littleriscv)
+ENTRY(asutra_gui_abi_entry)
+
+PHDRS
+{
+    text    PT_LOAD    FLAGS(5);
+    rodata  PT_LOAD    FLAGS(4);
+    data    PT_LOAD    FLAGS(6);
+    dynamic PT_DYNAMIC FLAGS(4);
+}
+
+SECTIONS
+{
+    . = 0x0;
+
+    .text : ALIGN(CONSTANT(MAXPAGESIZE)) {
+        KEEP(*(.text.entry))
+        *(.text .text.*)
+    } :text
+
+    . = ALIGN(CONSTANT(MAXPAGESIZE));
+
+    .rodata : ALIGN(CONSTANT(MAXPAGESIZE)) {
+        *(.rodata .rodata.*)
+    } :rodata
+
+    .dynamic : ALIGN(8) { *(.dynamic) } :rodata :dynamic
+    .rela.dyn : ALIGN(8) { *(.rela .rela.*) } :rodata
+
+    . = ALIGN(CONSTANT(MAXPAGESIZE));
+
+    .data.rel.ro : ALIGN(8) { *(.data.rel.ro .data.rel.ro.*) } :data
+    .got : ALIGN(8) { *(.got .got.*) } :data
+    .got.plt : ALIGN(8) { *(.got.plt) } :data
+
+    .data : ALIGN(CONSTANT(MAXPAGESIZE)) {
+        *(.data .data.*)
+    } :data
+
+    .bss : ALIGN(CONSTANT(MAXPAGESIZE)) {
+        *(.bss .bss.*)
+        *(COMMON)
+    } :data
+
+    /DISCARD/ : {
+        *(.eh_frame*)
+        *(.note .note.*)
+        *(.comment*)
+    }
+}
+""",
+)
+
+reg(
     "limine.conf",
     """
 timeout: 0
@@ -438,16 +606,38 @@ set -euo pipefail
 mkdir -p dist
 
 TARGETS=(
-  "targets/x86_64-abanto.json:x86_64"
-  "targets/aarch64-abanto.json:aarch64"
-  "targets/riscv64-abanto.json:riscv64"
+  "targets/x86_64-abanto.json:x86_64:linker/abanto_module.ld"
+  "targets/aarch64-abanto.json:aarch64:linker/abanto_module_arm64.ld"
+  "targets/riscv64-abanto.json:riscv64:linker/abanto_module_rv64.ld"
 )
 
+find_rust_lld() {
+  local sysroot host cand
+  sysroot="$(rustc --print sysroot)"
+  host="$(rustc -vV | awk '/host:/ {print $2}')"
+  cand="${sysroot}/lib/rustlib/${host}/bin/rust-lld"
+  if [ -x "${cand}" ]; then
+    echo "${cand}"
+    return 0
+  fi
+  if command -v rust-lld >/dev/null 2>&1; then
+    command -v rust-lld
+    return 0
+  fi
+  find "${sysroot}" -name rust-lld -type f | head -n 1
+}
+
 if command -v cargo >/dev/null 2>&1; then
+  RUST_LLD="$(find_rust_lld)"
+  if [ -z "${RUST_LLD}" ]; then
+    echo "[AK9 ERROR] rust-lld not found in rust sysroot." >&2
+    exit 1
+  fi
+  echo "[AK9] Using rust-lld: ${RUST_LLD}"
+
   for entry in "${TARGETS[@]}"; do
-    spec="${entry%%:*}"
-    arch="${entry##*:}"
-    echo "[AK9] Building Limine ELF64 kernel binary for ${arch}..."
+    IFS=':' read -r spec arch mod_ld <<< "${entry}"
+    echo "[AK9] Building UI-free Limine ELF64 PIE kernel binary for ${arch}..."
     cargo build --release \
       -Z json-target-spec \
       -Z build-std=core \
@@ -467,7 +657,15 @@ if command -v cargo >/dev/null 2>&1; then
 
     cp "target/${arch}-abanto/release/libabanto_os.a" "dist/abanto-os-${arch}.aos"
     cp "target/${arch}-abanto/release/libabanto_drivers.a" "dist/abanto-drivers-${arch}.adm"
-    cp "target/${arch}-abanto/release/libasutra_gui.a" "dist/asutra-gui-${arch}.aui"
+
+    echo "[AK9] Linking standalone ELF64 PIE GUI module (asutra-gui-${arch}.aui)..."
+    "${RUST_LLD}" -flavor gnu \
+      -T "${mod_ld}" \
+      -z max-page-size=0x1000 \
+      --pie --no-dynamic-linker --gc-sections \
+      -u asutra_gui_abi_entry \
+      "target/${arch}-abanto/release/libasutra_gui.a" \
+      -o "dist/asutra-gui-${arch}.aui"
   done
 
   cp "dist/abanto-kernel-x86_64.akb" "dist/abanto-kernel.akb"
@@ -577,8 +775,19 @@ def audit_workspace(root: Path) -> bool:
             if re.search(re.escape(addr) + r"\\b", text):
                 print(f"[AUDIT FAIL] Hardcoded hardware address {addr} in {rs}")
                 ok = False
+        if "abanto-kernel" in rs.parts:
+            for ui_tok in ("font8x8", "FONT8X8", "asutra_gui::", "render_boot_banner", "draw_window"):
+                if ui_tok in text:
+                    print(f"[AUDIT FAIL] Kernel/GUI independence violated ({ui_tok!r}) in {rs}")
+                    ok = False
+    gui_lib = root / "crates" / "asutra-gui" / "src" / "lib.rs"
+    if gui_lib.exists():
+        gui_text = gui_lib.read_text(encoding="utf-8")
+        if "CapPerm::FB_PRESENT" not in gui_text or "asutra_gui_abi_entry" not in gui_text:
+            print("[AUDIT FAIL] asutra-gui missing capability-gated asutra_gui_abi_entry")
+            ok = False
     if ok:
-        print("[AUDIT OK] All crates pass #![no_std], zero-heap, deny(unsafe_op_in_unsafe_fn), zero-hardcoded-MMIO checks.")
+        print("[AUDIT OK] All crates pass #![no_std], zero-heap, deny(unsafe_op_in_unsafe_fn), zero-hardcoded-MMIO, and Kernel!=OS!=GUI independence checks.")
     return ok
 
 
@@ -1442,6 +1651,97 @@ impl<T: Copy, const N: usize> SpscRing<T, N> {
         self.len() == 0
     }
 }
+
+// ---------------------------------------------------------------------------
+// Independent Capability-Gated GUI ABI (`Kernel <-> asutra-gui.aui`)
+// ---------------------------------------------------------------------------
+
+pub const GUI_ABI_VERSION: u32 = 9;
+pub const MAX_TELEMETRY_NODES: usize = 16;
+
+/// Capability-gated framebuffer & HID event ring granted by Ring-0 to `asutra-gui.aui`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GuiSurfaceGrant {
+    pub cap: CapabilityToken,
+    pub fb: FbInfo,
+    pub hid_event_ring: *const SpscRing<IpcMessage, 64>,
+}
+
+/// Compact read-only summary of one dynamically discovered hardware node.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TelemetryNodeSummary {
+    pub bus: u8,
+    pub dev: u8,
+    pub func: u8,
+    pub logical_class: DeviceClass,
+    pub irq_vector: u32,
+    pub bar0_phys: u64,
+}
+
+impl TelemetryNodeSummary {
+    pub const fn empty() -> Self {
+        Self {
+            bus: 0,
+            dev: 0,
+            func: 0,
+            logical_class: DeviceClass::Unknown,
+            irq_vector: 0,
+            bar0_phys: 0,
+        }
+    }
+}
+
+/// Read-only hardware discovery telemetry exported across the `Kernel -> GUI` ABI.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct KernelTelemetryView {
+    pub isa: IsaKind,
+    pub kaslr_active: u8,
+    pub _pad0: [u8; 2],
+    pub node_count: u32,
+    pub total_ram_mb: u64,
+    pub rsdp_or_dtb_phys: u64,
+    pub ecam_base: u64,
+    pub intc_base: u64,
+    pub timer_base: u64,
+    pub profile_crc32: u32,
+    pub _pad1: u32,
+    pub nodes: [TelemetryNodeSummary; MAX_TELEMETRY_NODES],
+}
+
+impl KernelTelemetryView {
+    pub const fn empty() -> Self {
+        Self {
+            isa: IsaKind::Unknown,
+            kaslr_active: 0,
+            _pad0: [0; 2],
+            node_count: 0,
+            total_ram_mb: 0,
+            rsdp_or_dtb_phys: 0,
+            ecam_base: 0,
+            intc_base: 0,
+            timer_base: 0,
+            profile_crc32: 0,
+            _pad1: 0,
+            nodes: [TelemetryNodeSummary::empty(); MAX_TELEMETRY_NODES],
+        }
+    }
+}
+
+/// Top-level ABI handshake passed from `abanto-kernel.akb` to `asutra_gui_abi_entry`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GuiAbiHandshake {
+    pub abi_version: u32,
+    pub _pad: u32,
+    pub surface: GuiSurfaceGrant,
+    pub telemetry: KernelTelemetryView,
+}
+
+/// Function pointer signature for the independent `asutra-gui.aui` module entry point.
+pub type GuiAbiEntryFn = extern "C" fn(*const GuiAbiHandshake) -> i32;
 """,
 )
 
@@ -1491,8 +1791,331 @@ pub mod hal;
 pub mod hotplug;
 pub mod ipc;
 pub mod memory;
+pub mod module_loader;
 pub mod profile;
 pub mod scheduler;
+""",
+)
+
+reg(
+    "crates/abanto-kernel/src/module_loader.rs",
+    """
+//! Pure `#![no_std]` Generic ELF64 PIE Module Loader.
+//! Loads independent Ring-3/userland ELF64 `ET_DYN` modules (such as `asutra-gui.aui`)
+//! from Limine preloaded module memory without linking any UI/OS code into the kernel.
+
+use core::cell::UnsafeCell;
+use core::ptr::{copy_nonoverlapping, read_unaligned, write_bytes, write_unaligned};
+
+const ELF_MAGIC: [u8; 4] = [0x7F, b'E', b'L', b'F'];
+const ELFCLASS64: u8 = 2;
+const ELFDATA2LSB: u8 = 1;
+const ET_DYN: u16 = 3;
+const PT_LOAD: u32 = 1;
+const PT_DYNAMIC: u32 = 2;
+
+const DT_NULL: i64 = 0;
+const DT_RELA: i64 = 7;
+const DT_RELASZ: i64 = 8;
+const DT_RELAENT: i64 = 9;
+
+#[cfg(target_arch = "x86_64")]
+const R_RELATIVE: u32 = 8; // R_X86_64_RELATIVE
+#[cfg(target_arch = "aarch64")]
+const R_RELATIVE: u32 = 1027; // R_AARCH64_RELATIVE
+#[cfg(target_arch = "riscv64")]
+const R_RELATIVE: u32 = 3; // R_RISCV_RELATIVE
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")))]
+const R_RELATIVE: u32 = 0;
+
+const MODULE_ARENA_SIZE: usize = 512 * 1024;
+
+#[repr(C, align(4096))]
+struct AlignedArena(UnsafeCell<[u8; MODULE_ARENA_SIZE]>);
+
+// SAFETY: Used once sequentially during kernel boot module dispatch.
+unsafe impl Sync for AlignedArena {}
+
+static MODULE_ARENA: AlignedArena = AlignedArena(UnsafeCell::new([0u8; MODULE_ARENA_SIZE]));
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Elf64Ehdr {
+    e_ident: [u8; 16],
+    e_type: u16,
+    e_machine: u16,
+    e_version: u32,
+    e_entry: u64,
+    e_phoff: u64,
+    e_shoff: u64,
+    e_flags: u32,
+    e_ehsize: u16,
+    e_phentsize: u16,
+    e_phnum: u16,
+    e_shentsize: u16,
+    e_shnum: u16,
+    e_shstrndx: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Elf64Phdr {
+    p_type: u32,
+    p_flags: u32,
+    p_offset: u64,
+    p_vaddr: u64,
+    p_paddr: u64,
+    p_filesz: u64,
+    p_memsz: u64,
+    p_align: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Elf64Dyn {
+    d_tag: i64,
+    d_val: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Elf64Rela {
+    r_offset: u64,
+    r_info: u64,
+    r_addend: i64,
+}
+
+/// Ensures mapped pages covering `[start_va, start_va + size)` are executable.
+#[cfg(target_arch = "x86_64")]
+fn make_arena_executable(start_va: u64, size: usize, hhdm_offset: u64) -> bool {
+    const IA32_EFER: u32 = 0xC000_0080;
+    const EFER_NXE: u64 = 1 << 11;
+    const CR4_LA57: u64 = 1 << 12;
+    const PTE_PRESENT: u64 = 1 << 0;
+    const PTE_HUGE: u64 = 1 << 7;
+    const PTE_NX: u64 = 1 << 63;
+    const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+
+    let efer_lo: u32;
+    let efer_hi: u32;
+    let cr3: u64;
+    let cr4: u64;
+    // SAFETY: Reading privileged x86_64 paging control registers in Ring-0.
+    unsafe {
+        core::arch::asm!(
+            "rdmsr",
+            in("ecx") IA32_EFER,
+            out("eax") efer_lo,
+            out("edx") efer_hi,
+            options(nomem, nostack, preserves_flags),
+        );
+        core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
+        core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+    }
+    let efer = ((efer_hi as u64) << 32) | (efer_lo as u64);
+    if (efer & EFER_NXE) == 0 {
+        return true;
+    }
+
+    let top_level: u32 = if (cr4 & CR4_LA57) != 0 { 4 } else { 3 };
+    let first_page = start_va & !0xFFF;
+    let last_page = start_va.saturating_add(size as u64).saturating_add(0xFFF) & !0xFFF;
+    let mut va = first_page;
+
+    while va < last_page {
+        let mut table_phys = cr3 & ADDR_MASK;
+        let mut level = top_level;
+        loop {
+            let shift = 12 + level * 9;
+            let idx = ((va >> shift) & 0x1FF) as usize;
+            let entry_virt = table_phys.wrapping_add(hhdm_offset) as *mut u64;
+            // SAFETY: Limine maps all page-table physical pages writable via HHDM.
+            let entry = unsafe { core::ptr::read_volatile(entry_virt.add(idx)) };
+            if (entry & PTE_PRESENT) == 0 {
+                return false;
+            }
+            if (entry & PTE_NX) != 0 {
+                unsafe { core::ptr::write_volatile(entry_virt.add(idx), entry & !PTE_NX) };
+            }
+            if level == 0 || (level <= 2 && (entry & PTE_HUGE) != 0) {
+                unsafe {
+                    core::arch::asm!("invlpg [{}]", in(reg) va, options(nostack, preserves_flags));
+                }
+                break;
+            }
+            table_phys = entry & ADDR_MASK;
+            level -= 1;
+        }
+        va = va.saturating_add(4096);
+    }
+
+    // Flush TLB cleanly across paging caches after updating NX bits.
+    unsafe {
+        core::arch::asm!(
+            "mov rax, cr3",
+            "mov cr3, rax",
+            out("rax") _,
+            options(nostack, preserves_flags),
+        );
+    }
+    true
+}
+
+#[cfg(target_arch = "aarch64")]
+fn make_arena_executable(_start_va: u64, _size: usize, _hhdm_offset: u64) -> bool {
+    // SAFETY: Synchronize data/instruction caches before branching to loaded code.
+    unsafe {
+        core::arch::asm!("dsb ish", "isb", options(nostack, preserves_flags));
+    }
+    true
+}
+
+#[cfg(target_arch = "riscv64")]
+fn make_arena_executable(_start_va: u64, _size: usize, _hhdm_offset: u64) -> bool {
+    // SAFETY: Fence instruction stream after loading module bytes.
+    unsafe {
+        core::arch::asm!("fence.i", options(nostack, preserves_flags));
+    }
+    true
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")))]
+fn make_arena_executable(_start_va: u64, _size: usize, _hhdm_offset: u64) -> bool {
+    false
+}
+
+/// Validates, maps, relocates, and returns the entry address of a standalone
+/// position-independent ELF64 `ET_DYN` module preloaded by Limine.
+pub fn load_elf64_module(mod_addr: u64, mod_size: u64, hhdm_offset: u64) -> Option<u64> {
+    if mod_addr == 0 || (mod_size as usize) < core::mem::size_of::<Elf64Ehdr>() {
+        return None;
+    }
+    let src = mod_addr as *const u8;
+    let file_len = mod_size as usize;
+
+    // SAFETY: `src..src + file_len` is validated non-null and sized by Limine.
+    let ehdr: Elf64Ehdr = unsafe { read_unaligned(src.cast::<Elf64Ehdr>()) };
+    if ehdr.e_ident[0..4] != ELF_MAGIC
+        || ehdr.e_ident[4] != ELFCLASS64
+        || ehdr.e_ident[5] != ELFDATA2LSB
+        || ehdr.e_type != ET_DYN
+        || ehdr.e_phnum == 0
+        || (ehdr.e_phentsize as usize) < core::mem::size_of::<Elf64Phdr>()
+    {
+        return None;
+    }
+
+    let ph_end = (ehdr.e_phoff as usize)
+        .checked_add((ehdr.e_phnum as usize).checked_mul(ehdr.e_phentsize as usize)?)?;
+    if ph_end > file_len {
+        return None;
+    }
+
+    // Pass 1: measure required virtual span and locate PT_DYNAMIC.
+    let mut max_vaddr: usize = 0;
+    let mut dyn_offset: usize = 0;
+    let mut dyn_filesz: usize = 0;
+    let mut i = 0usize;
+    while i < ehdr.e_phnum as usize {
+        let ph_ptr = unsafe { src.add(ehdr.e_phoff as usize + i * ehdr.e_phentsize as usize) };
+        let ph: Elf64Phdr = unsafe { read_unaligned(ph_ptr.cast::<Elf64Phdr>()) };
+        if ph.p_type == PT_LOAD {
+            let seg_end = (ph.p_vaddr as usize).checked_add(ph.p_memsz as usize)?;
+            let file_end = (ph.p_offset as usize).checked_add(ph.p_filesz as usize)?;
+            if file_end > file_len || ph.p_filesz > ph.p_memsz {
+                return None;
+            }
+            if seg_end > max_vaddr {
+                max_vaddr = seg_end;
+            }
+        } else if ph.p_type == PT_DYNAMIC {
+            let file_end = (ph.p_offset as usize).checked_add(ph.p_filesz as usize)?;
+            if file_end > file_len {
+                return None;
+            }
+            dyn_offset = ph.p_offset as usize;
+            dyn_filesz = ph.p_filesz as usize;
+        }
+        i += 1;
+    }
+
+    if max_vaddr == 0 || max_vaddr > MODULE_ARENA_SIZE || (ehdr.e_entry as usize) >= max_vaddr {
+        return None;
+    }
+
+    // SAFETY: Exclusively owned single-core boot loader arena.
+    let arena = unsafe { (*MODULE_ARENA.0.get()).as_mut_ptr() };
+    let load_base = arena as u64;
+    unsafe { write_bytes(arena, 0, max_vaddr) };
+
+    // Pass 2: copy PT_LOAD segments into the 4KB-aligned arena.
+    i = 0;
+    while i < ehdr.e_phnum as usize {
+        let ph_ptr = unsafe { src.add(ehdr.e_phoff as usize + i * ehdr.e_phentsize as usize) };
+        let ph: Elf64Phdr = unsafe { read_unaligned(ph_ptr.cast::<Elf64Phdr>()) };
+        if ph.p_type == PT_LOAD && ph.p_filesz > 0 {
+            unsafe {
+                copy_nonoverlapping(
+                    src.add(ph.p_offset as usize),
+                    arena.add(ph.p_vaddr as usize),
+                    ph.p_filesz as usize,
+                );
+            }
+        }
+        i += 1;
+    }
+
+    // Pass 3: apply RELATIVE relocations from PT_DYNAMIC (.rela.dyn).
+    if dyn_filesz >= core::mem::size_of::<Elf64Dyn>() {
+        let mut dt_rela: u64 = 0;
+        let mut dt_relasz: u64 = 0;
+        let mut dt_relaent: u64 = core::mem::size_of::<Elf64Rela>() as u64;
+        let dyn_count = dyn_filesz / core::mem::size_of::<Elf64Dyn>();
+        let mut d = 0usize;
+        while d < dyn_count {
+            let dyn_ptr = unsafe { src.add(dyn_offset + d * core::mem::size_of::<Elf64Dyn>()) };
+            let entry: Elf64Dyn = unsafe { read_unaligned(dyn_ptr.cast::<Elf64Dyn>()) };
+            match entry.d_tag {
+                DT_NULL => break,
+                DT_RELA => dt_rela = entry.d_val,
+                DT_RELASZ => dt_relasz = entry.d_val,
+                DT_RELAENT => dt_relaent = entry.d_val,
+                _ => {}
+            }
+            d += 1;
+        }
+        if dt_rela != 0 && dt_relasz > 0 && dt_relaent as usize >= core::mem::size_of::<Elf64Rela>() {
+            let rela_end = (dt_rela as usize).checked_add(dt_relasz as usize)?;
+            if rela_end > max_vaddr {
+                return None;
+            }
+            let mut off = dt_rela as usize;
+            while off < rela_end {
+                let rela: Elf64Rela = unsafe { read_unaligned(arena.add(off).cast::<Elf64Rela>()) };
+                let r_type = (rela.r_info & 0xFFFF_FFFF) as u32;
+                if r_type == 0 {
+                    // R_*_NONE
+                } else if r_type == R_RELATIVE {
+                    let target_off = rela.r_offset as usize;
+                    if target_off.checked_add(8)? > max_vaddr {
+                        return None;
+                    }
+                    let relocated = (load_base as i64).wrapping_add(rela.r_addend) as u64;
+                    unsafe { write_unaligned(arena.add(target_off).cast::<u64>(), relocated) };
+                } else {
+                    return None;
+                }
+                off = off.checked_add(dt_relaent as usize)?;
+            }
+        }
+    }
+
+    if !make_arena_executable(load_base, max_vaddr, hhdm_offset) {
+        return None;
+    }
+
+    Some(load_base.wrapping_add(ehdr.e_entry))
+}
 """,
 )
 
@@ -1531,9 +2154,12 @@ reg(
 //! Zero external crates, zero hardcoded MMIO/port addresses.
 //! Supports x86_64 (BIOS/UEFI), ARM64 (UEFI/DTB), and RISC-V 64 via Limine.
 
-use crate::{capability, discovery, hal, hotplug, ipc, memory, profile, scheduler};
+use crate::{capability, discovery, hal, hotplug, ipc, memory, module_loader, profile, scheduler};
 use abanto_abi::{
-    Akb9Header, BootHandoff, BootModule, FbInfo, IsaKind, MemRegion, AKB9_MAGIC, MAX_BOOT_MODULES,
+    Akb9Header, BootHandoff, BootModule, CapPerm, DeviceClass, FbInfo, GuiAbiEntryFn,
+    GuiAbiHandshake, GuiSurfaceGrant, IsaKind, KernelTelemetryView, MemRegion,
+    SavedHardwareProfile, TelemetryNodeSummary, AKB9_MAGIC, GUI_ABI_VERSION, MAX_BOOT_MODULES,
+    MAX_TELEMETRY_NODES,
 };
 use core::cell::UnsafeCell;
 use core::ptr::write_volatile;
@@ -1994,30 +2620,6 @@ fn collect_limine_handoff() -> BootHandoff {
     bh
 }
 
-/// Paints a visual boot status band onto the Limine framebuffer (zero hardcoded addresses).
-fn render_boot_banner(fb: &FbInfo, ok: bool) {
-    if fb.phys_addr == 0 || fb.width == 0 || fb.height == 0 || fb.stride_pixels == 0 {
-        return;
-    }
-    let bar_h = fb.height.min(18);
-    let color: u32 = if ok { 0x000E_A5E9 } else { 0x00EF_4444 };
-    let base = fb.phys_addr as *mut u32;
-    let max_px = (fb.size_bytes / 4) as usize;
-    let mut y = 0u32;
-    while y < bar_h {
-        let mut x = 0u32;
-        while x < fb.width {
-            let idx = (y as usize) * (fb.stride_pixels as usize) + (x as usize);
-            if idx < max_px {
-                // SAFETY: Bounded by `max_px` from Limine framebuffer pitch * height.
-                unsafe { write_volatile(base.add(idx), color) };
-            }
-            x += 1;
-        }
-        y += 1;
-    }
-}
-
 /// Emits a zero-hardcoded-address boot message to ACPI SPCR / DTB-discovered UART if present.
 fn emit_dynamic_serial(addr_space: u8, base: u64, hhdm_offset: u64, msg: &[u8]) {
     if addr_space == 0 || base == 0 {
@@ -2046,6 +2648,96 @@ fn emit_dynamic_serial(addr_space: u8, base: u64, hhdm_offset: u64, msg: &[u8]) 
     }
 }
 
+/// Builds the read-only `KernelTelemetryView` exported across the `Kernel -> GUI` ABI.
+fn build_telemetry_view(handoff: &BootHandoff, active: &SavedHardwareProfile) -> KernelTelemetryView {
+    let mut total_ram_bytes: u64 = 0;
+    let mut r = 0usize;
+    while r < handoff.region_count && r < handoff.regions.len() {
+        let reg = handoff.regions[r];
+        if reg.kind == 1 || reg.kind == 3 {
+            total_ram_bytes = total_ram_bytes.saturating_add(reg.length);
+        }
+        r += 1;
+    }
+
+    let req_runtime_addr = (&LIMINE_REQ_START as *const LimineMarkersStart) as u64;
+    let kaslr_active = if req_runtime_addr != 0xFFFF_FFFF_8000_0000 { 1u8 } else { 0u8 };
+    let rsdp_or_dtb_phys = if handoff.rsdp_phys != 0 { handoff.rsdp_phys } else { handoff.dtb_phys };
+
+    let mut view = KernelTelemetryView::empty();
+    view.isa = active.isa;
+    view.kaslr_active = kaslr_active;
+    view.node_count = active.node_count;
+    view.total_ram_mb = total_ram_bytes / (1024 * 1024);
+    view.rsdp_or_dtb_phys = rsdp_or_dtb_phys;
+    view.ecam_base = active.ecam_base;
+    view.intc_base = active.intc_base;
+    view.timer_base = active.timer_base;
+    view.profile_crc32 = active.crc32;
+
+    let count = (active.node_count as usize).min(MAX_TELEMETRY_NODES);
+    let mut i = 0usize;
+    while i < count {
+        let n = active.nodes[i];
+        view.nodes[i] = TelemetryNodeSummary {
+            bus: n.bus,
+            dev: n.device,
+            func: n.function,
+            logical_class: n.logical_class,
+            irq_vector: n.irq_vector,
+            bar0_phys: n.bars[0].phys_addr,
+        };
+        i += 1;
+    }
+    view
+}
+
+/// Dispatches the independent `asutra-gui.aui` ELF64 module via capability-gated GUI ABI.
+fn dispatch_independent_gui(handoff: &BootHandoff, active: &SavedHardwareProfile) -> i32 {
+    let mut gui_mod = BootModule::empty();
+    let mut i = 0usize;
+    while i < handoff.module_count && i < MAX_BOOT_MODULES {
+        if handoff.modules[i].kind == 3 && handoff.modules[i].addr != 0 {
+            gui_mod = handoff.modules[i];
+            break;
+        }
+        i += 1;
+    }
+    if gui_mod.addr == 0 {
+        return -10;
+    }
+
+    let Some(entry_addr) =
+        module_loader::load_elf64_module(gui_mod.addr, gui_mod.size, handoff.hhdm_offset)
+    else {
+        return -11;
+    };
+
+    let fb_cap = capability::mint_for_node(
+        0,
+        DeviceClass::DisplayGpu,
+        handoff.fb.phys_addr,
+        handoff.fb.size_bytes,
+        0,
+        CapPerm::MMIO_READ | CapPerm::MMIO_WRITE | CapPerm::FB_PRESENT,
+    );
+
+    let handshake = GuiAbiHandshake {
+        abi_version: GUI_ABI_VERSION,
+        _pad: 0,
+        surface: GuiSurfaceGrant {
+            cap: fb_cap,
+            fb: handoff.fb,
+            hid_event_ring: &ipc::GUI_EVENT_RING as *const _,
+        },
+        telemetry: build_telemetry_view(handoff, active),
+    };
+
+    // SAFETY: `entry_addr` is a validated, relocated `ET_DYN` ELF64 entry point matching `GuiAbiEntryFn`.
+    let entry_fn: GuiAbiEntryFn = unsafe { core::mem::transmute(entry_addr) };
+    entry_fn(&handshake)
+}
+
 /// Primary Limine ELF64 entry point referenced by `ENTRY(abanto_limine_entry)`.
 #[no_mangle]
 #[link_section = ".text.boot"]
@@ -2062,13 +2754,12 @@ pub extern "C" fn abanto_limine_entry() -> ! {
 }
 
 /// Single unified Rust core entered across x86_64, ARM64, and RISC-V 64.
+/// Strictly UI-free: all graphics and font rendering live inside `asutra-gui.aui`.
 #[no_mangle]
 pub extern "Rust" fn abanto_universal_main(mut handoff: BootHandoff) -> ! {
     if handoff.isa == IsaKind::Unknown {
         handoff.isa = detect_isa();
     }
-
-    render_boot_banner(&handoff.fb, true);
 
     // 1. Initialize static frame allocator from Limine memory map.
     memory::init_from_handoff(&handoff);
@@ -2095,7 +2786,7 @@ pub extern "Rust" fn abanto_universal_main(mut handoff: BootHandoff) -> ! {
         handoff.serial_addr_space,
         handoff.serial_base,
         handoff.hhdm_offset,
-        b"[ABANTO-KERNEL v9.0] Limine boot OK; dynamic discovery complete.\\r\\n",
+        b"[ABANTO-KERNEL v9.0] Limine PIE/KASLR boot OK; zero-knowledge scan sealed.\\r\\n",
     );
 
     // 5. Initialize interrupt controller & timer via HHDM-translated dynamic bases.
@@ -2104,7 +2795,21 @@ pub extern "Rust" fn abanto_universal_main(mut handoff: BootHandoff) -> ! {
     let timer_virt = if active.timer_base != 0 { active.timer_base + handoff.hhdm_offset } else { 0 };
     hal::init_platform(active.isa, intc_virt, timer_virt);
 
-    // 6. Start live hot-plug monitor loop and dispatch Ring-3 scheduler ticks.
+    // 6. Invoke independent `asutra-gui.aui` across capability-gated GUI ABI boundary.
+    let gui_rc = dispatch_independent_gui(&handoff, &active);
+    let gui_msg = if gui_rc == 0 {
+        b"[ABANTO-KERNEL v9.0] GUI ABI handoff OK (asutra-gui.aui active).\\r\\n".as_slice()
+    } else {
+        b"[ABANTO-KERNEL v9.0] GUI ABI handoff skipped/failed (headless mode).\\r\\n".as_slice()
+    };
+    emit_dynamic_serial(
+        handoff.serial_addr_space,
+        handoff.serial_base,
+        handoff.hhdm_offset,
+        gui_msg,
+    );
+
+    // 7. Start live hot-plug monitor loop and dispatch Ring-3 scheduler ticks.
     hotplug::init_monitor();
     scheduler::spawn_core_service(1, 0); // Ring-3 abanto-os.aos
     scheduler::spawn_core_service(2, 1); // Ring-3 abanto-drivers.adm
@@ -4105,24 +4810,35 @@ reg(
 #![deny(unsafe_op_in_unsafe_fn)]
 
 //! ASUTRA GUI v9.0 (asutra-gui.aui) — Independent Core 03.
-//! Self-contained 3D/2D Compositor, Window Manager, and AEP8 Sandboxed App Loader.
+//! Self-contained 2D/3D Compositor, embedded 8x8 bitmap font, and AEP8 App Loader.
+//! Communicates with `abanto-kernel.akb` exclusively via the capability-gated GUI ABI.
 
 pub mod aep_loader;
 pub mod compositor;
+pub mod font8x8;
 
-use abanto_abi::FbInfo;
+use abanto_abi::{CapPerm, GuiAbiHandshake, GUI_ABI_VERSION};
 use core::panic::PanicInfo;
 
+/// Capability-gated ABI entry point invoked by `abanto-kernel.akb` after loading `asutra-gui.aui`.
 #[no_mangle]
-pub extern "C" fn asutra_gui_boot(fb: *const FbInfo) -> i32 {
-    if fb.is_null() {
+#[link_section = ".text.entry"]
+pub extern "C" fn asutra_gui_abi_entry(handshake: *const GuiAbiHandshake) -> i32 {
+    if handshake.is_null() {
         return -1;
     }
-    // SAFETY: Caller provides a valid firmware-discovered `FbInfo`.
-    let info = unsafe { *fb };
-    compositor::init(&info);
+    // SAFETY: Caller passes a valid `GuiAbiHandshake` across the C ABI boundary.
+    let hs = unsafe { &*handshake };
+    if hs.abi_version != GUI_ABI_VERSION {
+        return -2;
+    }
+    // Zero-trust gate: refuse to touch framebuffer memory without `CapPerm::FB_PRESENT`.
+    if !hs.surface.cap.has_perm(CapPerm::FB_PRESENT) {
+        return -3;
+    }
+    compositor::init(&hs.surface.fb);
     aep_loader::register_builtin_manifests();
-    compositor::render_desktop_frame(&info);
+    compositor::render_desktop_with_telemetry(&hs.surface.fb, &hs.telemetry);
     0
 }
 
@@ -4137,14 +4853,146 @@ fn gui_panic(_info: &PanicInfo<'_>) -> ! {
 )
 
 reg(
+    "crates/asutra-gui/src/font8x8.rs",
+    """
+//! Pure `#![no_std]`, zero-heap embedded 8x8 ASCII bitmap font (0x20..=0x7E).
+//! Owned exclusively by `asutra-gui.aui` — never linked into `abanto-kernel.akb`.
+
+pub const FONT8X8_ASCII: [[u8; 8]; 95] = [
+    [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], // ' '
+    [0x18, 0x3C, 0x3C, 0x18, 0x18, 0x00, 0x18, 0x00], // '!'
+    [0x36, 0x36, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], // '"'
+    [0x36, 0x36, 0x7F, 0x36, 0x7F, 0x36, 0x36, 0x00], // '#'
+    [0x0C, 0x3E, 0x03, 0x1E, 0x30, 0x1F, 0x0C, 0x00], // '$'
+    [0x00, 0x63, 0x33, 0x18, 0x0C, 0x66, 0x63, 0x00], // '%'
+    [0x1C, 0x36, 0x1C, 0x6E, 0x3B, 0x33, 0x6E, 0x00], // '&'
+    [0x06, 0x06, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00], // '\\''
+    [0x18, 0x0C, 0x06, 0x06, 0x06, 0x0C, 0x18, 0x00], // '('
+    [0x06, 0x0C, 0x18, 0x18, 0x18, 0x0C, 0x06, 0x00], // ')'
+    [0x00, 0x66, 0x3C, 0xFF, 0x3C, 0x66, 0x00, 0x00], // '*'
+    [0x00, 0x0C, 0x0C, 0x3F, 0x0C, 0x0C, 0x00, 0x00], // '+'
+    [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C, 0x06], // ','
+    [0x00, 0x00, 0x00, 0x3F, 0x00, 0x00, 0x00, 0x00], // '-'
+    [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C, 0x00], // '.'
+    [0x60, 0x30, 0x18, 0x0C, 0x06, 0x03, 0x01, 0x00], // '/'
+    [0x3E, 0x63, 0x73, 0x7B, 0x6F, 0x67, 0x3E, 0x00], // '0'
+    [0x0C, 0x0E, 0x0C, 0x0C, 0x0C, 0x0C, 0x3F, 0x00], // '1'
+    [0x1E, 0x33, 0x30, 0x1C, 0x06, 0x33, 0x3F, 0x00], // '2'
+    [0x1E, 0x33, 0x30, 0x1C, 0x30, 0x33, 0x1E, 0x00], // '3'
+    [0x38, 0x3C, 0x36, 0x33, 0x7F, 0x30, 0x78, 0x00], // '4'
+    [0x3F, 0x03, 0x1F, 0x30, 0x30, 0x33, 0x1E, 0x00], // '5'
+    [0x1C, 0x06, 0x03, 0x1F, 0x33, 0x33, 0x1E, 0x00], // '6'
+    [0x3F, 0x33, 0x30, 0x18, 0x0C, 0x0C, 0x0C, 0x00], // '7'
+    [0x1E, 0x33, 0x33, 0x1E, 0x33, 0x33, 0x1E, 0x00], // '8'
+    [0x1E, 0x33, 0x33, 0x3E, 0x30, 0x18, 0x0E, 0x00], // '9'
+    [0x00, 0x0C, 0x0C, 0x00, 0x00, 0x0C, 0x0C, 0x00], // ':'
+    [0x00, 0x0C, 0x0C, 0x00, 0x00, 0x0C, 0x0C, 0x06], // ';'
+    [0x18, 0x0C, 0x06, 0x03, 0x06, 0x0C, 0x18, 0x00], // '<'
+    [0x00, 0x00, 0x3F, 0x00, 0x00, 0x3F, 0x00, 0x00], // '='
+    [0x06, 0x0C, 0x18, 0x30, 0x18, 0x0C, 0x06, 0x00], // '>'
+    [0x1E, 0x33, 0x30, 0x18, 0x0C, 0x00, 0x0C, 0x00], // '?'
+    [0x3E, 0x63, 0x7B, 0x7B, 0x7B, 0x03, 0x1E, 0x00], // '@'
+    [0x0C, 0x1E, 0x33, 0x33, 0x3F, 0x33, 0x33, 0x00], // 'A'
+    [0x3F, 0x66, 0x66, 0x3E, 0x66, 0x66, 0x3F, 0x00], // 'B'
+    [0x3C, 0x66, 0x03, 0x03, 0x03, 0x66, 0x3C, 0x00], // 'C'
+    [0x1F, 0x36, 0x66, 0x66, 0x66, 0x36, 0x1F, 0x00], // 'D'
+    [0x7F, 0x46, 0x16, 0x1E, 0x16, 0x46, 0x7F, 0x00], // 'E'
+    [0x7F, 0x46, 0x16, 0x1E, 0x16, 0x06, 0x0F, 0x00], // 'F'
+    [0x3C, 0x66, 0x03, 0x03, 0x73, 0x66, 0x7C, 0x00], // 'G'
+    [0x33, 0x33, 0x33, 0x3F, 0x33, 0x33, 0x33, 0x00], // 'H'
+    [0x1E, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C, 0x1E, 0x00], // 'I'
+    [0x78, 0x30, 0x30, 0x30, 0x33, 0x33, 0x1E, 0x00], // 'J'
+    [0x67, 0x66, 0x36, 0x1E, 0x36, 0x66, 0x67, 0x00], // 'K'
+    [0x0F, 0x06, 0x06, 0x06, 0x46, 0x66, 0x7F, 0x00], // 'L'
+    [0x63, 0x77, 0x7F, 0x7F, 0x6B, 0x63, 0x63, 0x00], // 'M'
+    [0x63, 0x67, 0x6F, 0x7B, 0x73, 0x63, 0x63, 0x00], // 'N'
+    [0x1C, 0x36, 0x63, 0x63, 0x63, 0x36, 0x1C, 0x00], // 'O'
+    [0x3F, 0x66, 0x66, 0x3E, 0x06, 0x06, 0x0F, 0x00], // 'P'
+    [0x1E, 0x33, 0x33, 0x33, 0x3B, 0x1E, 0x38, 0x00], // 'Q'
+    [0x3F, 0x66, 0x66, 0x3E, 0x36, 0x66, 0x67, 0x00], // 'R'
+    [0x1E, 0x33, 0x07, 0x0E, 0x38, 0x33, 0x1E, 0x00], // 'S'
+    [0x3F, 0x2D, 0x0C, 0x0C, 0x0C, 0x0C, 0x1E, 0x00], // 'T'
+    [0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x3F, 0x00], // 'U'
+    [0x33, 0x33, 0x33, 0x33, 0x33, 0x1E, 0x0C, 0x00], // 'V'
+    [0x63, 0x63, 0x63, 0x6B, 0x7F, 0x77, 0x63, 0x00], // 'W'
+    [0x63, 0x63, 0x36, 0x1C, 0x1C, 0x36, 0x63, 0x00], // 'X'
+    [0x33, 0x33, 0x33, 0x1E, 0x0C, 0x0C, 0x1E, 0x00], // 'Y'
+    [0x7F, 0x63, 0x31, 0x18, 0x4C, 0x66, 0x7F, 0x00], // 'Z'
+    [0x1E, 0x06, 0x06, 0x06, 0x06, 0x06, 0x1E, 0x00], // '['
+    [0x03, 0x06, 0x0C, 0x18, 0x30, 0x60, 0x40, 0x00], // '\\\\'
+    [0x1E, 0x18, 0x18, 0x18, 0x18, 0x18, 0x1E, 0x00], // ']'
+    [0x08, 0x1C, 0x36, 0x63, 0x00, 0x00, 0x00, 0x00], // '^'
+    [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF], // '_'
+    [0x0C, 0x0C, 0x18, 0x00, 0x00, 0x00, 0x00, 0x00], // '`'
+    [0x00, 0x00, 0x1E, 0x30, 0x3E, 0x33, 0x6E, 0x00], // 'a'
+    [0x07, 0x06, 0x06, 0x3E, 0x66, 0x66, 0x3B, 0x00], // 'b'
+    [0x00, 0x00, 0x1E, 0x33, 0x03, 0x33, 0x1E, 0x00], // 'c'
+    [0x38, 0x30, 0x30, 0x3E, 0x33, 0x33, 0x6E, 0x00], // 'd'
+    [0x00, 0x00, 0x1E, 0x33, 0x3F, 0x03, 0x1E, 0x00], // 'e'
+    [0x1C, 0x36, 0x06, 0x0F, 0x06, 0x06, 0x0F, 0x00], // 'f'
+    [0x00, 0x00, 0x6E, 0x33, 0x33, 0x3E, 0x30, 0x1F], // 'g'
+    [0x07, 0x06, 0x36, 0x6E, 0x66, 0x66, 0x67, 0x00], // 'h'
+    [0x0C, 0x00, 0x0E, 0x0C, 0x0C, 0x0C, 0x1E, 0x00], // 'i'
+    [0x30, 0x00, 0x30, 0x30, 0x30, 0x33, 0x33, 0x1E], // 'j'
+    [0x07, 0x06, 0x66, 0x36, 0x1E, 0x36, 0x67, 0x00], // 'k'
+    [0x0E, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C, 0x1E, 0x00], // 'l'
+    [0x00, 0x00, 0x33, 0x7F, 0x7F, 0x6B, 0x63, 0x00], // 'm'
+    [0x00, 0x00, 0x1F, 0x33, 0x33, 0x33, 0x33, 0x00], // 'n'
+    [0x00, 0x00, 0x1E, 0x33, 0x33, 0x33, 0x1E, 0x00], // 'o'
+    [0x00, 0x00, 0x3B, 0x66, 0x66, 0x3E, 0x06, 0x0F], // 'p'
+    [0x00, 0x00, 0x6E, 0x33, 0x33, 0x3E, 0x30, 0x78], // 'q'
+    [0x00, 0x00, 0x3B, 0x6E, 0x66, 0x06, 0x0F, 0x00], // 'r'
+    [0x00, 0x00, 0x3E, 0x03, 0x1E, 0x30, 0x1F, 0x00], // 's'
+    [0x08, 0x0C, 0x3E, 0x0C, 0x0C, 0x2C, 0x18, 0x00], // 't'
+    [0x00, 0x00, 0x33, 0x33, 0x33, 0x33, 0x6E, 0x00], // 'u'
+    [0x00, 0x00, 0x33, 0x33, 0x33, 0x1E, 0x0C, 0x00], // 'v'
+    [0x00, 0x00, 0x63, 0x6B, 0x7F, 0x7F, 0x36, 0x00], // 'w'
+    [0x00, 0x00, 0x63, 0x36, 0x1C, 0x36, 0x63, 0x00], // 'x'
+    [0x00, 0x00, 0x33, 0x33, 0x33, 0x3E, 0x30, 0x1F], // 'y'
+    [0x00, 0x00, 0x3F, 0x19, 0x0C, 0x26, 0x3F, 0x00], // 'z'
+    [0x38, 0x0C, 0x0C, 0x07, 0x0C, 0x0C, 0x38, 0x00], // '{'
+    [0x18, 0x18, 0x18, 0x00, 0x18, 0x18, 0x18, 0x00], // '|'
+    [0x07, 0x0C, 0x0C, 0x38, 0x0C, 0x0C, 0x07, 0x00], // '}'
+    [0x6E, 0x3B, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], // '~'
+];
+
+#[inline]
+pub fn glyph(ch: u8) -> [u8; 8] {
+    if (0x20..=0x7E).contains(&ch) {
+        FONT8X8_ASCII[(ch - 0x20) as usize]
+    } else {
+        FONT8X8_ASCII[0]
+    }
+}
+""",
+)
+
+reg(
     "crates/asutra-gui/src/compositor.rs",
     """
-//! Zero-Heap 2D/3D Window Compositor with Optional Ray-Tracing Hook Interface.
+//! Zero-Heap 2D/3D Cyber-Slate Desktop Compositor (`asutra-gui.aui`).
+//! Renders the dual-window desktop and live `KernelTelemetryView` using the
+//! embedded `font8x8` bitmap font over the capability-granted framebuffer.
 
-use abanto_abi::FbInfo;
+use crate::font8x8;
+use abanto_abi::{DeviceClass, FbInfo, IsaKind, KernelTelemetryView, MAX_TELEMETRY_NODES};
 use core::cell::UnsafeCell;
 
 pub const MAX_WINDOWS: usize = 16;
+
+// Dark cyber-slate palette (#0B1120 desktop, #0F172A topbar, #111827 window surface)
+const COL_BG: u32 = 0x000B_1120;
+const COL_GRID: u32 = 0x0013_1C31;
+const COL_TOPBAR: u32 = 0x000F_172A;
+const COL_BORDER: u32 = 0x0033_4155;
+const COL_WIN_BODY: u32 = 0x0011_1827;
+const COL_CARD: u32 = 0x0018_2234;
+const COL_SKY: u32 = 0x000E_A5E9;
+const COL_EMERALD: u32 = 0x0010_B981;
+const COL_AMBER: u32 = 0x00F5_9E0B;
+const COL_SLATE_TXT: u32 = 0x0094_A3B8;
+const COL_WHITE: u32 = 0x00F8_FAFC;
+const COL_MUTED_RED: u32 = 0x00EF_4444;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -4174,7 +5022,7 @@ struct CompositorState {
 
 struct SyncCompositor(UnsafeCell<CompositorState>);
 
-// SAFETY: Owned exclusively by the Ring-3 GUI compositor thread.
+// SAFETY: Owned exclusively by the independent GUI compositor module.
 unsafe impl Sync for SyncCompositor {}
 
 static COMP: SyncCompositor = SyncCompositor(UnsafeCell::new(CompositorState {
@@ -4188,64 +5036,388 @@ pub fn init(fb: &FbInfo) {
     let st = unsafe { &mut *COMP.0.get() };
     st.width = fb.width;
     st.height = fb.height;
+
+    let pad: u32 = if fb.width >= 960 { 24 } else { 12 };
+    let top_y: u32 = 44;
+    let avail_w = fb.width.saturating_sub(pad * 3);
+    let left_w = (avail_w * 42) / 100;
+    let right_w = avail_w.saturating_sub(left_w);
+    let win_h = fb.height.saturating_sub(top_y + 24);
+
     st.windows[0] = WindowSurface {
         id: 1,
         visible: 1,
         z_order: 1,
-        x: 64,
-        y: 64,
-        w: 640,
-        h: 400,
+        x: pad as i32,
+        y: top_y as i32,
+        w: left_w,
+        h: win_h,
         depth_z: 10,
-        accent_argb: 0xFF00_B4D8,
+        accent_argb: COL_SKY,
     };
     st.windows[1] = WindowSurface {
         id: 2,
         visible: 1,
         z_order: 2,
-        x: 180,
-        y: 120,
-        w: 520,
-        h: 320,
+        x: (pad * 2 + left_w) as i32,
+        y: top_y as i32,
+        w: right_w,
+        h: win_h,
         depth_z: 20,
-        accent_argb: 0xFF10_B981,
+        accent_argb: COL_EMERALD,
     };
 }
 
-/// Renders visible windows directly into the dynamically granted framebuffer surface.
-pub fn render_desktop_frame(fb: &FbInfo) {
+#[inline]
+fn put_pixel(fb: &FbInfo, x: i32, y: i32, color: u32) {
+    if x < 0 || y < 0 || (x as u32) >= fb.width || (y as u32) >= fb.height {
+        return;
+    }
+    let idx = (y as usize) * (fb.stride_pixels as usize) + (x as usize);
+    let max_px = (fb.size_bytes / 4) as usize;
+    if idx < max_px {
+        let base = fb.phys_addr as *mut u32;
+        // SAFETY: Bounded strictly by `max_px` derived from `fb.size_bytes`.
+        unsafe { core::ptr::write_volatile(base.add(idx), color) };
+    }
+}
+
+fn fill_rect(fb: &FbInfo, x: i32, y: i32, w: u32, h: u32, color: u32) {
+    let mut dy = 0u32;
+    while dy < h {
+        let py = y + dy as i32;
+        if py >= 0 && (py as u32) < fb.height {
+            let mut dx = 0u32;
+            while dx < w {
+                put_pixel(fb, x + dx as i32, py, color);
+                dx += 1;
+            }
+        }
+        dy += 1;
+    }
+}
+
+fn stroke_rect(fb: &FbInfo, x: i32, y: i32, w: u32, h: u32, color: u32) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    fill_rect(fb, x, y, w, 1, color);
+    fill_rect(fb, x, y + (h as i32) - 1, w, 1, color);
+    fill_rect(fb, x, y, 1, h, color);
+    fill_rect(fb, x + (w as i32) - 1, y, 1, h, color);
+}
+
+fn draw_char(fb: &FbInfo, x: i32, y: i32, ch: u8, color: u32, scale: i32) {
+    let bits = font8x8::glyph(ch);
+    let mut row = 0usize;
+    while row < 8 {
+        let b = bits[row];
+        let mut col = 0usize;
+        while col < 8 {
+            if (b & (1 << col)) != 0 {
+                let mut sy = 0;
+                while sy < scale {
+                    let mut sx = 0;
+                    while sx < scale {
+                        put_pixel(
+                            fb,
+                            x + (col as i32) * scale + sx,
+                            y + (row as i32) * scale + sy,
+                            color,
+                        );
+                        sx += 1;
+                    }
+                    sy += 1;
+                }
+            }
+            col += 1;
+        }
+        row += 1;
+    }
+}
+
+fn draw_text(fb: &FbInfo, x: i32, y: i32, text: &[u8], color: u32, scale: i32) {
+    let advance = 8 * scale;
+    let mut cx = x;
+    let mut i = 0usize;
+    while i < text.len() {
+        draw_char(fb, cx, y, text[i], color, scale);
+        cx += advance;
+        i += 1;
+    }
+}
+
+fn push_bytes(buf: &mut [u8], pos: &mut usize, src: &[u8]) {
+    let mut i = 0usize;
+    while i < src.len() && *pos < buf.len() {
+        buf[*pos] = src[i];
+        *pos += 1;
+        i += 1;
+    }
+}
+
+fn push_u64_dec(buf: &mut [u8], pos: &mut usize, mut val: u64) {
+    let mut tmp = [0u8; 20];
+    if val == 0 {
+        push_bytes(buf, pos, b"0");
+        return;
+    }
+    let mut n = 0usize;
+    while val > 0 && n < tmp.len() {
+        tmp[n] = b'0' + (val % 10) as u8;
+        val /= 10;
+        n += 1;
+    }
+    while n > 0 {
+        n -= 1;
+        push_bytes(buf, pos, &[tmp[n]]);
+    }
+}
+
+fn push_hex(buf: &mut [u8], pos: &mut usize, val: u64, digits: usize) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut shift = digits.saturating_mul(4);
+    while shift > 0 {
+        shift -= 4;
+        let nib = ((val >> shift) & 0xF) as usize;
+        push_bytes(buf, pos, &[HEX[nib]]);
+    }
+}
+
+fn isa_label(isa: IsaKind) -> &'static [u8] {
+    match isa {
+        IsaKind::X86_64 => b"x86_64 (UEFI/Limine)",
+        IsaKind::AArch64 => b"AArch64 (UEFI/DTB)",
+        IsaKind::RiscV64 => b"RISC-V 64 (Limine)",
+        IsaKind::Unknown => b"UNKNOWN",
+    }
+}
+
+fn class_label(cls: DeviceClass) -> &'static [u8] {
+    match cls {
+        DeviceClass::StorageNvme => b"NVME",
+        DeviceClass::StorageAhci => b"AHCI",
+        DeviceClass::StorageUfs => b"UFS ",
+        DeviceClass::UsbXhci => b"XHCI",
+        DeviceClass::UsbHid => b"HID ",
+        DeviceClass::NetworkEth => b"ETH ",
+        DeviceClass::NetworkWifi => b"WIFI",
+        DeviceClass::DisplayGpu => b"GPU ",
+        DeviceClass::Audio => b"AUD ",
+        DeviceClass::I2cBus => b"I2C ",
+        DeviceClass::InterruptCtrl => b"INTC",
+        DeviceClass::Timer => b"TMR ",
+        DeviceClass::PcieBridge => b"BRG ",
+        DeviceClass::Unknown => b"DEV ",
+    }
+}
+
+fn draw_window_chrome(fb: &FbInfo, win: &WindowSurface, title: &[u8]) {
+    fill_rect(fb, win.x, win.y, win.w, win.h, COL_WIN_BODY);
+    fill_rect(fb, win.x, win.y, win.w, 28, win.accent_argb);
+    stroke_rect(fb, win.x, win.y, win.w, win.h, COL_BORDER);
+    draw_text(fb, win.x + 12, win.y + 10, title, COL_WHITE, 1);
+
+    // Window control indicators on title bar right edge
+    let cy = win.y + 9;
+    fill_rect(fb, win.x + win.w as i32 - 50, cy, 10, 10, COL_EMERALD);
+    fill_rect(fb, win.x + win.w as i32 - 34, cy, 10, 10, COL_AMBER);
+    fill_rect(fb, win.x + win.w as i32 - 18, cy, 10, 10, COL_MUTED_RED);
+}
+
+fn draw_desktop_window(fb: &FbInfo, win: &WindowSurface, tel: &KernelTelemetryView) {
+    draw_window_chrome(fb, win, b"ASUTRA-GUI v9.0 Desktop");
+
+    let lx = win.x + 16;
+    let mut y = win.y + 44;
+    let inner_w = win.w.saturating_sub(32);
+
+    // Independence guarantee banner card
+    fill_rect(fb, lx, y, inner_w, 44, COL_CARD);
+    stroke_rect(fb, lx, y, inner_w, 44, COL_SKY);
+    draw_text(fb, lx + 12, y + 10, b"INDEPENDENCE: KERNEL != OS != GUI", COL_SKY, 1);
+    draw_text(fb, lx + 12, y + 26, b"CAP GATE    : FB_PRESENT VERIFIED", COL_EMERALD, 1);
+    y += 58;
+
+    let mut line = [0u8; 64];
+    let mut n = 0usize;
+    push_bytes(&mut line, &mut n, b"SURFACE : ");
+    push_u64_dec(&mut line, &mut n, fb.width as u64);
+    push_bytes(&mut line, &mut n, b"x");
+    push_u64_dec(&mut line, &mut n, fb.height as u64);
+    push_bytes(&mut line, &mut n, b" @ ");
+    push_u64_dec(&mut line, &mut n, fb.pixel_format as u64);
+    push_bytes(&mut line, &mut n, b"bpp");
+    draw_text(fb, lx, y, &line[..n], COL_WHITE, 1);
+    y += 18;
+
+    draw_text(fb, lx, y, b"IPC RING: SPSC<IpcMessage, 64> OK", COL_SLATE_TXT, 1);
+    y += 18;
+    draw_text(fb, lx, y, b"RENDERER: Embedded 8x8 Bitmap Font", COL_SLATE_TXT, 1);
+    y += 18;
+    draw_text(fb, lx, y, b"MODULES : abanto-os | drivers | gui", COL_SLATE_TXT, 1);
+    y += 28;
+
+    // Visual architecture stack showing clean isolation
+    let box_h: u32 = 34;
+    if y + 130 < win.y + win.h as i32 {
+        fill_rect(fb, lx, y, inner_w, box_h, 0x000C_4A6E);
+        stroke_rect(fb, lx, y, inner_w, box_h, COL_SKY);
+        draw_text(fb, lx + 10, y + 13, b"ASUTRA-GUI (.aui) - Ring-3 Renderer", COL_WHITE, 1);
+        y += box_h as i32 + 8;
+
+        fill_rect(fb, lx, y, inner_w, box_h, 0x0006_4E3B);
+        stroke_rect(fb, lx, y, inner_w, box_h, COL_EMERALD);
+        draw_text(fb, lx + 10, y + 13, b"GUI ABI v9 (GuiAbiHandshake / Cap)", COL_WHITE, 1);
+        y += box_h as i32 + 8;
+
+        fill_rect(fb, lx, y, inner_w, box_h, 0x001E_293B);
+        stroke_rect(fb, lx, y, inner_w, box_h, COL_BORDER);
+        let klabel = if tel.kaslr_active != 0 {
+            b"AK v9.0 (.akb) UI-FREE + KASLR ON".as_slice()
+        } else {
+            b"AK v9.0 (.akb) UI-FREE + STATIC".as_slice()
+        };
+        draw_text(fb, lx + 10, y + 13, klabel, COL_SLATE_TXT, 1);
+    }
+}
+
+fn draw_telemetry_window(fb: &FbInfo, win: &WindowSurface, tel: &KernelTelemetryView) {
+    draw_window_chrome(fb, win, b"AK v9.0 Hardware Telemetry");
+
+    let lx = win.x + 16;
+    let mut y = win.y + 44;
+    let max_y = win.y + win.h as i32 - 16;
+    let mut line = [0u8; 80];
+
+    let mut n = 0usize;
+    push_bytes(&mut line, &mut n, b"ISA        : ");
+    push_bytes(&mut line, &mut n, isa_label(tel.isa));
+    draw_text(fb, lx, y, &line[..n], COL_WHITE, 1);
+    y += 16;
+
+    n = 0;
+    push_bytes(&mut line, &mut n, b"KASLR      : ");
+    push_bytes(
+        &mut line,
+        &mut n,
+        if tel.kaslr_active != 0 { b"ACTIVE (PIE ELF64)" } else { b"DISABLED" },
+    );
+    draw_text(
+        fb,
+        lx,
+        y,
+        &line[..n],
+        if tel.kaslr_active != 0 { COL_EMERALD } else { COL_AMBER },
+        1,
+    );
+    y += 16;
+
+    n = 0;
+    push_bytes(&mut line, &mut n, b"MEMORY     : ");
+    push_u64_dec(&mut line, &mut n, tel.total_ram_mb);
+    push_bytes(&mut line, &mut n, b" MB usable");
+    draw_text(fb, lx, y, &line[..n], COL_WHITE, 1);
+    y += 16;
+
+    n = 0;
+    push_bytes(&mut line, &mut n, b"ACPI/DTB   : 0x");
+    push_hex(&mut line, &mut n, tel.rsdp_or_dtb_phys, 16);
+    draw_text(fb, lx, y, &line[..n], COL_SLATE_TXT, 1);
+    y += 16;
+
+    n = 0;
+    push_bytes(&mut line, &mut n, b"ECAM BASE  : 0x");
+    push_hex(&mut line, &mut n, tel.ecam_base, 16);
+    draw_text(fb, lx, y, &line[..n], COL_SLATE_TXT, 1);
+    y += 16;
+
+    n = 0;
+    push_bytes(&mut line, &mut n, b"INTC BASE  : 0x");
+    push_hex(&mut line, &mut n, tel.intc_base, 16);
+    draw_text(fb, lx, y, &line[..n], COL_SLATE_TXT, 1);
+    y += 16;
+
+    n = 0;
+    push_bytes(&mut line, &mut n, b"TIMER BASE : 0x");
+    push_hex(&mut line, &mut n, tel.timer_base, 16);
+    draw_text(fb, lx, y, &line[..n], COL_SLATE_TXT, 1);
+    y += 16;
+
+    n = 0;
+    push_bytes(&mut line, &mut n, b"NODES      : ");
+    push_u64_dec(&mut line, &mut n, tel.node_count as u64);
+    push_bytes(&mut line, &mut n, b"   CRC32: 0x");
+    push_hex(&mut line, &mut n, tel.profile_crc32 as u64, 8);
+    draw_text(fb, lx, y, &line[..n], COL_SKY, 1);
+    y += 22;
+
+    if y + 14 < max_y {
+        fill_rect(fb, lx, y, win.w.saturating_sub(32), 1, COL_BORDER);
+        y += 8;
+        draw_text(fb, lx, y, b"BDF      CLS   BAR0 PHYS           IRQ", COL_EMERALD, 1);
+        y += 16;
+
+        let shown = (tel.node_count as usize).min(MAX_TELEMETRY_NODES);
+        let mut i = 0usize;
+        while i < shown && y + 10 < max_y {
+            let nd = tel.nodes[i];
+            n = 0;
+            push_hex(&mut line, &mut n, nd.bus as u64, 2);
+            push_bytes(&mut line, &mut n, b":");
+            push_hex(&mut line, &mut n, nd.dev as u64, 2);
+            push_bytes(&mut line, &mut n, b".");
+            push_hex(&mut line, &mut n, nd.func as u64, 1);
+            push_bytes(&mut line, &mut n, b"  ");
+            push_bytes(&mut line, &mut n, class_label(nd.logical_class));
+            push_bytes(&mut line, &mut n, b"  0x");
+            push_hex(&mut line, &mut n, nd.bar0_phys, 16);
+            push_bytes(&mut line, &mut n, b"  ");
+            push_u64_dec(&mut line, &mut n, nd.irq_vector as u64);
+            draw_text(fb, lx, y, &line[..n], COL_WHITE, 1);
+            y += 14;
+            i += 1;
+        }
+    }
+}
+
+/// Renders the dark cyber-slate desktop and live telemetry received over the GUI ABI.
+pub fn render_desktop_with_telemetry(fb: &FbInfo, tel: &KernelTelemetryView) {
     if fb.phys_addr == 0 || fb.width == 0 || fb.height == 0 || fb.stride_pixels == 0 {
         return;
     }
-    let st = unsafe { &*COMP.0.get() };
-    let base = fb.phys_addr as *mut u32;
-    let max_px = (fb.size_bytes / 4) as usize;
-    let mut w_idx = 0;
-    while w_idx < MAX_WINDOWS {
-        let win = st.windows[w_idx];
-        if win.visible != 0 {
-            let mut dy = 0u32;
-            while dy < win.h {
-                let py = win.y + dy as i32;
-                if py >= 0 && (py as u32) < fb.height {
-                    let mut dx = 0u32;
-                    while dx < win.w {
-                        let px = win.x + dx as i32;
-                        if px >= 0 && (px as u32) < fb.width {
-                            let idx = (py as usize) * (fb.stride_pixels as usize) + (px as usize);
-                            if idx < max_px {
-                                let color = if dy < 28 { win.accent_argb } else { 0xFF11_1827 };
-                                // SAFETY: Bounded by `max_px` derived from `fb.size_bytes`.
-                                unsafe { core::ptr::write_volatile(base.add(idx), color) };
-                            }
-                        }
-                        dx += 1;
-                    }
-                }
-                dy += 1;
-            }
+
+    // Background fill (#0B1120) with subtle cyber grid dots
+    fill_rect(fb, 0, 0, fb.width, fb.height, COL_BG);
+    let mut gy = 48u32;
+    while gy < fb.height {
+        let mut gx = 24u32;
+        while gx < fb.width {
+            put_pixel(fb, gx as i32, gy as i32, COL_GRID);
+            gx += 32;
         }
-        w_idx += 1;
+        gy += 32;
+    }
+
+    // Top system bar
+    fill_rect(fb, 0, 0, fb.width, 28, COL_TOPBAR);
+    fill_rect(fb, 0, 28, fb.width, 1, COL_BORDER);
+    draw_text(
+        fb,
+        16,
+        10,
+        b"ASUTRA-GUI v9.0  |  INDEPENDENT MODULE (asutra-gui.aui)  |  ABI v9",
+        COL_WHITE,
+        1,
+    );
+
+    // SAFETY: Single compositor thread.
+    let st = unsafe { &*COMP.0.get() };
+    if st.windows[0].visible != 0 {
+        draw_desktop_window(fb, &st.windows[0], tel);
+    }
+    if st.windows[1].visible != 0 {
+        draw_telemetry_window(fb, &st.windows[1], tel);
     }
 }
 """,
