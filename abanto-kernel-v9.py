@@ -1548,10 +1548,7 @@ path = "src/lib.rs"
 """,
 )
 
-reg(
-    "crates/abanto-abi/src/lib.rs",
-    """
-#![no_std]
+reg("crates/abanto-abi/src/lib.rs", r"""#![no_std]
 #![deny(unsafe_op_in_unsafe_fn)]
 
 //! Shared zero-heap ABI, magic headers, capability tokens, hardware profile,
@@ -1567,7 +1564,7 @@ pub const ADM9_MAGIC: [u8; 4] = *b"ADM9";
 pub const AUI9_MAGIC: [u8; 4] = *b"AUI9";
 pub const ADM8_MAGIC: [u8; 4] = *b"ADM8";
 pub const AEP8_MAGIC: [u8; 4] = *b"AEP8";
-pub const AHWP9_MAGIC: [u8; 8] = *b"AHWP9\\0\\0\\0";
+pub const AHWP9_MAGIC: [u8; 8] = *b"AHWP9\0\0\0";
 
 pub const ISA_X86_64: u32 = 1;
 pub const ISA_AARCH64: u32 = 2;
@@ -1736,7 +1733,7 @@ impl Akb9FatHeader {
 }
 
 pub const AKB9_IR_ISA_NEUTRAL: u16 = 0x0000;
-pub const AKNC9_MAGIC: [u8; 8] = *b"AKNC9\\0\\0\\0";
+pub const AKNC9_MAGIC: [u8; 8] = *b"AKNC9\0\0\0";
 pub const CACHE_STATUS_NONE: u8 = 0;
 pub const CACHE_STATUS_READY: u8 = 1;
 pub const CACHE_STATUS_HIT: u8 = 2;
@@ -2606,7 +2603,7 @@ impl KernelTelemetryView {
 }
 
 /// Top-level ABI handshake passed from `abanto-kernel.akb` to `asutra_gui_abi_entry`.
-#[repr(C)]
+#[repr(C, align(16))]
 #[derive(Clone, Copy)]
 pub struct GuiAbiHandshake {
     pub abi_version: u32,
@@ -2617,8 +2614,7 @@ pub struct GuiAbiHandshake {
 
 /// Function pointer signature for the independent `asutra-gui.aui` module entry point.
 pub type GuiAbiEntryFn = extern "C" fn(*const GuiAbiHandshake) -> i32;
-""",
-)
+""")
 
 # ---------------------------------------------------------------------------
 # Pure `#![no_std]` Universal Auto-Detect UEFI Bootloader: crates/abanto-loader
@@ -2698,6 +2694,7 @@ const ELFDATA2LSB: u8 = 1;
 const ET_DYN: u16 = 3;
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
+const PF_X: u32 = 1;
 const DT_NULL: i64 = 0;
 const DT_RELA: i64 = 7;
 const DT_RELASZ: i64 = 8;
@@ -3018,6 +3015,12 @@ const DIAG_YELLOW: u32 = 0x00FF_CC00;  // Milestone 2: op_init_mmu loaded CR3 + 
 const DIAG_CYAN: u32 = 0x0000_FFFF;    // Milestone 3: AOS9, ADM9, AUI9 relocated & validated
 const DIAG_MAGENTA: u32 = 0x00FF_00FF; // Milestone 4: Right before asutra_gui_abi_entry(&handshake)
 const DIAG_RED: u32 = 0x00FF_0000;     // Error: missing gui_entry, missing FB_PRESENT, or rc < 0
+const DIAG_ORANGE: u32 = 0x00FF_8800;  // Sub-step 0: entering op_init_intc_timer
+const DIAG_AMBER: u32 = 0x00FF_BB00;   // Sub-step 1: entering op_bind_drivers
+const DIAG_TEAL: u32 = 0x0000_CCAA;    // Sub-step 2: entering op_hotplug_daemon
+const DIAG_SKY: u32 = 0x0033_99FF;     // Sub-step 3: entering op_handoff_os
+const DIAG_VIOLET: u32 = 0x0099_33FF;  // Sub-step 4: entering op_handoff_gui
+const DIAG_WHITE: u32 = 0x00FF_FFFF;   // Sub-step 5: immediately before calling asutra_gui_abi_entry
 
 static DIAG_FB_BASE: StaticCell<u64> = StaticCell(UnsafeCell::new(0));
 static DIAG_FB_STRIDE: StaticCell<u32> = StaticCell(UnsafeCell::new(0));
@@ -3049,6 +3052,58 @@ unsafe fn diag_bar(fb_base: u64, stride: u32, row_idx: u32, color: u32) {
         dy += 1;
     }
 }
+
+#[inline(always)]
+unsafe fn diag_segment(
+    fb_base: u64,
+    stride: u32,
+    row_idx: u32,
+    seg_idx: u32,
+    total_segs: u32,
+    color: u32,
+) {
+    if fb_base == 0 || stride == 0 || total_segs == 0 {
+        return;
+    }
+    let width = stride.min(2048);
+    let seg_w = (width / total_segs).max(1);
+    let x_start = seg_idx.saturating_mul(seg_w);
+    let x_end = if seg_idx + 1 >= total_segs {
+        width
+    } else {
+        x_start.saturating_add(seg_w).min(width)
+    };
+    // SAFETY: Single-threaded bootstrap state populated before ExitBootServices.
+    let max_px = unsafe { (*DIAG_FB_SIZE.0.get() / 4) as usize };
+    let base = fb_base as *mut u32;
+    let y_start = row_idx.saturating_mul(4);
+    let mut dy = 0u32;
+    while dy < 4 {
+        let row_off = (y_start.saturating_add(dy) as usize).saturating_mul(stride as usize);
+        let mut x = x_start;
+        while x < x_end {
+            let idx = row_off.saturating_add(x as usize);
+            if max_px != 0 && idx >= max_px {
+                return;
+            }
+            // SAFETY: Caller supplies the GOP linear framebuffer base & stride captured before ExitBootServices.
+            unsafe { write_volatile(base.add(idx), color) };
+            x += 1;
+        }
+        dy += 1;
+    }
+}
+
+static GUI_HANDSHAKE: StaticCell<GuiAbiHandshake> = StaticCell(UnsafeCell::new(GuiAbiHandshake {
+    abi_version: 0,
+    frame_seq: 0,
+    surface: GuiSurfaceGrant {
+        cap: CapabilityToken::empty(),
+        fb: FbInfo::empty(),
+        hid_event_ring: core::ptr::null(),
+    },
+    telemetry: KernelTelemetryView::empty(),
+}));
 
 #[derive(Clone, Copy)]
 struct LoadedModule {
@@ -3103,9 +3158,13 @@ static X86_PDPT: StaticCell<PtPage> = StaticCell(UnsafeCell::new(ZERO_PT));
 #[cfg(target_arch = "x86_64")]
 static X86_PD_LOW: StaticCell<[PtPage; 4]> = StaticCell(UnsafeCell::new([ZERO_PT; 4]));
 #[cfg(target_arch = "x86_64")]
-static X86_PD_HIGH: StaticCell<[PtPage; 8]> = StaticCell(UnsafeCell::new([ZERO_PT; 8]));
+const X86_HIGH_PD_SLOTS: usize = 32;
 #[cfg(target_arch = "x86_64")]
-static X86_PD_HIGH_GB: StaticCell<[u16; 8]> = StaticCell(UnsafeCell::new([0xFFFF; 8]));
+static X86_PD_HIGH: StaticCell<[PtPage; X86_HIGH_PD_SLOTS]> =
+    StaticCell(UnsafeCell::new([ZERO_PT; X86_HIGH_PD_SLOTS]));
+#[cfg(target_arch = "x86_64")]
+static X86_PD_HIGH_GB: StaticCell<[u16; X86_HIGH_PD_SLOTS]> =
+    StaticCell(UnsafeCell::new([0xFFFF; X86_HIGH_PD_SLOTS]));
 
 #[cfg(target_arch = "x86_64")]
 #[repr(C)]
@@ -3320,12 +3379,32 @@ fn is_uc_2m_range(addr: u64, ctx: &SynthRuntimeCtx) -> bool {
 }
 
 #[cfg(target_arch = "x86_64")]
+fn overlaps_critical_exec(addr: u64, size: u64) -> bool {
+    let p_end = addr.saturating_add(size.max(0x1000));
+    // SAFETY: Single-core bootstrap read after critical ranges are finalized.
+    let cnt = unsafe { (*CRITICAL_MAP_COUNT.0.get()).min(MAX_CRITICAL_RANGES) };
+    let ranges = unsafe { *CRITICAL_MAP_RANGES.0.get() };
+    let mut i = 0usize;
+    while i < cnt {
+        let r = ranges[i];
+        if r.base != 0 && r.size != 0 {
+            let r_end = r.base.saturating_add(r.size);
+            if addr < r_end && r.base < p_end {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+#[cfg(target_arch = "x86_64")]
 fn ensure_x86_pd_for_gb(
     gb_slot: usize,
     pdpt: &mut PtPage,
     pd_low: &mut [PtPage; 4],
-    pd_high: &mut [PtPage; 8],
-    pd_high_gb: &mut [u16; 8],
+    pd_high: &mut [PtPage; X86_HIGH_PD_SLOTS],
+    pd_high_gb: &mut [u16; X86_HIGH_PD_SLOTS],
 ) -> Option<&'static mut PtPage> {
     if gb_slot >= 512 {
         return None;
@@ -3336,7 +3415,7 @@ fn ensure_x86_pd_for_gb(
         return Some(unsafe { &mut *ptr });
     }
     let mut h = 0usize;
-    while h < 8 {
+    while h < X86_HIGH_PD_SLOTS {
         if pd_high_gb[h] == gb_slot as u16 {
             let ptr = (&mut pd_high[h]) as *mut PtPage;
             return Some(unsafe { &mut *ptr });
@@ -3361,13 +3440,12 @@ fn map_x86_high_2m(
     nx_bit: u64,
     pdpt: &mut PtPage,
     pd_low: &mut [PtPage; 4],
-    pd_high: &mut [PtPage; 8],
-    pd_high_gb: &mut [u16; 8],
+    pd_high: &mut [PtPage; X86_HIGH_PD_SLOTS],
+    pd_high_gb: &mut [u16; X86_HIGH_PD_SLOTS],
 ) -> u32 {
     if base == 0 || size == 0 {
         return 0;
     }
-    let flags = if uc { 0x9B | nx_bit } else { 0x83 }; // P|RW|PWT|PCD|PS (+NX if supported)
     let start = base & !0x1F_FFFF;
     let end = base.saturating_add(size.max(0x1000)).saturating_add(0x1F_FFFF) & !0x1F_FFFF;
     let mut cur = start;
@@ -3377,10 +3455,16 @@ fn map_x86_high_2m(
         if gb_slot >= 4 {
             let pd_idx = ((cur >> 21) & 0x1FF) as usize;
             if let Some(pd) = ensure_x86_pd_for_gb(gb_slot, pdpt, pd_low, pd_high, pd_high_gb) {
+                let is_exec = overlaps_critical_exec(cur, 0x20_0000);
+                let eff_nx = if is_exec { 0 } else { nx_bit };
+                let flags = if uc { 0x9B | eff_nx } else { 0x83 }; // P|RW|PWT|PCD|PS (+NX only on non-exec)
                 let existing = pd.0[pd_idx];
-                // Never downgrade an already-mapped UC MMIO/framebuffer page back to WB RAM.
+                // Never downgrade an already-mapped UC MMIO/framebuffer page back to WB RAM,
+                // but ALWAYS keep NX cleared if this 2 MiB window overlaps executable code.
                 if !uc && (existing & 0x01) != 0 && (existing & 0x18) != 0 {
-                    // Preserve UC mapping
+                    if is_exec {
+                        pd.0[pd_idx] = existing & !(1u64 << 63);
+                    }
                 } else {
                     pd.0[pd_idx] = cur | flags;
                 }
@@ -3393,6 +3477,71 @@ fn map_x86_high_2m(
         }
     }
     pages
+}
+
+#[cfg(target_arch = "x86_64")]
+fn force_exec_range_x86(
+    base: u64,
+    size: u64,
+    pdpt: &PtPage,
+    pd_low: &mut [PtPage; 4],
+    pd_high: &mut [PtPage; X86_HIGH_PD_SLOTS],
+    pd_high_gb: &[u16; X86_HIGH_PD_SLOTS],
+) {
+    if base == 0 || size == 0 {
+        return;
+    }
+    let start = base & !0x1F_FFFF;
+    let end = base.saturating_add(size.max(0x1000)).saturating_add(0x1F_FFFF) & !0x1F_FFFF;
+    let mut cur = start;
+    while cur < end && cur < (512u64 << 30) {
+        let gb_slot = (cur >> 30) as usize;
+        let pd_idx = ((cur >> 21) & 0x1FF) as usize;
+        if gb_slot < 4 {
+            pd_low[gb_slot].0[pd_idx] &= !(1u64 << 63);
+        } else if (pdpt.0[gb_slot] & 0x01) != 0 {
+            let mut h = 0usize;
+            while h < X86_HIGH_PD_SLOTS {
+                if pd_high_gb[h] == gb_slot as u16 {
+                    pd_high[h].0[pd_idx] &= !(1u64 << 63);
+                    break;
+                }
+                h += 1;
+            }
+        }
+        match cur.checked_add(0x20_0000) {
+            Some(next) => cur = next,
+            None => break,
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn is_x86_addr_mapped(addr: u64) -> bool {
+    if addr == 0 {
+        return false;
+    }
+    if addr >= (512u64 << 30) {
+        return false;
+    }
+    let gb_slot = (addr >> 30) as usize;
+    let pd_idx = ((addr >> 21) & 0x1FF) as usize;
+    if gb_slot < 4 {
+        // SAFETY: `X86_PD_LOW` is always populated for 0..4 GiB once MMU init runs.
+        let pd_low = unsafe { &*X86_PD_LOW.0.get() };
+        return (pd_low[gb_slot].0[pd_idx] & 0x01) != 0;
+    }
+    // SAFETY: Single-core bootstrap read of static PD high pool.
+    let pd_high_gb = unsafe { &*X86_PD_HIGH_GB.0.get() };
+    let pd_high = unsafe { &*X86_PD_HIGH.0.get() };
+    let mut h = 0usize;
+    while h < X86_HIGH_PD_SLOTS {
+        if pd_high_gb[h] == gb_slot as u16 {
+            return (pd_high[h].0[pd_idx] & 0x01) != 0;
+        }
+        h += 1;
+    }
+    false
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -3521,7 +3670,7 @@ fn op_init_mmu_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
         let pd_high_gb = &mut *X86_PD_HIGH_GB.0.get();
         *pml4 = ZERO_PT;
         *pdpt = ZERO_PT;
-        *pd_high_gb = [0xFFFF; 8];
+        *pd_high_gb = [0xFFFF; X86_HIGH_PD_SLOTS];
         pml4.0[0] = (pdpt as *const PtPage as u64) | 0x03;
 
         let mut gb = 0usize;
@@ -3530,8 +3679,13 @@ fn op_init_mmu_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
             let mut j = 0usize;
             while j < 512 {
                 let paddr = ((gb as u64) << 30) | ((j as u64) << 21);
+                let is_exec = overlaps_critical_exec(paddr, 0x20_0000);
                 let flags = if is_uc_2m_range(paddr, ctx) {
-                    0x9B | nx_bit // P|RW|PWT|PCD|PS (+NX if supported)
+                    if is_exec {
+                        0x9B // P|RW|PWT|PCD|PS, NO NX on pages holding executable code
+                    } else {
+                        0x9B | nx_bit // P|RW|PWT|PCD|PS (+NX if supported)
+                    }
                 } else {
                     0x83 // P|RW|PS
                 };
@@ -3689,6 +3843,20 @@ fn op_init_mmu_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
             }
             d += 1;
         }
+        // Guarantee NX bit (1<<63) is cleared across EVERY critical executable range
+        // (UEFI loader image, synthesized kernel buffer, AOS9, ADM9, AUI9) before loading CR3.
+        let mut ex = 0usize;
+        while ex < crit_cnt {
+            force_exec_range_x86(
+                crit_ranges[ex].base,
+                crit_ranges[ex].size,
+                pdpt,
+                pd_low,
+                pd_high,
+                pd_high_gb,
+            );
+            ex += 1;
+        }
         core::arch::asm!("mfence", options(nostack, preserves_flags));
         core::arch::asm!("mov cr3, {}", in(reg) (pml4 as *const PtPage as u64), options(nostack));
         // Milestone 2 (Yellow): Immediately after CR3 load and paging/NXE setup.
@@ -3778,6 +3946,9 @@ extern "C" fn op_init_intc_timer(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i3
 fn op_init_intc_timer_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
     let ctx = unsafe { &mut *ctx_ptr };
     ctx.steps_executed = ctx.steps_executed.saturating_add(1);
+    let fb_base = unsafe { *DIAG_FB_BASE.0.get() }.max(ctx.handoff.fb.phys_addr);
+    let fb_stride = unsafe { *DIAG_FB_STRIDE.0.get() }.max(ctx.handoff.fb.stride_pixels);
+    unsafe { diag_segment(fb_base, fb_stride, 5, 0, 6, DIAG_ORANGE) };
     let intc = ctx.profile.intc_base;
     let tmr = ctx.profile.timer_base;
 
@@ -3785,21 +3956,29 @@ fn op_init_intc_timer_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
         IsaKind::X86_64 => {
             #[cfg(target_arch = "x86_64")]
             unsafe {
-                // Check IA32_APIC_BASE MSR (0x1B) bit 10 (x2APIC): never access MMIO LAPIC if set!
+                // Check IA32_APIC_BASE MSR (0x1B): bit 11 = global enable, bit 10 = x2APIC.
                 let apic_msr = x86_rdmsr(0x1B);
-                if (apic_msr & (1 << 10)) != 0 {
-                    let svr = x86_rdmsr(0x80F) as u32;
-                    x86_wrmsr(0x80F, (svr | (1 << 8) | 0xFF) as u64);
-                } else if intc != 0 {
-                    let cur = read_volatile((intc + 0x00F0) as *const u32);
-                    write_volatile((intc + 0x00F0) as *mut u32, cur | (1 << 8) | 0xFF);
+                if (apic_msr & (1 << 11)) != 0 {
+                    if (apic_msr & (1 << 10)) != 0 {
+                        let svr = x86_rdmsr(0x80F) as u32;
+                        x86_wrmsr(0x80F, (svr | (1 << 8) | 0xFF) as u64);
+                    } else if intc != 0 && is_x86_addr_mapped(intc + 0x00F0) {
+                        let cur = read_volatile((intc + 0x00F0) as *const u32);
+                        write_volatile((intc + 0x00F0) as *mut u32, cur | (1 << 8) | 0xFF);
+                    }
                 }
             }
             if tmr != 0 {
-                // Enable HPET main counter dynamically from ACPI HPET table
-                unsafe {
-                    let cfg = read_volatile((tmr + 0x0010) as *const u32);
-                    write_volatile((tmr + 0x0010) as *mut u32, cfg | 1);
+                #[cfg(target_arch = "x86_64")]
+                let tmr_ok = is_x86_addr_mapped(tmr + 0x0010);
+                #[cfg(not(target_arch = "x86_64"))]
+                let tmr_ok = true;
+                if tmr_ok {
+                    // Enable HPET main counter dynamically from ACPI HPET table
+                    unsafe {
+                        let cfg = read_volatile((tmr + 0x0010) as *const u32);
+                        write_volatile((tmr + 0x0010) as *mut u32, cfg | 1);
+                    }
                 }
             }
         }
@@ -3928,6 +4107,9 @@ extern "C" fn op_bind_drivers(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
 fn op_bind_drivers_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
     let ctx = unsafe { &mut *ctx_ptr };
     ctx.steps_executed = ctx.steps_executed.saturating_add(1);
+    let fb_base = unsafe { *DIAG_FB_BASE.0.get() }.max(ctx.handoff.fb.phys_addr);
+    let fb_stride = unsafe { *DIAG_FB_STRIDE.0.get() }.max(ctx.handoff.fb.stride_pixels);
+    unsafe { diag_segment(fb_base, fb_stride, 5, 1, 6, DIAG_AMBER) };
     if ctx.drv_entry_addr != 0 {
         let mut req = DriverAbiRequest {
             abi_version: GUI_ABI_VERSION,
@@ -3968,6 +4150,11 @@ extern "C" fn op_hotplug_daemon(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32
 fn op_hotplug_daemon_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
     let ctx = unsafe { &mut *ctx_ptr };
     ctx.steps_executed = ctx.steps_executed.saturating_add(1);
+    let fb_base = unsafe { *DIAG_FB_BASE.0.get() }.max(ctx.handoff.fb.phys_addr);
+    let fb_stride = unsafe { *DIAG_FB_STRIDE.0.get() }.max(ctx.handoff.fb.stride_pixels);
+    if ctx.gui_frame_seq == 0 {
+        unsafe { diag_segment(fb_base, fb_stride, 5, 2, 6, DIAG_TEAL) };
+    }
     if ctx.drv_entry_addr != 0 {
         let mut xhci_tok = CapabilityToken::empty();
         let ncnt = (ctx.profile.node_count as usize).min(abanto_abi::MAX_HARDWARE_NODES);
@@ -3975,8 +4162,15 @@ fn op_hotplug_daemon_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
         while i < ncnt {
             let cls = ctx.profile.nodes[i].logical_class;
             if cls == DeviceClass::UsbXhci || cls == DeviceClass::UsbHid {
-                xhci_tok = ctx.profile.nodes[i].cap;
-                break;
+                let cand = ctx.profile.nodes[i].cap;
+                #[cfg(target_arch = "x86_64")]
+                let mapped = cand.mmio_base == 0 || is_x86_addr_mapped(cand.mmio_base);
+                #[cfg(not(target_arch = "x86_64"))]
+                let mapped = true;
+                if mapped {
+                    xhci_tok = cand;
+                    break;
+                }
             }
             i += 1;
         }
@@ -4037,6 +4231,9 @@ extern "C" fn op_handoff_os(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
 fn op_handoff_os_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
     let ctx = unsafe { &mut *ctx_ptr };
     ctx.steps_executed = ctx.steps_executed.saturating_add(1);
+    let fb_base = unsafe { *DIAG_FB_BASE.0.get() }.max(ctx.handoff.fb.phys_addr);
+    let fb_stride = unsafe { *DIAG_FB_STRIDE.0.get() }.max(ctx.handoff.fb.stride_pixels);
+    unsafe { diag_segment(fb_base, fb_stride, 5, 3, 6, DIAG_SKY) };
     if ctx.os_entry_addr != 0 {
         let storage_cap = unsafe { *STORAGE_CAP.0.get() };
         let entry: ModOsEntryFn = unsafe { core::mem::transmute(ctx.os_entry_addr) };
@@ -4086,6 +4283,9 @@ fn op_handoff_gui_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
     ctx.steps_executed = ctx.steps_executed.saturating_add(1);
     let fb_base = unsafe { *DIAG_FB_BASE.0.get() }.max(ctx.handoff.fb.phys_addr);
     let fb_stride = unsafe { *DIAG_FB_STRIDE.0.get() }.max(ctx.handoff.fb.stride_pixels);
+    if ctx.gui_frame_seq == 0 {
+        unsafe { diag_segment(fb_base, fb_stride, 5, 4, 6, DIAG_VIOLET) };
+    }
     if ctx.gui_entry_addr == 0 || ctx.handoff.fb.phys_addr == 0 {
         unsafe { diag_bar(fb_base, fb_stride, 4, DIAG_RED) };
         ctx.gui_rc = -10;
@@ -4166,24 +4366,36 @@ fn op_handoff_gui_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
         return -3;
     }
 
-    let handshake = GuiAbiHandshake {
-        abi_version: GUI_ABI_VERSION,
-        frame_seq: ctx.gui_frame_seq,
-        surface: GuiSurfaceGrant {
-            cap: fb_cap,
-            fb: ctx.handoff.fb,
-            hid_event_ring: &GUI_EVENT_RING as *const _,
-        },
-        telemetry: tel,
-    };
+    // Populate 16-byte aligned static `GuiAbiHandshake` in identity-mapped loader memory.
+    let hs_ptr = GUI_HANDSHAKE.0.get();
+    if ((hs_ptr as usize) & 0xF) != 0 {
+        unsafe { diag_bar(fb_base, fb_stride, 4, DIAG_RED) };
+        ctx.gui_rc = -11;
+        return -11;
+    }
+    // SAFETY: Single-core bootstrap state; `hs_ptr` is 16-byte aligned static memory.
+    unsafe {
+        *hs_ptr = GuiAbiHandshake {
+            abi_version: GUI_ABI_VERSION,
+            frame_seq: ctx.gui_frame_seq,
+            surface: GuiSurfaceGrant {
+                cap: fb_cap,
+                fb: ctx.handoff.fb,
+                hid_event_ring: &GUI_EVENT_RING as *const _,
+            },
+            telemetry: tel,
+        };
+    }
 
     if ctx.gui_frame_seq == 0 {
         // Milestone 4 (Magenta): Right before jumping into asutra_gui_abi_entry(&handshake).
         unsafe { diag_bar(fb_base, fb_stride, 3, DIAG_MAGENTA) };
+        unsafe { diag_segment(fb_base, fb_stride, 5, 5, 6, DIAG_WHITE) };
     }
 
+    // Explicit `extern "sysv64"` on x86_64 (ModGuiEntryFn) so RDI carries `hs_ptr`.
     let entry: ModGuiEntryFn = unsafe { core::mem::transmute(ctx.gui_entry_addr) };
-    let rc = entry(&handshake);
+    let rc = entry(hs_ptr as *const GuiAbiHandshake);
     if rc < 0 {
         unsafe { diag_bar(fb_base, fb_stride, 4, DIAG_RED) };
     }
@@ -4359,6 +4571,7 @@ fn load_elf64_pie_exec(bs: *mut EfiBootServices, slice: &[u8]) -> Option<LoadedM
         return None;
     }
     let mut max_vaddr = 0usize;
+    let mut entry_in_exec_seg = false;
     let mut dyn_off = 0usize;
     let mut dyn_sz = 0usize;
     let mut i = 0usize;
@@ -4372,6 +4585,12 @@ fn load_elf64_pie_exec(bs: *mut EfiBootServices, slice: &[u8]) -> Option<LoadedM
             if file_end > slice.len() || ph.p_filesz > ph.p_memsz {
                 return None;
             }
+            if (ph.p_flags & PF_X) != 0
+                && ehdr.e_entry >= ph.p_vaddr
+                && ehdr.e_entry < ph.p_vaddr.saturating_add(ph.p_memsz)
+            {
+                entry_in_exec_seg = true;
+            }
             if seg_end > max_vaddr {
                 max_vaddr = seg_end;
             }
@@ -4381,7 +4600,7 @@ fn load_elf64_pie_exec(bs: *mut EfiBootServices, slice: &[u8]) -> Option<LoadedM
         }
         i += 1;
     }
-    if max_vaddr == 0 || (ehdr.e_entry as usize) >= max_vaddr {
+    if max_vaddr == 0 || (ehdr.e_entry as usize) >= max_vaddr || !entry_in_exec_seg {
         return None;
     }
 
@@ -4814,7 +5033,10 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
     ctx.os_entry_addr = os_mod.entry;
     ctx.drv_entry_addr = drv_mod.entry;
     ctx.gui_entry_addr = gui_mod.entry;
-    let mods_ok = os_mod.entry != 0 && drv_mod.entry != 0 && gui_mod.entry != 0;
+    let in_mod = |m: LoadedModule| -> bool {
+        m.base != 0 && m.size != 0 && m.entry >= m.base && m.entry < m.base.saturating_add(m.size)
+    };
+    let mods_ok = in_mod(os_mod) && in_mod(drv_mod) && in_mod(gui_mod);
     unsafe { *MODULES_VALIDATED.0.get() = if mods_ok { 1 } else { 0 } };
     unsafe { let _ = ((*root).close)(root); }
 
@@ -14283,10 +14505,7 @@ pub fn usable_desktop_rect(screen_w: i32, screen_h: i32, paradigm: ShellParadigm
 """
 )
 
-reg(
-    "crates/asutra-gui/src/lib.rs",
-    """
-#![no_std]
+reg("crates/asutra-gui/src/lib.rs", """#![no_std]
 #![no_main]
 #![deny(unsafe_op_in_unsafe_fn)]
 
@@ -14317,6 +14536,29 @@ pub mod xml_ui;
 use abanto_abi::{CapPerm, GuiAbiHandshake, GUI_ABI_VERSION};
 use core::panic::PanicInfo;
 
+#[inline(always)]
+fn draw_entry_green_bar(fb: &abanto_abi::FbInfo) {
+    let width = fb.width.min(fb.stride_pixels).min(2048);
+    let max_px = (fb.size_bytes / 4) as usize;
+    let base = fb.phys_addr as *mut u32;
+    let y_start = 24usize; // Row index 6 (4px tall), below loader diagnostic bars
+    let mut dy = 0usize;
+    while dy < 4 {
+        let row_off = (y_start.saturating_add(dy)).saturating_mul(fb.stride_pixels as usize);
+        let mut x = 0u32;
+        while x < width {
+            let idx = row_off.saturating_add(x as usize);
+            if max_px != 0 && idx >= max_px {
+                return;
+            }
+            // SAFETY: Caller verified `CapPerm::FB_PRESENT`, non-null `phys_addr`, and `idx < max_px`.
+            unsafe { core::ptr::write_volatile(base.add(idx), 0x0000_FF00) };
+            x += 1;
+        }
+        dy += 1;
+    }
+}
+
 /// Capability-gated ABI entry point matching `abanto_abi::GuiAbiEntryFn`.
 /// Invoked strictly through the `abanto-abi` boundary with zero direct kernel linkage.
 #[no_mangle]
@@ -14325,7 +14567,7 @@ pub extern "C" fn asutra_gui_abi_entry(handshake: *const GuiAbiHandshake) -> i32
     if handshake.is_null() {
         return -1;
     }
-    // SAFETY: Caller passes a valid `GuiAbiHandshake` across the C ABI boundary.
+    // SAFETY: Caller passes a valid 16-byte aligned `GuiAbiHandshake` across the C ABI boundary.
     let hs = unsafe { &*handshake };
     if hs.abi_version != GUI_ABI_VERSION {
         return -2;
@@ -14341,6 +14583,9 @@ pub extern "C" fn asutra_gui_abi_entry(handshake: *const GuiAbiHandshake) -> i32
     {
         return -4;
     }
+
+    // Immediate Green (0x0000FF00) checkpoint confirming execution entered `asutra_gui_abi_entry`.
+    draw_entry_green_bar(&hs.surface.fb);
 
     if !compositor::is_initialized() || hs.frame_seq == 0 {
         compositor::init(&hs.surface.fb);
@@ -14372,8 +14617,7 @@ fn gui_panic(_info: &PanicInfo<'_>) -> ! {
         core::hint::spin_loop();
     }
 }
-"""
-)
+""")
 
 reg(
     "crates/asutra-gui/src/personalize.rs",

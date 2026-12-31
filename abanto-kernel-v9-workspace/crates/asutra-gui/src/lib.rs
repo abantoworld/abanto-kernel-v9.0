@@ -29,6 +29,29 @@ pub mod xml_ui;
 use abanto_abi::{CapPerm, GuiAbiHandshake, GUI_ABI_VERSION};
 use core::panic::PanicInfo;
 
+#[inline(always)]
+fn draw_entry_green_bar(fb: &abanto_abi::FbInfo) {
+    let width = fb.width.min(fb.stride_pixels).min(2048);
+    let max_px = (fb.size_bytes / 4) as usize;
+    let base = fb.phys_addr as *mut u32;
+    let y_start = 24usize; // Row index 6 (4px tall), below loader diagnostic bars
+    let mut dy = 0usize;
+    while dy < 4 {
+        let row_off = (y_start.saturating_add(dy)).saturating_mul(fb.stride_pixels as usize);
+        let mut x = 0u32;
+        while x < width {
+            let idx = row_off.saturating_add(x as usize);
+            if max_px != 0 && idx >= max_px {
+                return;
+            }
+            // SAFETY: Caller verified `CapPerm::FB_PRESENT`, non-null `phys_addr`, and `idx < max_px`.
+            unsafe { core::ptr::write_volatile(base.add(idx), 0x0000_FF00) };
+            x += 1;
+        }
+        dy += 1;
+    }
+}
+
 /// Capability-gated ABI entry point matching `abanto_abi::GuiAbiEntryFn`.
 /// Invoked strictly through the `abanto-abi` boundary with zero direct kernel linkage.
 #[no_mangle]
@@ -37,7 +60,7 @@ pub extern "C" fn asutra_gui_abi_entry(handshake: *const GuiAbiHandshake) -> i32
     if handshake.is_null() {
         return -1;
     }
-    // SAFETY: Caller passes a valid `GuiAbiHandshake` across the C ABI boundary.
+    // SAFETY: Caller passes a valid 16-byte aligned `GuiAbiHandshake` across the C ABI boundary.
     let hs = unsafe { &*handshake };
     if hs.abi_version != GUI_ABI_VERSION {
         return -2;
@@ -53,6 +76,9 @@ pub extern "C" fn asutra_gui_abi_entry(handshake: *const GuiAbiHandshake) -> i32
     {
         return -4;
     }
+
+    // Immediate Green (0x0000FF00) checkpoint confirming execution entered `asutra_gui_abi_entry`.
+    draw_entry_green_bar(&hs.surface.fb);
 
     if !compositor::is_initialized() || hs.frame_seq == 0 {
         compositor::init(&hs.surface.fb);

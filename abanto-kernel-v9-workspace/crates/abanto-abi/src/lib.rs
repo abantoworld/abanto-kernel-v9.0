@@ -1053,7 +1053,7 @@ impl KernelTelemetryView {
 }
 
 /// Top-level ABI handshake passed from `abanto-kernel.akb` to `asutra_gui_abi_entry`.
-#[repr(C)]
+#[repr(C, align(16))]
 #[derive(Clone, Copy)]
 pub struct GuiAbiHandshake {
     pub abi_version: u32,
