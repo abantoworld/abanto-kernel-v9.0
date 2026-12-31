@@ -120,6 +120,7 @@ reg(
   "target-pointer-width": 64,
   "target-c-int-width": 32,
   "os": "none",
+  "abi": "softfloat",
   "linker-flavor": "gnu-lld",
   "linker": "rust-lld",
   "panic-strategy": "abort",
@@ -3673,6 +3674,7 @@ struct Afs24Volume {
     staging: SavedHardwareProfile,
     active: SavedHardwareProfile,
     backup: SavedHardwareProfile,
+    #[allow(dead_code)]
     entries: [Afs24Entry; MAX_ENTRIES],
 }
 

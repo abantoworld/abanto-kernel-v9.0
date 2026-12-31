@@ -36,6 +36,7 @@ struct Afs24Volume {
     staging: SavedHardwareProfile,
     active: SavedHardwareProfile,
     backup: SavedHardwareProfile,
+    #[allow(dead_code)]
     entries: [Afs24Entry; MAX_ENTRIES],
 }
 
