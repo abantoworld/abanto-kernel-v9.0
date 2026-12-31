@@ -41,6 +41,12 @@ jobs:
             qemu-efi-aarch64 \
             qemu-efi-riscv64 \
             mtools dosfstools gdisk curl tar python3 socat imagemagick
+          if ! command -v qemu-system-riscv64 >/dev/null 2>&1; then
+            sudo apt-get install -y qemu-system-riscv || true
+          fi
+          command -v qemu-system-x86_64
+          command -v qemu-system-aarch64
+          command -v qemu-system-riscv64
 
       - name: 4. Generate AK v9.0 Workspace
         run: |
@@ -193,11 +199,12 @@ jobs:
 
           # 3. Test RISC-V 64 (UEFI pflash + ramfb GPU)
           echo "=== Testing RISC-V 64 (riscv64) ==="
+          command -v qemu-system-riscv64
           rm -f qemu-mon-rv64.sock boot_riscv64.ppm boot_screen_riscv64.png qemu_boot_riscv64.log /tmp/riscv_vars.fd
           RISCV_CODE="$(find /usr/share/qemu-efi-riscv64 /usr/share -maxdepth 3 -iname '*RISCV_VIRT_CODE*.fd' 2>/dev/null | head -n 1 || true)"
           RISCV_VARS="$(find /usr/share/qemu-efi-riscv64 /usr/share -maxdepth 3 -iname '*RISCV_VIRT_VARS*.fd' 2>/dev/null | head -n 1 || true)"
           RISCV_EFI="$(find /usr/share/qemu-efi-riscv64 /usr/share -maxdepth 3 \( -iname '*RISCV64*.fd' -o -iname '*riscv*.fd' \) ! -iname '*VARS*' 2>/dev/null | head -n 1 || true)"
-          if [ -n "$RISCV_CODE" ]; then
+          if command -v qemu-system-riscv64 >/dev/null 2>&1 && [ -n "$RISCV_CODE" ]; then
             echo "Using RISC-V UEFI pflash code: $RISCV_CODE"
             if [ -n "$RISCV_VARS" ]; then
               cp "$RISCV_VARS" /tmp/riscv_vars.fd
@@ -225,7 +232,7 @@ jobs:
             echo "quit" | socat - UNIX-CONNECT:qemu-mon-rv64.sock || true
             wait $QEMU_PID 2>/dev/null || true
             convert_ppm boot_riscv64.ppm boot_screen_riscv64.png
-          elif [ -n "$RISCV_EFI" ]; then
+          elif command -v qemu-system-riscv64 >/dev/null 2>&1 && [ -n "$RISCV_EFI" ]; then
             echo "Using RISC-V UEFI firmware (-bios): $RISCV_EFI"
             timeout 40 qemu-system-riscv64 \
               -machine virt -m 512M -smp 4 \
