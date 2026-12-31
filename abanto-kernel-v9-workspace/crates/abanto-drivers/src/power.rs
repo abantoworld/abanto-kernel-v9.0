@@ -13,6 +13,12 @@ pub const POWER_FLAG_PSCI_READY: u32 = 1 << 1;
 pub const POWER_FLAG_FALLBACK_READY: u32 = 1 << 2;
 pub const POWER_FLAG_PREPARE_ONLY: u32 = 1 << 31;
 
+pub const PSCI_CONDUIT_HVC: u8 = 1;
+pub const PSCI_CONDUIT_SMC: u8 = 2;
+
+pub const ARM_BOOT_ARCH_PSCI_COMPLIANT: u16 = 1 << 0;
+pub const ARM_BOOT_ARCH_PSCI_USE_HVC: u16 = 1 << 1;
+
 #[cfg(target_arch = "aarch64")]
 const PSCI_SYSTEM_OFF: u64 = 0x8400_0008;
 #[cfg(target_arch = "aarch64")]
@@ -37,6 +43,8 @@ pub struct AcpiPowerPlan {
     pub slp_typb_s5: u16,
     pub slp_typa_s3: u16,
     pub slp_typb_s3: u16,
+    pub arm_boot_arch: u16,
+    pub arm_boot_arch_valid: bool,
 }
 
 impl AcpiPowerPlan {
@@ -57,6 +65,8 @@ impl AcpiPowerPlan {
             slp_typb_s5: 0,
             slp_typa_s3: 0,
             slp_typb_s3: 0,
+            arm_boot_arch: 0,
+            arm_boot_arch_valid: false,
         }
     }
 }
@@ -77,7 +87,7 @@ impl PowerDriverState {
             last_action: 0,
             drivers_notified: 0,
             rsdp_or_dtb_phys: 0,
-            psci_conduit: 1,
+            psci_conduit: PSCI_CONDUIT_SMC,
             acpi: AcpiPowerPlan::empty(),
         }
     }
@@ -319,6 +329,13 @@ pub fn discover_acpi_power_plan(rsdp_phys: u64) -> AcpiPowerPlan {
         }
     }
 
+    // ACPI 5.1+ FADT ARM_BOOT_ARCH (offset 129, u16):
+    // bit 0 = PSCI_COMPLIANT (0x0001), bit 1 = PSCI_USE_HVC (0x0002).
+    if fadt_len >= 131 {
+        plan.arm_boot_arch = unsafe { read_u16_unaligned(fadt_phys + 129) };
+        plan.arm_boot_arch_valid = true;
+    }
+
     // DSDT AML table (prefer X_DSDT at offset 140 if present).
     let mut dsdt_phys = unsafe { read_u32_unaligned(fadt_phys + 40) } as u64;
     if fadt_len >= 148 {
@@ -348,26 +365,35 @@ pub fn discover_acpi_power_plan(rsdp_phys: u64) -> AcpiPowerPlan {
     plan
 }
 
-pub fn discover_psci_conduit(dtb_phys: u64) -> u8 {
-    if dtb_phys == 0 {
-        return 1; // HVC default for QEMU/virt & hypervisors
+pub fn discover_psci_conduit(rsdp_or_dtb_phys: u64) -> u8 {
+    if rsdp_or_dtb_phys == 0 {
+        return PSCI_CONDUIT_SMC; // Default to SMC on physical ARM hardware (fallback tries HVC)
     }
-    // Check big-endian Flattened Device Tree magic 0xD00DFEED.
-    let be_magic = u32::from_be(unsafe { read_u32_unaligned(dtb_phys) });
+    // 1. Prefer ACPI FADT ARM_BOOT_ARCH (PSCI_USE_HVC bit) when an ACPI RSDP is supplied.
+    let acpi_plan = discover_acpi_power_plan(rsdp_or_dtb_phys);
+    if acpi_plan.valid && acpi_plan.arm_boot_arch_valid {
+        return if (acpi_plan.arm_boot_arch & ARM_BOOT_ARCH_PSCI_USE_HVC) != 0 {
+            PSCI_CONDUIT_HVC
+        } else {
+            PSCI_CONDUIT_SMC
+        };
+    }
+    // 2. Otherwise inspect Flattened Device Tree magic 0xD00DFEED for PSCI method ("smc" vs "hvc").
+    let be_magic = u32::from_be(unsafe { read_u32_unaligned(rsdp_or_dtb_phys) });
     if be_magic != 0xD00D_FEED {
-        return 1;
+        return PSCI_CONDUIT_SMC;
     }
-    let total_size = u32::from_be(unsafe { read_u32_unaligned(dtb_phys + 4) }) as usize;
+    let total_size = u32::from_be(unsafe { read_u32_unaligned(rsdp_or_dtb_phys + 4) }) as usize;
     if total_size < 40 || total_size > 0x0040_0000 {
-        return 1;
+        return PSCI_CONDUIT_SMC;
     }
-    let off_dt_struct = u32::from_be(unsafe { read_u32_unaligned(dtb_phys + 8) }) as usize;
-    let size_dt_struct = u32::from_be(unsafe { read_u32_unaligned(dtb_phys + 36) }) as usize;
+    let off_dt_struct = u32::from_be(unsafe { read_u32_unaligned(rsdp_or_dtb_phys + 8) }) as usize;
+    let size_dt_struct = u32::from_be(unsafe { read_u32_unaligned(rsdp_or_dtb_phys + 36) }) as usize;
     if off_dt_struct.saturating_add(size_dt_struct) > total_size {
-        return 1;
+        return PSCI_CONDUIT_SMC;
     }
     // Scan DTB struct section cleanly for ASCII "smc\0" vs "hvc\0" near "psci".
-    let start = dtb_phys + off_dt_struct as u64;
+    let start = rsdp_or_dtb_phys + off_dt_struct as u64;
     let end_off = size_dt_struct.saturating_sub(4);
     let mut found_psci = false;
     let mut i = 0usize;
@@ -382,15 +408,15 @@ pub fn discover_psci_conduit(dtb_phys: u64) -> u8 {
             let b2 = unsafe { read_u8(start + i as u64 + 2) };
             let b3 = unsafe { read_u8(start + i as u64 + 3) };
             if [b0, b1, b2, b3] == *b"smc\0" {
-                return 2;
+                return PSCI_CONDUIT_SMC;
             }
             if [b0, b1, b2, b3] == *b"hvc\0" {
-                return 1;
+                return PSCI_CONDUIT_HVC;
             }
         }
         i += 1;
     }
-    1
+    PSCI_CONDUIT_SMC
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -539,46 +565,83 @@ fn execute_arch_power_transition(action: PowerAction, st: &PowerDriverState) -> 
 
 #[cfg(target_arch = "aarch64")]
 #[inline]
-unsafe fn psci_call(conduit: u8, fn_id: u64, arg0: u64, arg1: u64, arg2: u64) -> i64 {
+unsafe fn psci_call_smc(fn_id: u64, arg0: u64, arg1: u64, arg2: u64) -> i64 {
     let mut r0 = fn_id;
-    if conduit == 2 {
-        // SAFETY: ARM SMC Calling Convention (`SMC #0`) for PSCI v0.2+.
-        unsafe {
-            core::arch::asm!(
-                "smc #0",
-                inout("x0") r0,
-                in("x1") arg0,
-                in("x2") arg1,
-                in("x3") arg2,
-                options(nomem, nostack),
-            );
-        }
-    } else {
-        // SAFETY: ARM SMC Calling Convention (`HVC #0`) for PSCI v0.2+.
-        unsafe {
-            core::arch::asm!(
-                "hvc #0",
-                inout("x0") r0,
-                in("x1") arg0,
-                in("x2") arg1,
-                in("x3") arg2,
-                options(nomem, nostack),
-            );
-        }
+    // SAFETY: ARM SMC Calling Convention (`SMC #0`) for PSCI v0.2+ on physical ARM silicon.
+    // `.arch_extension sec` enables EL3 secure-monitor `smc` encoding on `aarch64-unknown-none`.
+    unsafe {
+        core::arch::asm!(
+            ".arch_extension sec\n smc #0",
+            inout("x0") r0,
+            in("x1") arg0,
+            in("x2") arg1,
+            in("x3") arg2,
+            options(nomem, nostack),
+        );
     }
     r0 as i64
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn psci_call_hvc(fn_id: u64, arg0: u64, arg1: u64, arg2: u64) -> i64 {
+    let mut r0 = fn_id;
+    // SAFETY: ARM SMC Calling Convention (`HVC #0`) for PSCI v0.2+ under hypervisors / QEMU VMs.
+    unsafe {
+        core::arch::asm!(
+            "hvc #0",
+            inout("x0") r0,
+            in("x1") arg0,
+            in("x2") arg1,
+            in("x3") arg2,
+            options(nomem, nostack),
+        );
+    }
+    r0 as i64
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn psci_call(conduit: u8, fn_id: u64, arg0: u64, arg1: u64, arg2: u64) -> i64 {
+    if conduit == PSCI_CONDUIT_HVC {
+        // SAFETY: Caller selected hypervisor `HVC #0` PSCI conduit.
+        unsafe { psci_call_hvc(fn_id, arg0, arg1, arg2) }
+    } else {
+        // SAFETY: Caller selected bare-metal `SMC #0` PSCI conduit.
+        unsafe { psci_call_smc(fn_id, arg0, arg1, arg2) }
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
 fn execute_arch_power_transition(action: PowerAction, st: &PowerDriverState) -> i32 {
     // SAFETY: ARMv8 Data Synchronization Barrier before PSCI firmware transition.
     unsafe { core::arch::asm!("dsb sy; isb", options(nomem, nostack, preserves_flags)) };
-    let conduit = st.psci_conduit;
-    let _rc = match action {
-        PowerAction::PowerOff => unsafe { psci_call(conduit, PSCI_SYSTEM_OFF, 0, 0, 0) },
-        PowerAction::Restart => unsafe { psci_call(conduit, PSCI_SYSTEM_RESET, 0, 0, 0) },
-        PowerAction::Sleep => unsafe { psci_call(conduit, PSCI_SYSTEM_SUSPEND, 0, 0, 0) },
+    let primary = if st.psci_conduit == PSCI_CONDUIT_HVC {
+        PSCI_CONDUIT_HVC
+    } else {
+        PSCI_CONDUIT_SMC
     };
+    let fallback = if primary == PSCI_CONDUIT_HVC {
+        PSCI_CONDUIT_SMC
+    } else {
+        PSCI_CONDUIT_HVC
+    };
+    let fn_id = match action {
+        PowerAction::PowerOff => PSCI_SYSTEM_OFF,
+        PowerAction::Restart => PSCI_SYSTEM_RESET,
+        PowerAction::Sleep => PSCI_SYSTEM_SUSPEND,
+    };
+    // SAFETY: Invoke dynamically selected PSCI conduit (`HVC #0` or `SMC #0`).
+    let rc = unsafe { psci_call(primary, fn_id, 0, 0, 0) };
+    // Automatic fallback if primary conduit returns an error (or returns at all for Off/Reset).
+    let needs_fallback = match action {
+        PowerAction::Sleep => rc < 0,
+        PowerAction::PowerOff | PowerAction::Restart => true,
+    };
+    if needs_fallback {
+        // SAFETY: Retry via alternate PSCI conduit (`SMC #0` <-> `HVC #0`).
+        let _ = unsafe { psci_call(fallback, fn_id, 0, 0, 0) };
+    }
     // SAFETY: Enter low-power wait-for-interrupt if firmware/emulator returns from PSCI.
     unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)) };
     AbiStatus::Ok as i32
@@ -637,10 +700,23 @@ pub fn init_platform_power(rsdp_or_dtb_phys: u64, ops: &mut PowerDeviceOps) {
         }
         #[cfg(target_arch = "aarch64")]
         {
-            st.psci_conduit = discover_psci_conduit(rsdp_or_dtb_phys);
+            st.acpi = discover_acpi_power_plan(rsdp_or_dtb_phys);
+            st.psci_conduit = if st.acpi.valid && st.acpi.arm_boot_arch_valid {
+                if (st.acpi.arm_boot_arch & ARM_BOOT_ARCH_PSCI_USE_HVC) != 0 {
+                    PSCI_CONDUIT_HVC
+                } else {
+                    PSCI_CONDUIT_SMC
+                }
+            } else {
+                discover_psci_conduit(rsdp_or_dtb_phys)
+            };
             ops.acpi_rsdp_phys = rsdp_or_dtb_phys;
             ops.psci_conduit = st.psci_conduit;
-            ops.flags = POWER_FLAG_PSCI_READY | POWER_FLAG_FALLBACK_READY;
+            ops.flags = if st.acpi.valid {
+                POWER_FLAG_ACPI_READY | POWER_FLAG_PSCI_READY | POWER_FLAG_FALLBACK_READY
+            } else {
+                POWER_FLAG_PSCI_READY | POWER_FLAG_FALLBACK_READY
+            };
         }
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {

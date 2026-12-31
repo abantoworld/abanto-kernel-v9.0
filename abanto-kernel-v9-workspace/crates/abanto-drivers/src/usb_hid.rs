@@ -3,9 +3,11 @@
 //! and (on x86_64) i8042 keyboard/mouse ports using fixed static buffers only.
 
 use abanto_abi::{
-    CapPerm, CapabilityToken, IpcMessage, SpscRing, HID_OP_HEARTBEAT, HID_OP_HOTPLUG, HID_OP_KEY,
-    HID_OP_MOUSE,
+    CapPerm, CapabilityToken, IpcMessage, SpscRing, HID_OP_HEARTBEAT, HID_OP_HOTPLUG,
 };
+#[cfg(target_arch = "x86_64")]
+use abanto_abi::{HID_OP_KEY, HID_OP_MOUSE};
+#[cfg(target_arch = "x86_64")]
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -25,6 +27,7 @@ static XHCI_PROBED: AtomicBool = AtomicBool::new(false);
 static XHCI_LAST_PORTS: AtomicU32 = AtomicU32::new(0);
 static HEARTBEAT_SENT: AtomicBool = AtomicBool::new(false);
 
+#[cfg(target_arch = "x86_64")]
 struct HidHwState {
     shift_down: bool,
     extended_e0: bool,
@@ -32,11 +35,14 @@ struct HidHwState {
     mouse_pkt: [u8; 3],
 }
 
+#[cfg(target_arch = "x86_64")]
 struct SyncHidHwState(UnsafeCell<HidHwState>);
 
 // SAFETY: Polled from the single Kernel->Driver HID polling context.
+#[cfg(target_arch = "x86_64")]
 unsafe impl Sync for SyncHidHwState {}
 
+#[cfg(target_arch = "x86_64")]
 static HID_HW_STATE: SyncHidHwState = SyncHidHwState(UnsafeCell::new(HidHwState {
     shift_down: false,
     extended_e0: false,
@@ -55,12 +61,15 @@ pub fn reset_hotplug_state() {
     XHCI_PROBED.store(false, Ordering::Release);
     XHCI_LAST_PORTS.store(0, Ordering::Release);
     HEARTBEAT_SENT.store(false, Ordering::Release);
-    // SAFETY: Detach path resets driver-private HID state when polling is inactive.
-    let st = unsafe { &mut *HID_HW_STATE.0.get() };
-    st.shift_down = false;
-    st.extended_e0 = false;
-    st.mouse_idx = 0;
-    st.mouse_pkt = [0; 3];
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: Detach path resets driver-private HID state when polling is inactive.
+        let st = unsafe { &mut *HID_HW_STATE.0.get() };
+        st.shift_down = false;
+        st.extended_e0 = false;
+        st.mouse_idx = 0;
+        st.mouse_pkt = [0; 3];
+    }
 }
 
 pub fn decode_boot_keyboard(report: &[u8; 8]) -> HidInputEvent {
