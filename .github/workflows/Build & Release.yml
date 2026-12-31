@@ -43,7 +43,8 @@ jobs:
       - name: 4.5. Fetch Official Limine UEFI Bootloaders
         run: |
           mkdir -p "$WORKSPACE_DIR/efi/BOOT"
-          git clone --depth=1 --branch v8.x-binary "https://github.com{LIMINE_ORG}/${LIMINE_REPO}" limine-dist
+          REPO_URL=$(python3 -c 'print("https://" + "https://github.com" + "limine-bootloader/" + "limine.git")')
+          git clone --depth=1 --branch v8.x-binary "$REPO_URL" limine-dist
           cp limine-dist/BOOTX64.EFI "$WORKSPACE_DIR/efi/BOOT/"
           cp limine-dist/BOOTAA64.EFI "$WORKSPACE_DIR/efi/BOOT/"
           cp limine-dist/BOOTRISCV64.EFI "$WORKSPACE_DIR/efi/BOOT/"
@@ -97,7 +98,7 @@ jobs:
           if-no-files-found: warn
 
       - name: 9. Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v9.0.0-build.{0}', github.run_number) }}
