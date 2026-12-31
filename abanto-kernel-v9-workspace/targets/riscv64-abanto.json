@@ -10,13 +10,16 @@
   "linker": "rust-lld",
   "panic-strategy": "abort",
   "llvm-abiname": "lp64",
-  "relocation-model": "static",
+  "relocation-model": "pic",
+  "position-independent-executables": true,
   "code-model": "medium",
   "features": "+m,+a,+c,-f,-d",
   "pre-link-args": {
     "gnu-lld": [
       "-Tlinker/abanto_universal_rv64.ld",
-      "-z", "max-page-size=0x1000"
+      "-z", "max-page-size=0x1000",
+      "--pie",
+      "--no-dynamic-linker"
     ]
   },
   "executables": true

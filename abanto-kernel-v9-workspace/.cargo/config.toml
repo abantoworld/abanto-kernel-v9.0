@@ -8,6 +8,6 @@ rustc-wrapper = ""
 
 [target.'cfg(target_os = "none")']
 rustflags = [
-    "-C", "relocation-model=static",
+    "-C", "relocation-model=pic",
     "-C", "link-arg=-nostdlib",
 ]

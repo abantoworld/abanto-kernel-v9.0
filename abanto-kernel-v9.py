@@ -73,7 +73,7 @@ rustc-wrapper = ""
 
 [target.'cfg(target_os = "none")']
 rustflags = [
-    "-C", "relocation-model=static",
+    "-C", "relocation-model=pic",
     "-C", "link-arg=-nostdlib",
 ]
 """,
@@ -94,14 +94,17 @@ reg(
   "linker": "rust-lld",
   "panic-strategy": "abort",
   "rustc-abi": "softfloat",
-  "relocation-model": "static",
-  "code-model": "kernel",
+  "relocation-model": "pic",
+  "position-independent-executables": true,
+  "code-model": "small",
   "disable-redzone": true,
   "features": "-mmx,-sse,-sse2,-sse3,-ssse3,-sse4.1,-sse4.2,-avx,-avx2,+soft-float",
   "pre-link-args": {
     "gnu-lld": [
       "-Tlinker/abanto_universal.ld",
-      "-z", "max-page-size=0x1000"
+      "-z", "max-page-size=0x1000",
+      "--pie",
+      "--no-dynamic-linker"
     ]
   },
   "executables": true
@@ -125,12 +128,15 @@ reg(
   "linker": "rust-lld",
   "panic-strategy": "abort",
   "rustc-abi": "softfloat",
-  "relocation-model": "static",
+  "relocation-model": "pic",
+  "position-independent-executables": true,
   "features": "+strict-align,-neon,-fp-armv8",
   "pre-link-args": {
     "gnu-lld": [
       "-Tlinker/abanto_universal_arm64.ld",
-      "-z", "max-page-size=0x1000"
+      "-z", "max-page-size=0x1000",
+      "--pie",
+      "--no-dynamic-linker"
     ]
   },
   "executables": true
@@ -153,13 +159,16 @@ reg(
   "linker": "rust-lld",
   "panic-strategy": "abort",
   "llvm-abiname": "lp64",
-  "relocation-model": "static",
+  "relocation-model": "pic",
+  "position-independent-executables": true,
   "code-model": "medium",
   "features": "+m,+a,+c,-f,-d",
   "pre-link-args": {
     "gnu-lld": [
       "-Tlinker/abanto_universal_rv64.ld",
-      "-z", "max-page-size=0x1000"
+      "-z", "max-page-size=0x1000",
+      "--pie",
+      "--no-dynamic-linker"
     ]
   },
   "executables": true
@@ -175,27 +184,22 @@ ENTRY(abanto_limine_entry)
 
 PHDRS
 {
-    limine_requests PT_LOAD FLAGS(4); /* R */
-    text            PT_LOAD FLAGS(5); /* R + X */
-    rodata          PT_LOAD FLAGS(4); /* R */
-    data            PT_LOAD FLAGS(6); /* R + W */
+    limine_requests PT_LOAD    FLAGS(6); /* R + W */
+    text            PT_LOAD    FLAGS(5); /* R + X */
+    rodata          PT_LOAD    FLAGS(4); /* R */
+    data            PT_LOAD    FLAGS(6); /* R + W */
+    dynamic         PT_DYNAMIC FLAGS(4); /* R */
 }
 
 SECTIONS
 {
     . = 0xffffffff80000000;
 
-    .limine_requests : ALIGN(8) {
+    .limine_requests : ALIGN(CONSTANT(MAXPAGESIZE)) {
         KEEP(*(.limine_reqs_start))
         KEEP(*(.limine_reqs))
         KEEP(*(.limine_reqs_end))
     } :limine_requests
-
-    . = ALIGN(CONSTANT(MAXPAGESIZE));
-
-    .akb_header : ALIGN(64) {
-        KEEP(*(.akb_header))
-    } :rodata
 
     . = ALIGN(CONSTANT(MAXPAGESIZE));
 
@@ -206,11 +210,22 @@ SECTIONS
 
     . = ALIGN(CONSTANT(MAXPAGESIZE));
 
+    .akb_header : ALIGN(64) {
+        KEEP(*(.akb_header))
+    } :rodata
+
     .rodata : ALIGN(CONSTANT(MAXPAGESIZE)) {
         *(.rodata .rodata.*)
     } :rodata
 
+    .dynamic : ALIGN(8) { *(.dynamic) } :rodata :dynamic
+    .rela.dyn : ALIGN(8) { *(.rela .rela.*) } :rodata
+
     . = ALIGN(CONSTANT(MAXPAGESIZE));
+
+    .data.rel.ro : ALIGN(8) { *(.data.rel.ro .data.rel.ro.*) } :data
+    .got : ALIGN(8) { *(.got .got.*) } :data
+    .got.plt : ALIGN(8) { *(.got.plt) } :data
 
     .data : ALIGN(CONSTANT(MAXPAGESIZE)) {
         *(.data .data.*)
@@ -240,27 +255,22 @@ ENTRY(abanto_limine_entry)
 
 PHDRS
 {
-    limine_requests PT_LOAD FLAGS(4);
-    text            PT_LOAD FLAGS(5);
-    rodata          PT_LOAD FLAGS(4);
-    data            PT_LOAD FLAGS(6);
+    limine_requests PT_LOAD    FLAGS(6);
+    text            PT_LOAD    FLAGS(5);
+    rodata          PT_LOAD    FLAGS(4);
+    data            PT_LOAD    FLAGS(6);
+    dynamic         PT_DYNAMIC FLAGS(4);
 }
 
 SECTIONS
 {
     . = 0xffffffff80000000;
 
-    .limine_requests : ALIGN(8) {
+    .limine_requests : ALIGN(CONSTANT(MAXPAGESIZE)) {
         KEEP(*(.limine_reqs_start))
         KEEP(*(.limine_reqs))
         KEEP(*(.limine_reqs_end))
     } :limine_requests
-
-    . = ALIGN(CONSTANT(MAXPAGESIZE));
-
-    .akb_header : ALIGN(64) {
-        KEEP(*(.akb_header))
-    } :rodata
 
     . = ALIGN(CONSTANT(MAXPAGESIZE));
 
@@ -271,11 +281,22 @@ SECTIONS
 
     . = ALIGN(CONSTANT(MAXPAGESIZE));
 
+    .akb_header : ALIGN(64) {
+        KEEP(*(.akb_header))
+    } :rodata
+
     .rodata : ALIGN(CONSTANT(MAXPAGESIZE)) {
         *(.rodata .rodata.*)
     } :rodata
 
+    .dynamic : ALIGN(8) { *(.dynamic) } :rodata :dynamic
+    .rela.dyn : ALIGN(8) { *(.rela .rela.*) } :rodata
+
     . = ALIGN(CONSTANT(MAXPAGESIZE));
+
+    .data.rel.ro : ALIGN(8) { *(.data.rel.ro .data.rel.ro.*) } :data
+    .got : ALIGN(8) { *(.got .got.*) } :data
+    .got.plt : ALIGN(8) { *(.got.plt) } :data
 
     .data : ALIGN(CONSTANT(MAXPAGESIZE)) {
         *(.data .data.*)
@@ -305,27 +326,22 @@ ENTRY(abanto_limine_entry)
 
 PHDRS
 {
-    limine_requests PT_LOAD FLAGS(4);
-    text            PT_LOAD FLAGS(5);
-    rodata          PT_LOAD FLAGS(4);
-    data            PT_LOAD FLAGS(6);
+    limine_requests PT_LOAD    FLAGS(6);
+    text            PT_LOAD    FLAGS(5);
+    rodata          PT_LOAD    FLAGS(4);
+    data            PT_LOAD    FLAGS(6);
+    dynamic         PT_DYNAMIC FLAGS(4);
 }
 
 SECTIONS
 {
     . = 0xffffffff80000000;
 
-    .limine_requests : ALIGN(8) {
+    .limine_requests : ALIGN(CONSTANT(MAXPAGESIZE)) {
         KEEP(*(.limine_reqs_start))
         KEEP(*(.limine_reqs))
         KEEP(*(.limine_reqs_end))
     } :limine_requests
-
-    . = ALIGN(CONSTANT(MAXPAGESIZE));
-
-    .akb_header : ALIGN(64) {
-        KEEP(*(.akb_header))
-    } :rodata
 
     . = ALIGN(CONSTANT(MAXPAGESIZE));
 
@@ -336,11 +352,22 @@ SECTIONS
 
     . = ALIGN(CONSTANT(MAXPAGESIZE));
 
+    .akb_header : ALIGN(64) {
+        KEEP(*(.akb_header))
+    } :rodata
+
     .rodata : ALIGN(CONSTANT(MAXPAGESIZE)) {
         *(.rodata .rodata.*)
     } :rodata
 
+    .dynamic : ALIGN(8) { *(.dynamic) } :rodata :dynamic
+    .rela.dyn : ALIGN(8) { *(.rela .rela.*) } :rodata
+
     . = ALIGN(CONSTANT(MAXPAGESIZE));
+
+    .data.rel.ro : ALIGN(8) { *(.data.rel.ro .data.rel.ro.*) } :data
+    .got : ALIGN(8) { *(.got .got.*) } :data
+    .got.plt : ALIGN(8) { *(.got.plt) } :data
 
     .data : ALIGN(CONSTANT(MAXPAGESIZE)) {
         *(.data .data.*)
@@ -372,6 +399,7 @@ interface_branding: ABANTO-KERNEL v9.0 (Universal Limine Boot)
 
 /ABANTO-KERNEL v9.0
     protocol: limine
+    kaslr: yes
     path: boot():/system/abanto-kernel.akb
     module_path: boot():/system/abanto-os.aos
     module_string: abanto-os

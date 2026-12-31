@@ -11,12 +11,15 @@
   "linker": "rust-lld",
   "panic-strategy": "abort",
   "rustc-abi": "softfloat",
-  "relocation-model": "static",
+  "relocation-model": "pic",
+  "position-independent-executables": true,
   "features": "+strict-align,-neon,-fp-armv8",
   "pre-link-args": {
     "gnu-lld": [
       "-Tlinker/abanto_universal_arm64.ld",
-      "-z", "max-page-size=0x1000"
+      "-z", "max-page-size=0x1000",
+      "--pie",
+      "--no-dynamic-linker"
     ]
   },
   "executables": true
