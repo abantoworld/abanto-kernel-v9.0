@@ -1,0 +1,6 @@
+{
+  "name": "ABANTO-KERNEL v9.0 Generator Workbench",
+  "description": "Self-contained Python project generator and bare-metal source workbench for the multi-architecture ABANTO-KERNEL v9.0 (x86_64, ARM64, RISC-V 64) operating system.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

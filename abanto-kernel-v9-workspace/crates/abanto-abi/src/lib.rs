@@ -1,0 +1,460 @@
+#![no_std]
+#![deny(unsafe_op_in_unsafe_fn)]
+
+//! Shared zero-heap ABI, magic headers, capability tokens, hardware profile,
+//! and lock-free SPSC ring buffers shared across AK v9.0, OS, Drivers, and GUI.
+
+use core::cell::UnsafeCell;
+use core::mem::MaybeUninit;
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+pub const AKB9_MAGIC: [u8; 4] = *b"AKB9";
+pub const ADM8_MAGIC: [u8; 4] = *b"ADM8";
+pub const AEP8_MAGIC: [u8; 4] = *b"AEP8";
+pub const AHWP9_MAGIC: [u8; 8] = *b"AHWP9\0\0\0";
+
+pub const MAX_HARDWARE_NODES: usize = 64;
+pub const MAX_MMIO_BARS: usize = 6;
+pub const MAX_CAP_TOKENS: usize = 128;
+pub const PROFILE_URI: &str = "abanto://system/hardware.profile";
+
+/// Detected CPU ISA at boot.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IsaKind {
+    Unknown = 0,
+    X86_64 = 1,
+    AArch64 = 2,
+    RiscV64 = 3,
+}
+
+/// Generic PCI/DTB/USB class classification (no vendor/device ID tables).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceClass {
+    Unknown = 0,
+    StorageNvme = 1,
+    StorageAhci = 2,
+    StorageUfs = 3,
+    UsbXhci = 4,
+    UsbHid = 5,
+    NetworkEth = 6,
+    NetworkWifi = 7,
+    DisplayGpu = 8,
+    Audio = 9,
+    I2cBus = 10,
+    InterruptCtrl = 11,
+    Timer = 12,
+    PcieBridge = 13,
+}
+
+/// Bitmask permissions stored inside every CapabilityToken.
+#[allow(non_snake_case)]
+pub mod CapPerm {
+    pub const MMIO_READ: u32 = 1 << 0;
+    pub const MMIO_WRITE: u32 = 1 << 1;
+    pub const DMA_SUBMIT: u32 = 1 << 2;
+    pub const IRQ_WAIT: u32 = 1 << 3;
+    pub const IPC_SEND: u32 = 1 << 4;
+    pub const IPC_RECV: u32 = 1 << 5;
+    pub const FS_READ: u32 = 1 << 6;
+    pub const FS_WRITE: u32 = 1 << 7;
+    pub const FB_PRESENT: u32 = 1 << 8;
+    pub const HOTPLUG_MINT: u32 = 1 << 9;
+}
+
+/// Polyglot multi-ISA kernel entry header (`AKB9`, exact 64 bytes).
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+pub struct Akb9Header {
+    pub magic: [u8; 4],
+    pub major_version: u32,
+    pub flags: u32,
+    pub header_size: u32,
+    pub x86_64_entry_offset: u64,
+    pub aarch64_entry_offset: u64,
+    pub riscv64_entry_offset: u64,
+    pub reloc_base_hint: u64,
+    pub payload_crc32: u32,
+    pub reserved: u32,
+    pub signature: [u8; 8],
+}
+
+/// Hot-loadable universal driver module header (`ADM8`, exact 64 bytes).
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+pub struct Adm8Header {
+    pub magic: [u8; 4],
+    pub abi_version: u32,
+    pub class_match: u8,
+    pub subclass_match: u8,
+    pub prog_if_match: u8,
+    pub flags: u8,
+    pub reserved: u32,
+    pub init_offset: u64,
+    pub hotplug_offset: u64,
+    pub irq_offset: u64,
+    pub crc32: u32,
+    pub name: [u8; 20],
+}
+
+/// Sandboxed GUI application package header (`AEP8`).
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+pub struct Aep8Header {
+    pub magic: [u8; 4],
+    pub abi_version: u32,
+    pub required_caps: u32,
+    pub stack_pages: u32,
+    pub entry_offset: u64,
+    pub code_size: u64,
+    pub crc32: u32,
+    pub name: [u8; 28],
+}
+
+/// Unforgeable zero-trust capability handle issued by Ring-0.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CapabilityToken {
+    pub slot_id: u32,
+    pub generation: u32,
+    pub perms: u32,
+    pub node_index: u16,
+    pub class: u8,
+    pub active: u8,
+    pub mmio_base: u64,
+    pub mmio_size: u64,
+    pub irq_vector: u32,
+    pub nonce: u32,
+}
+
+impl CapabilityToken {
+    pub const fn empty() -> Self {
+        Self {
+            slot_id: 0,
+            generation: 0,
+            perms: 0,
+            node_index: 0,
+            class: 0,
+            active: 0,
+            mmio_base: 0,
+            mmio_size: 0,
+            irq_vector: 0,
+            nonce: 0,
+        }
+    }
+
+    pub const fn has_perm(&self, perm: u32) -> bool {
+        self.active != 0 && (self.perms & perm) == perm
+    }
+}
+
+/// Dynamically discovered MMIO BAR range.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MmioBar {
+    pub phys_addr: u64,
+    pub size: u64,
+    pub is_prefetchable: u8,
+    pub is_64bit: u8,
+    pub active: u8,
+    pub _pad: u8,
+}
+
+impl MmioBar {
+    pub const fn empty() -> Self {
+        Self {
+            phys_addr: 0,
+            size: 0,
+            is_prefetchable: 0,
+            is_64bit: 0,
+            active: 0,
+            _pad: 0,
+        }
+    }
+}
+
+/// Firmware-provided display framebuffer descriptor (GOP / DTB simplefb).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FbInfo {
+    pub phys_addr: u64,
+    pub size_bytes: u64,
+    pub width: u32,
+    pub height: u32,
+    pub stride_pixels: u32,
+    pub pixel_format: u32,
+}
+
+impl FbInfo {
+    pub const fn empty() -> Self {
+        Self {
+            phys_addr: 0,
+            size_bytes: 0,
+            width: 0,
+            height: 0,
+            stride_pixels: 0,
+            pixel_format: 0,
+        }
+    }
+}
+
+/// Memory region handed off by UEFI or bootstrap loader.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemRegion {
+    pub base: u64,
+    pub length: u64,
+    pub kind: u32, // 1 = usable RAM, 2 = MMIO/reserved, 3 = firmware reclaimable
+    pub _pad: u32,
+}
+
+impl MemRegion {
+    pub const fn empty() -> Self {
+        Self { base: 0, length: 0, kind: 0, _pad: 0 }
+    }
+}
+
+/// Firmware handoff block passed directly to `abanto_universal_main`.
+/// Contains zero hardcoded addresses: every pointer originates from firmware.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct BootHandoff {
+    pub isa: IsaKind,
+    pub _pad: [u8; 7],
+    pub rsdp_phys: u64,
+    pub dtb_phys: u64,
+    pub fb: FbInfo,
+    pub region_count: usize,
+    pub regions: [MemRegion; 16],
+    pub boot_profile_phys: u64,
+    pub boot_profile_len: usize,
+}
+
+/// Complete record for a dynamically discovered hardware node.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HardwareNode {
+    pub bus: u8,
+    pub device: u8,
+    pub function: u8,
+    pub class_code: u8,
+    pub subclass: u8,
+    pub prog_if: u8,
+    pub logical_class: DeviceClass,
+    pub present: u8,
+    pub port_id: u16,
+    pub numa_domain: u16,
+    pub irq_vector: u32,
+    pub msi_x_count: u16,
+    pub _pad: u16,
+    pub bar_count: u8,
+    pub _pad2: [u8; 3],
+    pub bars: [MmioBar; MAX_MMIO_BARS],
+    pub cap: CapabilityToken,
+}
+
+impl HardwareNode {
+    pub const fn empty() -> Self {
+        Self {
+            bus: 0,
+            device: 0,
+            function: 0,
+            class_code: 0,
+            subclass: 0,
+            prog_if: 0,
+            logical_class: DeviceClass::Unknown,
+            present: 0,
+            port_id: 0,
+            numa_domain: 0,
+            irq_vector: 0,
+            msi_x_count: 0,
+            _pad: 0,
+            bar_count: 0,
+            _pad2: [0; 3],
+            bars: [MmioBar::empty(); MAX_MMIO_BARS],
+            cap: CapabilityToken::empty(),
+        }
+    }
+}
+
+/// Zero-heap persistent hardware profile (`abanto://system/hardware.profile`).
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+pub struct SavedHardwareProfile {
+    pub magic: [u8; 8],
+    pub version: u32,
+    pub generation: u32,
+    pub isa: IsaKind,
+    pub _pad: [u8; 3],
+    pub node_count: u32,
+    pub ecam_base: u64,
+    pub intc_base: u64,
+    pub timer_base: u64,
+    pub fb: FbInfo,
+    pub nodes: [HardwareNode; MAX_HARDWARE_NODES],
+    pub crc32: u32,
+    pub _tail_pad: u32,
+}
+
+impl SavedHardwareProfile {
+    pub const fn empty() -> Self {
+        Self {
+            magic: AHWP9_MAGIC,
+            version: 9,
+            generation: 0,
+            isa: IsaKind::Unknown,
+            _pad: [0; 3],
+            node_count: 0,
+            ecam_base: 0,
+            intc_base: 0,
+            timer_base: 0,
+            fb: FbInfo::empty(),
+            nodes: [HardwareNode::empty(); MAX_HARDWARE_NODES],
+            crc32: 0,
+            _tail_pad: 0,
+        }
+    }
+
+    pub fn compute_crc32(&self) -> u32 {
+        let len = core::mem::size_of::<Self>() - 8;
+        let ptr = (self as *const Self).cast::<u8>();
+        // SAFETY: `self` is a valid, initialized `SavedHardwareProfile`, and `len`
+        // excludes the trailing `crc32` and `_tail_pad` fields.
+        let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
+        ieee_crc32(bytes)
+    }
+
+    pub fn seal(&mut self) {
+        self.magic = AHWP9_MAGIC;
+        self.crc32 = self.compute_crc32();
+    }
+
+    pub fn verify(&self) -> bool {
+        self.magic == AHWP9_MAGIC && self.version == 9 && self.crc32 == self.compute_crc32()
+    }
+}
+
+/// Pure `#![no_std]` IEEE 802.3 CRC32 (no heap, no lookup table required).
+pub fn ieee_crc32(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &byte in data {
+        crc ^= byte as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            bit += 1;
+        }
+    }
+    !crc
+}
+
+/// Hot-plug event kind reported by Ring-0 interrupt monitors.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HotPlugKind {
+    XhciPortChange = 1,
+    PcieHotPlug = 2,
+    DisplayHpd = 3,
+    NetPhyLinkChange = 4,
+    DeviceRemoved = 5,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HotPlugEvent {
+    pub kind: HotPlugKind,
+    pub attached: u8,
+    pub port_id: u16,
+    pub generation: u32,
+    pub token: CapabilityToken,
+}
+
+/// Fixed-size zero-copy IPC message transferred over SPSC rings.
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+pub struct IpcMessage {
+    pub opcode: u32,
+    pub src_pid: u16,
+    pub dst_pid: u16,
+    pub token: CapabilityToken,
+    pub payload: [u64; 3],
+}
+
+impl IpcMessage {
+    pub const fn empty() -> Self {
+        Self {
+            opcode: 0,
+            src_pid: 0,
+            dst_pid: 0,
+            token: CapabilityToken::empty(),
+            payload: [0; 3],
+        }
+    }
+}
+
+/// Lock-free Single-Producer Single-Consumer ring buffer (`N` must be a power of 2).
+#[repr(C, align(64))]
+pub struct SpscRing<T: Copy, const N: usize> {
+    head: AtomicUsize,
+    tail: AtomicUsize,
+    buf: [UnsafeCell<MaybeUninit<T>>; N],
+}
+
+// SAFETY: Access to producer/consumer indices is synchronized via acquire/release
+// atomics and each slot is owned exclusively by producer or consumer at any instant.
+unsafe impl<T: Copy + Send, const N: usize> Sync for SpscRing<T, N> {}
+
+impl<T: Copy, const N: usize> SpscRing<T, N> {
+    pub const fn new() -> Self {
+        const {
+            assert!(N.is_power_of_two() && N >= 2, "SpscRing capacity must be power of 2");
+        }
+        Self {
+            head: AtomicUsize::new(0),
+            tail: AtomicUsize::new(0),
+            buf: [const { UnsafeCell::new(MaybeUninit::uninit()) }; N],
+        }
+    }
+
+    #[inline]
+    pub fn push(&self, item: T) -> Result<(), T> {
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Acquire);
+        if head.wrapping_sub(tail) >= N {
+            return Err(item);
+        }
+        let slot = self.buf[head & (N - 1)].get();
+        // SAFETY: Only the single producer writes to `head` when slot is unoccupied.
+        unsafe { (*slot).write(item) };
+        self.head.store(head.wrapping_add(1), Ordering::Release);
+        Ok(())
+    }
+
+    #[inline]
+    pub fn pop(&self) -> Option<T> {
+        let tail = self.tail.load(Ordering::Relaxed);
+        let head = self.head.load(Ordering::Acquire);
+        if tail == head {
+            return None;
+        }
+        let slot = self.buf[tail & (N - 1)].get();
+        // SAFETY: Only the single consumer reads from `tail` after producer Release.
+        let val = unsafe { (*slot).assume_init_read() };
+        self.tail.store(tail.wrapping_add(1), Ordering::Release);
+        Some(val)
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        let head = self.head.load(Ordering::Acquire);
+        let tail = self.tail.load(Ordering::Acquire);
+        head.wrapping_sub(tail)
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
