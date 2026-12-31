@@ -369,10 +369,10 @@ pub fn discover_acpi_power_plan(rsdp_phys: u64) -> AcpiPowerPlan {
         if x_dsdt != 0 {
             x_dsdt
         } else {
-            unsafe { read_u32_unaligned(fadt_phys + 40) } as u64
+            (unsafe { read_u32_unaligned(fadt_phys + 40) }) as u64
         }
     } else {
-        unsafe { read_u32_unaligned(fadt_phys + 40) } as u64
+        (unsafe { read_u32_unaligned(fadt_phys + 40) }) as u64
     };
 
     if dsdt_phys != 0 && unsafe { read_u32_unaligned(dsdt_phys) } == u32::from_le_bytes(*b"DSDT") {
