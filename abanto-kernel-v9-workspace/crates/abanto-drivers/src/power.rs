@@ -1,9 +1,19 @@
 //! Unified Architecture-Neutral Power Management Driver (`PowerDeviceOps`).
-//! Supports ACPI FADT/DSDT (`_S5_` PowerOff, `_S3_` Sleep, `RESET_REG` Restart) with
-//! virtual/legacy fallbacks on `x86_64`, ARM PSCI (`SYSTEM_OFF`/`SYSTEM_RESET`/`SYSTEM_SUSPEND`)
-//! on `aarch64`, and SBI SRST on `riscv64`. Strictly `#![no_std]`, zero kernel imports.
+//!
+//! Contains zero inline assembly: all low-level firmware/hardware conduits are
+//! delegated to `crate::platform_conduit`. Execution priority is strictly
+//! data-driven across x86_64, AArch64, and RISC-V:
+//!   1. UEFI Runtime Services `ResetSystem` (when registered)
+//!   2. ACPI Generic Address Structure (GAS: MMIO, System I/O, PCI Config ECAM)
+//!   3. Architecture firmware conduit fallback (PSCI SMC/HVC, SBI SRST, legacy x86)
 
-use abanto_abi::{AbiStatus, PowerAction, PowerActionFlags, PowerDeviceOps, PowerState, ABANTO_ABI_VERSION};
+use crate::platform_conduit::{
+    self, GasRegister, GAS_SPACE_PCI_CONFIG, GAS_SPACE_SYSTEM_IO, GAS_SPACE_SYSTEM_MEMORY,
+    PSCI_CONDUIT_HVC, PSCI_CONDUIT_SMC,
+};
+use abanto_abi::{
+    AbiStatus, PowerAction, PowerActionFlags, PowerDeviceOps, PowerState, ABANTO_ABI_VERSION,
+};
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -11,20 +21,11 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 pub const POWER_FLAG_ACPI_READY: u32 = 1 << 0;
 pub const POWER_FLAG_PSCI_READY: u32 = 1 << 1;
 pub const POWER_FLAG_FALLBACK_READY: u32 = 1 << 2;
+pub const POWER_FLAG_UEFI_READY: u32 = 1 << 3;
 pub const POWER_FLAG_PREPARE_ONLY: u32 = 1 << 31;
-
-pub const PSCI_CONDUIT_HVC: u8 = 1;
-pub const PSCI_CONDUIT_SMC: u8 = 2;
 
 pub const ARM_BOOT_ARCH_PSCI_COMPLIANT: u16 = 1 << 0;
 pub const ARM_BOOT_ARCH_PSCI_USE_HVC: u16 = 1 << 1;
-
-#[cfg(target_arch = "aarch64")]
-const PSCI_SYSTEM_OFF: u64 = 0x8400_0008;
-#[cfg(target_arch = "aarch64")]
-const PSCI_SYSTEM_RESET: u64 = 0x8400_0009;
-#[cfg(target_arch = "aarch64")]
-const PSCI_SYSTEM_SUSPEND: u64 = 0xC400_000E;
 
 #[derive(Clone, Copy)]
 pub struct AcpiPowerPlan {
@@ -32,19 +33,17 @@ pub struct AcpiPowerPlan {
     pub s5_valid: bool,
     pub s3_valid: bool,
     pub reset_valid: bool,
-    pub pm1a_space: u8,
-    pub pm1b_space: u8,
-    pub reset_space: u8,
+    pub arm_boot_arch_valid: bool,
     pub reset_value: u8,
-    pub pm1a_cnt_blk: u64,
-    pub pm1b_cnt_blk: u64,
-    pub reset_reg_addr: u64,
+    pub arm_boot_arch: u16,
     pub slp_typa_s5: u16,
     pub slp_typb_s5: u16,
     pub slp_typa_s3: u16,
     pub slp_typb_s3: u16,
-    pub arm_boot_arch: u16,
-    pub arm_boot_arch_valid: bool,
+    pub ecam_base: u64,
+    pub pm1a_cnt: GasRegister,
+    pub pm1b_cnt: GasRegister,
+    pub reset_reg: GasRegister,
 }
 
 impl AcpiPowerPlan {
@@ -54,19 +53,17 @@ impl AcpiPowerPlan {
             s5_valid: false,
             s3_valid: false,
             reset_valid: false,
-            pm1a_space: 1,
-            pm1b_space: 1,
-            reset_space: 1,
+            arm_boot_arch_valid: false,
             reset_value: 0,
-            pm1a_cnt_blk: 0,
-            pm1b_cnt_blk: 0,
-            reset_reg_addr: 0,
+            arm_boot_arch: 0,
             slp_typa_s5: 0,
             slp_typb_s5: 0,
             slp_typa_s3: 0,
             slp_typb_s3: 0,
-            arm_boot_arch: 0,
-            arm_boot_arch_valid: false,
+            ecam_base: 0,
+            pm1a_cnt: GasRegister::empty(),
+            pm1b_cnt: GasRegister::empty(),
+            reset_reg: GasRegister::empty(),
         }
     }
 }
@@ -125,6 +122,27 @@ unsafe fn read_u64_unaligned(addr: u64) -> u64 {
     unsafe { core::ptr::read_unaligned(addr as *const u64) }
 }
 
+#[inline]
+fn is_supported_gas_space(space_id: u8) -> bool {
+    space_id == GAS_SPACE_SYSTEM_MEMORY
+        || space_id == GAS_SPACE_SYSTEM_IO
+        || space_id == GAS_SPACE_PCI_CONFIG
+}
+
+#[inline]
+unsafe fn read_gas(base: u64) -> GasRegister {
+    // SAFETY: Caller verified 12-byte ACPI GAS structure lies within table bounds.
+    unsafe {
+        GasRegister {
+            space_id: read_u8(base),
+            bit_width: read_u8(base + 1),
+            bit_offset: read_u8(base + 2),
+            access_size: read_u8(base + 3),
+            address: read_u64_unaligned(base + 4),
+        }
+    }
+}
+
 fn verify_checksum(base: u64, len: usize) -> bool {
     if base == 0 || len == 0 || len > 0x0040_0000 {
         return false;
@@ -153,7 +171,6 @@ fn parse_aml_slp_object(aml_base: u64, aml_len: usize, tag: &[u8; 4]) -> Option<
         let b3 = unsafe { read_u8(aml_base + i as u64 + 3) };
         if [b0, b1, b2, b3] == *tag {
             let mut pos = i + 4;
-            // PackageOp = 0x12
             if pos + 4 <= aml_len && unsafe { read_u8(aml_base + pos as u64) } == 0x12 {
                 pos += 1;
                 let lead = unsafe { read_u8(aml_base + pos as u64) };
@@ -187,8 +204,8 @@ fn decode_aml_int(base: u64, len: usize, pos: usize) -> Option<(u16, usize)> {
     // SAFETY: `pos < len` bounds checked above.
     let op = unsafe { read_u8(base + pos as u64) };
     match op {
-        0x00 => Some((0, 1)), // ZeroOp
-        0x01 => Some((1, 1)), // OneOp
+        0x00 => Some((0, 1)),
+        0x01 => Some((1, 1)),
         0x0A => {
             if pos + 1 >= len {
                 return None;
@@ -210,6 +227,25 @@ fn decode_aml_int(base: u64, len: usize, pos: usize) -> Option<(u16, usize)> {
     }
 }
 
+fn inspect_acpi_sdt(tbl: u64, fadt_out: &mut u64, ecam_out: &mut u64) {
+    if tbl == 0 {
+        return;
+    }
+    // SAFETY: Caller read table physical pointer from checksummed XSDT/RSDT.
+    let sig = unsafe { read_u32_unaligned(tbl) };
+    if *fadt_out == 0 && sig == u32::from_le_bytes(*b"FACP") {
+        *fadt_out = tbl;
+    } else if *ecam_out == 0 && sig == u32::from_le_bytes(*b"MCFG") {
+        let len = unsafe { read_u32_unaligned(tbl + 4) } as usize;
+        if len >= 60 && len <= 0x10000 && verify_checksum(tbl, len) {
+            let base = unsafe { read_u64_unaligned(tbl + 44) };
+            if base != 0 {
+                *ecam_out = base;
+            }
+        }
+    }
+}
+
 pub fn discover_acpi_power_plan(rsdp_phys: u64) -> AcpiPowerPlan {
     let mut plan = AcpiPowerPlan::empty();
     if rsdp_phys == 0 {
@@ -228,15 +264,19 @@ pub fn discover_acpi_power_plan(rsdp_phys: u64) -> AcpiPowerPlan {
 
     let rev = unsafe { read_u8(rsdp_phys + 15) };
     let rsdt_addr = unsafe { read_u32_unaligned(rsdp_phys + 16) } as u64;
-    let mut xsdt_addr = 0u64;
-    if rev >= 2 {
+    let xsdt_addr = if rev >= 2 {
         let rsdp_len = unsafe { read_u32_unaligned(rsdp_phys + 20) } as usize;
         if rsdp_len >= 36 && rsdp_len <= 128 && verify_checksum(rsdp_phys, rsdp_len) {
-            xsdt_addr = unsafe { read_u64_unaligned(rsdp_phys + 24) };
+            unsafe { read_u64_unaligned(rsdp_phys + 24) }
+        } else {
+            0
         }
-    }
+    } else {
+        0
+    };
 
     let mut fadt_phys = 0u64;
+    let mut ecam_base = 0u64;
     if xsdt_addr != 0 {
         let hdr_sig = unsafe { read_u32_unaligned(xsdt_addr) };
         let hdr_len = unsafe { read_u32_unaligned(xsdt_addr + 4) } as usize;
@@ -249,16 +289,13 @@ pub fn discover_acpi_power_plan(rsdp_phys: u64) -> AcpiPowerPlan {
             let mut i = 0usize;
             while i < count {
                 let tbl = unsafe { read_u64_unaligned(xsdt_addr + 36 + (i as u64) * 8) };
-                if tbl != 0 && unsafe { read_u32_unaligned(tbl) } == u32::from_le_bytes(*b"FACP") {
-                    fadt_phys = tbl;
-                    break;
-                }
+                inspect_acpi_sdt(tbl, &mut fadt_phys, &mut ecam_base);
                 i += 1;
             }
         }
     }
 
-    if fadt_phys == 0 && rsdt_addr != 0 {
+    if (fadt_phys == 0 || ecam_base == 0) && rsdt_addr != 0 {
         let hdr_sig = unsafe { read_u32_unaligned(rsdt_addr) };
         let hdr_len = unsafe { read_u32_unaligned(rsdt_addr + 4) } as usize;
         if hdr_sig == u32::from_le_bytes(*b"RSDT")
@@ -270,15 +307,13 @@ pub fn discover_acpi_power_plan(rsdp_phys: u64) -> AcpiPowerPlan {
             let mut i = 0usize;
             while i < count {
                 let tbl = unsafe { read_u32_unaligned(rsdt_addr + 36 + (i as u64) * 4) } as u64;
-                if tbl != 0 && unsafe { read_u32_unaligned(tbl) } == u32::from_le_bytes(*b"FACP") {
-                    fadt_phys = tbl;
-                    break;
-                }
+                inspect_acpi_sdt(tbl, &mut fadt_phys, &mut ecam_base);
                 i += 1;
             }
         }
     }
 
+    plan.ecam_base = ecam_base;
     if fadt_phys == 0 {
         return plan;
     }
@@ -290,41 +325,33 @@ pub fn discover_acpi_power_plan(rsdp_phys: u64) -> AcpiPowerPlan {
 
     plan.valid = true;
 
-    // PM1a_CNT_BLK / PM1b_CNT_BLK (prefer ACPI 2.0+ GAS if present and non-zero).
+    // PM1a_CNT_BLK / PM1b_CNT_BLK (prefer ACPI 2.0+ GAS descriptors when valid).
     let legacy_pm1a = unsafe { read_u32_unaligned(fadt_phys + 64) } as u64;
     let legacy_pm1b = unsafe { read_u32_unaligned(fadt_phys + 68) } as u64;
-    plan.pm1a_cnt_blk = legacy_pm1a;
-    plan.pm1a_space = 1;
-    plan.pm1b_cnt_blk = legacy_pm1b;
-    plan.pm1b_space = 1;
+    plan.pm1a_cnt = GasRegister::from_legacy_io(legacy_pm1a, 16);
+    plan.pm1b_cnt = GasRegister::from_legacy_io(legacy_pm1b, 16);
 
     if fadt_len >= 184 {
-        let x_pm1a_space = unsafe { read_u8(fadt_phys + 172) };
-        let x_pm1a_addr = unsafe { read_u64_unaligned(fadt_phys + 176) };
-        if x_pm1a_addr != 0 && (x_pm1a_space == 0 || x_pm1a_space == 1) {
-            plan.pm1a_space = x_pm1a_space;
-            plan.pm1a_cnt_blk = x_pm1a_addr;
+        let x_pm1a = unsafe { read_gas(fadt_phys + 172) };
+        if x_pm1a.is_valid() && is_supported_gas_space(x_pm1a.space_id) {
+            plan.pm1a_cnt = x_pm1a;
         }
     }
     if fadt_len >= 196 {
-        let x_pm1b_space = unsafe { read_u8(fadt_phys + 184) };
-        let x_pm1b_addr = unsafe { read_u64_unaligned(fadt_phys + 188) };
-        if x_pm1b_addr != 0 && (x_pm1b_space == 0 || x_pm1b_space == 1) {
-            plan.pm1b_space = x_pm1b_space;
-            plan.pm1b_cnt_blk = x_pm1b_addr;
+        let x_pm1b = unsafe { read_gas(fadt_phys + 184) };
+        if x_pm1b.is_valid() && is_supported_gas_space(x_pm1b.space_id) {
+            plan.pm1b_cnt = x_pm1b;
         }
     }
 
     // RESET_REG GAS (offset 116) & RESET_VALUE (offset 128) gated by FADT flag bit 10 (offset 112).
     let fadt_flags = unsafe { read_u32_unaligned(fadt_phys + 112) };
     if (fadt_flags & (1 << 10)) != 0 && fadt_len >= 129 {
-        let r_space = unsafe { read_u8(fadt_phys + 116) };
-        let r_addr = unsafe { read_u64_unaligned(fadt_phys + 120) };
+        let r_gas = unsafe { read_gas(fadt_phys + 116) };
         let r_val = unsafe { read_u8(fadt_phys + 128) };
-        if r_addr != 0 && (r_space == 0 || r_space == 1) {
+        if r_gas.is_valid() && is_supported_gas_space(r_gas.space_id) {
             plan.reset_valid = true;
-            plan.reset_space = r_space;
-            plan.reset_reg_addr = r_addr;
+            plan.reset_reg = r_gas;
             plan.reset_value = r_val;
         }
     }
@@ -337,13 +364,17 @@ pub fn discover_acpi_power_plan(rsdp_phys: u64) -> AcpiPowerPlan {
     }
 
     // DSDT AML table (prefer X_DSDT at offset 140 if present).
-    let mut dsdt_phys = unsafe { read_u32_unaligned(fadt_phys + 40) } as u64;
-    if fadt_len >= 148 {
+    let dsdt_phys = if fadt_len >= 148 {
         let x_dsdt = unsafe { read_u64_unaligned(fadt_phys + 140) };
         if x_dsdt != 0 {
-            dsdt_phys = x_dsdt;
+            x_dsdt
+        } else {
+            unsafe { read_u32_unaligned(fadt_phys + 40) } as u64
         }
-    }
+    } else {
+        unsafe { read_u32_unaligned(fadt_phys + 40) } as u64
+    };
+
     if dsdt_phys != 0 && unsafe { read_u32_unaligned(dsdt_phys) } == u32::from_le_bytes(*b"DSDT") {
         let dsdt_len = unsafe { read_u32_unaligned(dsdt_phys + 4) } as usize;
         if dsdt_len > 36 && dsdt_len <= 0x0040_0000 && verify_checksum(dsdt_phys, dsdt_len) {
@@ -365,18 +396,24 @@ pub fn discover_acpi_power_plan(rsdp_phys: u64) -> AcpiPowerPlan {
     plan
 }
 
+fn select_psci_conduit_from_acpi(plan: &AcpiPowerPlan) -> Option<u8> {
+    if plan.valid && plan.arm_boot_arch_valid {
+        if (plan.arm_boot_arch & ARM_BOOT_ARCH_PSCI_USE_HVC) != 0 {
+            return Some(PSCI_CONDUIT_HVC);
+        }
+        return Some(PSCI_CONDUIT_SMC);
+    }
+    None
+}
+
 pub fn discover_psci_conduit(rsdp_or_dtb_phys: u64) -> u8 {
     if rsdp_or_dtb_phys == 0 {
-        return PSCI_CONDUIT_SMC; // Default to SMC on physical ARM hardware (fallback tries HVC)
+        return PSCI_CONDUIT_SMC;
     }
     // 1. Prefer ACPI FADT ARM_BOOT_ARCH (PSCI_USE_HVC bit) when an ACPI RSDP is supplied.
     let acpi_plan = discover_acpi_power_plan(rsdp_or_dtb_phys);
-    if acpi_plan.valid && acpi_plan.arm_boot_arch_valid {
-        return if (acpi_plan.arm_boot_arch & ARM_BOOT_ARCH_PSCI_USE_HVC) != 0 {
-            PSCI_CONDUIT_HVC
-        } else {
-            PSCI_CONDUIT_SMC
-        };
+    if let Some(conduit) = select_psci_conduit_from_acpi(&acpi_plan) {
+        return conduit;
     }
     // 2. Otherwise inspect Flattened Device Tree magic 0xD00DFEED for PSCI method ("smc" vs "hvc").
     let be_magic = u32::from_be(unsafe { read_u32_unaligned(rsdp_or_dtb_phys) });
@@ -392,7 +429,6 @@ pub fn discover_psci_conduit(rsdp_or_dtb_phys: u64) -> u8 {
     if off_dt_struct.saturating_add(size_dt_struct) > total_size {
         return PSCI_CONDUIT_SMC;
     }
-    // Scan DTB struct section cleanly for ASCII "smc\0" vs "hvc\0" near "psci".
     let start = rsdp_or_dtb_phys + off_dt_struct as u64;
     let end_off = size_dt_struct.saturating_sub(4);
     let mut found_psci = false;
@@ -419,314 +455,142 @@ pub fn discover_psci_conduit(rsdp_or_dtb_phys: u64) -> u8 {
     PSCI_CONDUIT_SMC
 }
 
-#[cfg(target_arch = "x86_64")]
-#[inline]
-unsafe fn x86_outb(port: u16, val: u8) {
-    // SAFETY: Caller explicitly triggered hardware power transition on x86_64.
-    unsafe {
-        core::arch::asm!(
-            "out dx, al",
-            in("dx") port,
-            in("al") val,
-            options(nomem, nostack, preserves_flags),
-        );
+fn spin_briefly() {
+    let mut i = 0u32;
+    while i < 4096 {
+        core::hint::spin_loop();
+        i += 1;
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-#[inline]
-unsafe fn x86_outw(port: u16, val: u16) {
-    // SAFETY: Caller explicitly triggered ACPI/virtual power port transition on x86_64.
-    unsafe {
-        core::arch::asm!(
-            "out dx, ax",
-            in("dx") port,
-            in("ax") val,
-            options(nomem, nostack, preserves_flags),
-        );
+fn try_acpi_gas_transition(action: PowerAction, plan: &AcpiPowerPlan) -> bool {
+    if !plan.valid {
+        return false;
     }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline]
-unsafe fn x86_inb(port: u16) -> u8 {
-    let val: u8;
-    // SAFETY: Caller probes keyboard/system controller port status cleanly.
-    unsafe {
-        core::arch::asm!(
-            "in al, dx",
-            in("dx") port,
-            out("al") val,
-            options(nomem, nostack, preserves_flags),
-        );
-    }
-    val
-}
-
-#[cfg(target_arch = "x86_64")]
-fn x86_write_pm1_cnt(addr_space: u8, addr: u64, slp_typ: u16) {
-    if addr == 0 {
-        return;
-    }
-    let slp_en: u16 = 1u16 << 13;
-    let val = ((slp_typ & 0x07) << 10) | slp_en;
-    if addr_space == 1 {
-        // SAFETY: ACPI FADT Port I/O `PM1a_CNT_BLK` / `PM1b_CNT_BLK`.
-        unsafe { x86_outw(addr as u16, val) };
-    } else if addr_space == 0 {
-        // SAFETY: ACPI FADT MMIO `X_PM1a_CNT_BLK` / `X_PM1b_CNT_BLK`.
-        unsafe { core::ptr::write_volatile(addr as *mut u16, val) };
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-fn execute_arch_power_transition(action: PowerAction, st: &PowerDriverState) -> i32 {
-    // Flush processor write-back caches cleanly before platform power state change.
-    // SAFETY: All drivers already flushed DMA/caches via `on_power_state_change`.
-    unsafe { core::arch::asm!("wbinvd", options(nomem, nostack, preserves_flags)) };
-
+    let ecam = plan.ecam_base;
     match action {
         PowerAction::PowerOff => {
-            if st.acpi.valid && st.acpi.s5_valid && st.acpi.pm1a_cnt_blk != 0 {
-                x86_write_pm1_cnt(st.acpi.pm1a_space, st.acpi.pm1a_cnt_blk, st.acpi.slp_typa_s5);
-                if st.acpi.pm1b_cnt_blk != 0 {
-                    x86_write_pm1_cnt(
-                        st.acpi.pm1b_space,
-                        st.acpi.pm1b_cnt_blk,
-                        st.acpi.slp_typb_s5,
-                    );
-                }
+            if !plan.s5_valid || !plan.pm1a_cnt.is_valid() {
+                return false;
             }
-            // Virtual/legacy fallbacks (QEMU Q35/PIIX4 `0x604`, Bochs `0xB004`, VBox `0x4004`).
-            // SAFETY: Standard platform shutdown I/O ports after ACPI S5 fallback.
-            unsafe {
-                x86_outw(0x0604, 0x2000);
-                x86_outw(0xB004, 0x2000);
-                x86_outw(0x4004, 0x3400);
-                core::arch::asm!("cli; hlt", options(nomem, nostack, preserves_flags));
+            let val_a = (((plan.slp_typa_s5 & 0x07) << 10) | (1u16 << 13)) as u64;
+            let ok_a = platform_conduit::write_gas_register(&plan.pm1a_cnt, val_a, 2, ecam);
+            if plan.pm1b_cnt.is_valid() {
+                let val_b = (((plan.slp_typb_s5 & 0x07) << 10) | (1u16 << 13)) as u64;
+                let _ = platform_conduit::write_gas_register(&plan.pm1b_cnt, val_b, 2, ecam);
             }
-            AbiStatus::Ok as i32
+            if ok_a {
+                spin_briefly();
+            }
+            ok_a
         }
         PowerAction::Sleep => {
-            if st.acpi.valid && st.acpi.s3_valid && st.acpi.pm1a_cnt_blk != 0 {
-                x86_write_pm1_cnt(st.acpi.pm1a_space, st.acpi.pm1a_cnt_blk, st.acpi.slp_typa_s3);
-                if st.acpi.pm1b_cnt_blk != 0 {
-                    x86_write_pm1_cnt(
-                        st.acpi.pm1b_space,
-                        st.acpi.pm1b_cnt_blk,
-                        st.acpi.slp_typb_s3,
-                    );
-                }
+            if !plan.s3_valid || !plan.pm1a_cnt.is_valid() {
+                return false;
             }
-            // SAFETY: Enter halted suspend state until wake interrupt.
-            unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)) };
-            AbiStatus::Ok as i32
+            let val_a = (((plan.slp_typa_s3 & 0x07) << 10) | (1u16 << 13)) as u64;
+            let ok_a = platform_conduit::write_gas_register(&plan.pm1a_cnt, val_a, 2, ecam);
+            if plan.pm1b_cnt.is_valid() {
+                let val_b = (((plan.slp_typb_s3 & 0x07) << 10) | (1u16 << 13)) as u64;
+                let _ = platform_conduit::write_gas_register(&plan.pm1b_cnt, val_b, 2, ecam);
+            }
+            if ok_a {
+                platform_conduit::cpu_wait_low_power(false);
+                return true;
+            }
+            false
         }
         PowerAction::Restart => {
-            // SAFETY: Interrupts off during hardware reset sequence.
-            unsafe { core::arch::asm!("cli", options(nomem, nostack, preserves_flags)) };
-            if st.acpi.valid && st.acpi.reset_valid && st.acpi.reset_reg_addr != 0 {
-                if st.acpi.reset_space == 1 {
-                    // SAFETY: ACPI FADT Port I/O `RESET_REG`.
-                    unsafe { x86_outb(st.acpi.reset_reg_addr as u16, st.acpi.reset_value) };
-                } else if st.acpi.reset_space == 0 {
-                    // SAFETY: ACPI FADT MMIO `RESET_REG`.
-                    unsafe {
-                        core::ptr::write_volatile(
-                            st.acpi.reset_reg_addr as *mut u8,
-                            st.acpi.reset_value,
-                        );
-                    }
-                }
+            if !plan.reset_valid || !plan.reset_reg.is_valid() {
+                return false;
             }
-            // Safe legacy fallbacks: PCI Reset Control (`0xCF9`) then i8042 keyboard reset (`0x64`).
-            // SAFETY: Standard PCI Reset Control (`0xCF9`) hard-reset pulse.
-            unsafe {
-                x86_outb(0x0CF9, 0x02);
-                x86_outb(0x0CF9, 0x06);
+            let ok = platform_conduit::write_gas_register(
+                &plan.reset_reg,
+                plan.reset_value as u64,
+                1,
+                ecam,
+            );
+            if ok {
+                spin_briefly();
             }
-            let mut spins = 0u32;
-            while spins < 4096 {
-                // SAFETY: Polling i8042 status port (`0x64`) input-buffer-full bit 1.
-                if (unsafe { x86_inb(0x0064) } & 0x02) == 0 {
-                    break;
-                }
-                spins += 1;
-            }
-            // SAFETY: Standard i8042 System Reset command `0xFE`.
-            unsafe {
-                x86_outb(0x0064, 0xFE);
-                core::arch::asm!("hlt", options(nomem, nostack, preserves_flags));
-            }
-            AbiStatus::Ok as i32
+            ok
         }
     }
 }
 
-#[cfg(target_arch = "aarch64")]
-#[inline]
-unsafe fn psci_call_smc(fn_id: u64, arg0: u64, arg1: u64, arg2: u64) -> i64 {
-    let mut r0 = fn_id;
-    // SAFETY: ARM SMC Calling Convention (`SMC #0`) for PSCI v0.2+ on physical ARM silicon.
-    // `.arch_extension sec` enables EL3 secure-monitor `smc` encoding on `aarch64-unknown-none`.
-    unsafe {
-        core::arch::asm!(
-            ".arch_extension sec\n smc #0",
-            inout("x0") r0,
-            in("x1") arg0,
-            in("x2") arg1,
-            in("x3") arg2,
-            options(nomem, nostack),
-        );
-    }
-    r0 as i64
-}
+fn execute_platform_power_transition(
+    action: PowerAction,
+    st: &PowerDriverState,
+    uefi_reset_override: u64,
+) -> i32 {
+    // Prepare CPU caches and memory barriers cleanly before entering firmware/hardware.
+    platform_conduit::cpu_prepare_power_transition();
 
-#[cfg(target_arch = "aarch64")]
-#[inline]
-unsafe fn psci_call_hvc(fn_id: u64, arg0: u64, arg1: u64, arg2: u64) -> i64 {
-    let mut r0 = fn_id;
-    // SAFETY: ARM SMC Calling Convention (`HVC #0`) for PSCI v0.2+ under hypervisors / QEMU VMs.
-    unsafe {
-        core::arch::asm!(
-            "hvc #0",
-            inout("x0") r0,
-            in("x1") arg0,
-            in("x2") arg1,
-            in("x3") arg2,
-            options(nomem, nostack),
-        );
+    // 1. Primary Universal Path: UEFI Runtime Services `ResetSystem`.
+    if platform_conduit::try_uefi_reset(action, uefi_reset_override) {
+        return AbiStatus::Ok as i32;
     }
-    r0 as i64
-}
 
-#[cfg(target_arch = "aarch64")]
-#[inline]
-unsafe fn psci_call(conduit: u8, fn_id: u64, arg0: u64, arg1: u64, arg2: u64) -> i64 {
-    if conduit == PSCI_CONDUIT_HVC {
-        // SAFETY: Caller selected hypervisor `HVC #0` PSCI conduit.
-        unsafe { psci_call_hvc(fn_id, arg0, arg1, arg2) }
-    } else {
-        // SAFETY: Caller selected bare-metal `SMC #0` PSCI conduit.
-        unsafe { psci_call_smc(fn_id, arg0, arg1, arg2) }
+    // 2. Secondary Universal Path: Data-Driven ACPI Generic Address Structure (GAS).
+    let acpi_dispatched = try_acpi_gas_transition(action, &st.acpi);
+    if action == PowerAction::Sleep && acpi_dispatched {
+        return AbiStatus::Ok as i32;
     }
-}
 
-#[cfg(target_arch = "aarch64")]
-fn execute_arch_power_transition(action: PowerAction, st: &PowerDriverState) -> i32 {
-    // SAFETY: ARMv8 Data Synchronization Barrier before PSCI firmware transition.
-    unsafe { core::arch::asm!("dsb sy; isb", options(nomem, nostack, preserves_flags)) };
-    let primary = if st.psci_conduit == PSCI_CONDUIT_HVC {
-        PSCI_CONDUIT_HVC
-    } else {
-        PSCI_CONDUIT_SMC
-    };
-    let fallback = if primary == PSCI_CONDUIT_HVC {
-        PSCI_CONDUIT_SMC
-    } else {
-        PSCI_CONDUIT_HVC
-    };
-    let fn_id = match action {
-        PowerAction::PowerOff => PSCI_SYSTEM_OFF,
-        PowerAction::Restart => PSCI_SYSTEM_RESET,
-        PowerAction::Sleep => PSCI_SYSTEM_SUSPEND,
-    };
-    // SAFETY: Invoke dynamically selected PSCI conduit (`HVC #0` or `SMC #0`).
-    let rc = unsafe { psci_call(primary, fn_id, 0, 0, 0) };
-    // Automatic fallback if primary conduit returns an error (or returns at all for Off/Reset).
-    let needs_fallback = match action {
-        PowerAction::Sleep => rc < 0,
-        PowerAction::PowerOff | PowerAction::Restart => true,
-    };
-    if needs_fallback {
-        // SAFETY: Retry via alternate PSCI conduit (`SMC #0` <-> `HVC #0`).
-        let _ = unsafe { psci_call(fallback, fn_id, 0, 0, 0) };
-    }
-    // SAFETY: Enter low-power wait-for-interrupt if firmware/emulator returns from PSCI.
-    unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)) };
-    AbiStatus::Ok as i32
-}
-
-#[cfg(target_arch = "riscv64")]
-fn execute_arch_power_transition(action: PowerAction, _st: &PowerDriverState) -> i32 {
-    let reset_type: u64 = match action {
-        PowerAction::PowerOff | PowerAction::Sleep => 0, // SBI_SRST_RESET_TYPE_SHUTDOWN
-        PowerAction::Restart => 1,                       // SBI_SRST_RESET_TYPE_COLD_REBOOT
-    };
-    // SAFETY: RISC-V SBI SRST extension (`EID = 0x53525354`, `FID = 0`).
-    unsafe {
-        core::arch::asm!(
-            "ecall",
-            in("a7") 0x5352_5354u64,
-            in("a6") 0u64,
-            in("a0") reset_type,
-            in("a1") 0u64,
-            options(nomem, nostack),
-        );
-        core::arch::asm!("wfi", options(nomem, nostack, preserves_flags));
-    }
-    AbiStatus::Ok as i32
-}
-
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")))]
-fn execute_arch_power_transition(_action: PowerAction, _st: &PowerDriverState) -> i32 {
+    // 3. Architecture Firmware Conduit Fallback (PSCI SMC/HVC, SBI SRST, legacy x86).
+    platform_conduit::execute_fallback_conduit(action, st.psci_conduit);
     AbiStatus::Ok as i32
 }
 
 pub fn init_platform_power(rsdp_or_dtb_phys: u64, ops: &mut PowerDeviceOps) {
     // SAFETY: Single coordinator initializes `POWER_STATE` and populates `PowerDeviceOps`.
     let st = unsafe { &mut *POWER_STATE.0.get() };
+    let mut ready_flags = POWER_FLAG_FALLBACK_READY;
+
+    if platform_conduit::has_uefi_reset_system(ops._reserved[0]) {
+        ready_flags |= POWER_FLAG_UEFI_READY;
+    }
+
     if rsdp_or_dtb_phys != 0 {
         st.rsdp_or_dtb_phys = rsdp_or_dtb_phys;
-        #[cfg(target_arch = "x86_64")]
-        {
-            st.acpi = discover_acpi_power_plan(rsdp_or_dtb_phys);
-            ops.acpi_rsdp_phys = rsdp_or_dtb_phys;
-            ops.pm1a_cnt_blk = st.acpi.pm1a_cnt_blk;
-            ops.pm1b_cnt_blk = st.acpi.pm1b_cnt_blk;
-            ops.reset_reg_addr = st.acpi.reset_reg_addr;
+        st.acpi = discover_acpi_power_plan(rsdp_or_dtb_phys);
+        if st.acpi.ecam_base != 0 {
+            platform_conduit::register_ecam_base(st.acpi.ecam_base);
+        }
+
+        ops.acpi_rsdp_phys = rsdp_or_dtb_phys;
+        if st.acpi.valid {
+            ops.pm1a_cnt_blk = st.acpi.pm1a_cnt.address;
+            ops.pm1b_cnt_blk = st.acpi.pm1b_cnt.address;
+            ops.reset_reg_addr = st.acpi.reset_reg.address;
             ops.slp_typ_s5 = st.acpi.slp_typa_s5;
             ops.slp_typ_s3 = st.acpi.slp_typa_s3;
             ops.slp_typ_valid = ((st.acpi.s5_valid as u8) & 1)
                 | (((st.acpi.s3_valid as u8) & 1) << 1)
                 | (((st.acpi.reset_valid as u8) & 1) << 2);
-            ops.reset_addr_space = st.acpi.reset_space;
+            ops.reset_addr_space = st.acpi.reset_reg.space_id;
             ops.reset_value = st.acpi.reset_value;
-            ops.flags = if st.acpi.valid {
-                POWER_FLAG_ACPI_READY | POWER_FLAG_FALLBACK_READY
-            } else {
-                POWER_FLAG_FALLBACK_READY
-            };
+            ready_flags |= POWER_FLAG_ACPI_READY;
         }
+
         #[cfg(target_arch = "aarch64")]
         {
-            st.acpi = discover_acpi_power_plan(rsdp_or_dtb_phys);
-            st.psci_conduit = if st.acpi.valid && st.acpi.arm_boot_arch_valid {
-                if (st.acpi.arm_boot_arch & ARM_BOOT_ARCH_PSCI_USE_HVC) != 0 {
-                    PSCI_CONDUIT_HVC
-                } else {
-                    PSCI_CONDUIT_SMC
-                }
-            } else {
-                discover_psci_conduit(rsdp_or_dtb_phys)
-            };
-            ops.acpi_rsdp_phys = rsdp_or_dtb_phys;
+            st.psci_conduit = select_psci_conduit_from_acpi(&st.acpi)
+                .unwrap_or_else(|| discover_psci_conduit(rsdp_or_dtb_phys));
             ops.psci_conduit = st.psci_conduit;
-            ops.flags = if st.acpi.valid {
-                POWER_FLAG_ACPI_READY | POWER_FLAG_PSCI_READY | POWER_FLAG_FALLBACK_READY
-            } else {
-                POWER_FLAG_PSCI_READY | POWER_FLAG_FALLBACK_READY
-            };
+            ready_flags |= POWER_FLAG_PSCI_READY;
         }
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        #[cfg(target_arch = "riscv64")]
         {
-            ops.acpi_rsdp_phys = rsdp_or_dtb_phys;
-            ops.psci_conduit = 3;
-            ops.flags = POWER_FLAG_FALLBACK_READY;
+            ops.psci_conduit = 3; // SBI SRST
         }
-    } else {
-        ops.flags |= POWER_FLAG_FALLBACK_READY;
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
+        {
+            ops.psci_conduit = 0;
+        }
     }
+
+    ops.flags = ready_flags;
     ops.abi_version = ABANTO_ABI_VERSION;
     ops.struct_size = core::mem::size_of::<PowerDeviceOps>() as u32;
     ops.supported_actions = PowerActionFlags::ALL;
@@ -760,7 +624,7 @@ pub fn execute_power_action(
         return AbiStatus::Ok as i32;
     }
 
-    execute_arch_power_transition(action, st)
+    execute_platform_power_transition(action, st, ops._reserved[0])
 }
 
 #[no_mangle]

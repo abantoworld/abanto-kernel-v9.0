@@ -9,6 +9,7 @@
 
 pub mod gpu_audio;
 pub mod net_drv;
+pub mod platform_conduit;
 pub mod power;
 pub mod storage;
 pub mod usb_hid;
@@ -306,6 +307,12 @@ extern "C" fn power_ops_trigger(
         dispatch_all_drivers_power_state_change,
         ops,
     )
+}
+
+#[no_mangle]
+pub extern "C" fn abanto_drivers_register_uefi_reset(fn_addr: u64) -> i32 {
+    platform_conduit::register_uefi_reset_system(fn_addr);
+    AbiStatus::Ok as i32
 }
 
 #[no_mangle]
@@ -699,6 +706,9 @@ pub extern "C" fn adm_module_init(
         }
         i += 1;
     }
+    if prof.ecam_base != 0 {
+        platform_conduit::register_ecam_base(prof.ecam_base);
+    }
     if !POWER_REGISTERED.swap(true, Ordering::AcqRel) {
         // SAFETY: `POWER_OPS` lives for `'static` and is populated before `register_subsystem`.
         let ops = unsafe { &mut *POWER_OPS.0.get() };
@@ -861,6 +871,7 @@ pub extern "C" fn abanto_drivers_abi_entry(req_ptr: *mut DriverAbiRequest) -> i3
     // Keep exported coordinator symbols reachable even under --gc-sections.
     let _reg_fn: u64 = abanto_drivers_register_module as usize as u64;
     let _reg_pw_fn: u64 = abanto_drivers_register_power_hook as usize as u64;
+    let _reg_uefi_fn: u64 = abanto_drivers_register_uefi_reset as usize as u64;
     let _drain_fn: u64 = abanto_drivers_drain_hotplug_ring as usize as u64;
     let _pwr_fn: u64 = adm_power_transition as usize as u64;
 

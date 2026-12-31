@@ -14260,893 +14260,491 @@ crate-type = ["staticlib", "rlib"]
 
 reg(
     'crates/abanto-drivers/src/lib.rs',
-    r"""#![no_std]
-#![no_main]
-#![deny(unsafe_op_in_unsafe_fn)]
-
-//! ABANTO Universal Hot-Loadable Driver Framework (`abanto-drivers.adm`).
-//! Zero hardcoded MMIO addresses or vendor/device ID tables; binds exclusively
-//! via generic class codes, `DriverSlotTable<MAX_DRIVER_SLOTS>`, and Ring-0 minted
-//! `CapabilityToken` handles.
-
-pub mod gpu_audio;
-pub mod net_drv;
-pub mod power;
-pub mod storage;
-pub mod usb_hid;
-
-use abanto_abi::{
-    ak_driver_base, driver_base::DriverSlotTable, node_matches_class, AbiStatus, Adm8Header,
-    CapPerm, CapabilityToken, DeviceClass, DeviceEvent, DriverAbiEntryFn, DriverAbiOp,
-    DriverAbiRequest, DriverDetachFn, DriverHandle, HotPlugEvent, HotPlugKind, IpcMessage,
-    KernelServiceVTable, KlogLevel, OsAbiEntryFn, OsAbiOp, OsAbiRequest, PciClass, PowerAction,
-    PowerActionFlags, PowerDeviceOps, PowerState, PowerStateChangeFn, SavedHardwareProfile,
-    SpscRing, SubsystemKind, ABANTO_ABI_VERSION, ADM8_MAGIC, INVALID_DRIVER_ID, MAX_DRIVER_SLOTS,
-    MAX_HARDWARE_NODES,
-};
-use core::cell::UnsafeCell;
-use core::ffi::c_void;
-use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
-
-ak_driver_base!();
-
-const MAX_ADM_MODULES: usize = 16;
-
-static DRIVER_SLOTS: DriverSlotTable<MAX_DRIVER_SLOTS> = DriverSlotTable::new();
-static SLOT_DRIVER_IDS: [AtomicU32; MAX_DRIVER_SLOTS] =
-    [const { AtomicU32::new(INVALID_DRIVER_ID) }; MAX_DRIVER_SLOTS];
-static SLOT_LAST_DETACHED: [AtomicU32; MAX_DRIVER_SLOTS] =
-    [const { AtomicU32::new(INVALID_DRIVER_ID) }; MAX_DRIVER_SLOTS];
-static SLOT_NEXT_GEN: [AtomicU16; MAX_DRIVER_SLOTS] =
-    [const { AtomicU16::new(1) }; MAX_DRIVER_SLOTS];
-static SLOT_PORTS: [AtomicU16; MAX_DRIVER_SLOTS] = [const { AtomicU16::new(0) }; MAX_DRIVER_SLOTS];
-static SLOT_CLASSES: [AtomicU8; MAX_DRIVER_SLOTS] = [const { AtomicU8::new(0) }; MAX_DRIVER_SLOTS];
-static SLOT_POWER_HOOKS: [AtomicU64; MAX_DRIVER_SLOTS] = [const { AtomicU64::new(0) }; MAX_DRIVER_SLOTS];
-static SLOT_POWER_CTXS: [AtomicU64; MAX_DRIVER_SLOTS] = [const { AtomicU64::new(0) }; MAX_DRIVER_SLOTS];
-
-struct SyncPowerOps(UnsafeCell<PowerDeviceOps>);
-// SAFETY: Initialized and updated sequentially by the unified driver power coordinator.
-unsafe impl Sync for SyncPowerOps {}
-
-static POWER_OPS: SyncPowerOps = SyncPowerOps(UnsafeCell::new(PowerDeviceOps {
-    abi_version: ABANTO_ABI_VERSION,
-    struct_size: core::mem::size_of::<PowerDeviceOps>() as u32,
-    supported_actions: PowerActionFlags::ALL,
-    flags: power::POWER_FLAG_FALLBACK_READY,
-    acpi_rsdp_phys: 0,
-    pm1a_cnt_blk: 0,
-    pm1b_cnt_blk: 0,
-    reset_reg_addr: 0,
-    slp_typ_s5: 0,
-    slp_typ_s3: 0,
-    slp_typ_valid: 0,
-    reset_addr_space: 0,
-    reset_value: 0,
-    psci_conduit: 0,
-    trigger_power: power_ops_trigger,
-    notify_drivers: power_ops_notify_drivers,
-    on_power_state_change: power::power_driver_on_state_change,
-    ctx: core::ptr::null_mut(),
-    _reserved: [0; 4],
-}));
-static POWER_REGISTERED: AtomicBool = AtomicBool::new(false);
-
-#[derive(Clone, Copy)]
-struct AdmModuleBinding {
-    active: u8,
-    class_code: u8,
-    subclass: u8,
-    _pad: u8,
-    entry_addr: u64,
-    detach_addr: u64,
-}
-
-impl AdmModuleBinding {
-    const fn empty() -> Self {
-        Self {
-            active: 0,
-            class_code: 0,
-            subclass: 0xFF,
-            _pad: 0,
-            entry_addr: 0,
-            detach_addr: 0,
-        }
-    }
-}
-
-struct SyncModuleRegistry(UnsafeCell<[AdmModuleBinding; MAX_ADM_MODULES]>);
-// SAFETY: Managed sequentially by the driver coordinator in Ring-3 / boot init context.
-unsafe impl Sync for SyncModuleRegistry {}
-
-static ADM_MODULES: SyncModuleRegistry =
-    SyncModuleRegistry(UnsafeCell::new([AdmModuleBinding::empty(); MAX_ADM_MODULES]));
-
-fn class_info_from_token(tok: &CapabilityToken) -> (u8, u8) {
-    if tok.class == DeviceClass::StorageNvme as u8
-        || tok.class == DeviceClass::StorageAhci as u8
-        || tok.class == DeviceClass::StorageUfs as u8
-    {
-        (PciClass::MASS_STORAGE, PciClass::WILDCARD)
-    } else if tok.class == DeviceClass::UsbXhci as u8 {
-        (PciClass::SERIAL_BUS, PciClass::SERIAL_USB_SUB)
-    } else if tok.class == DeviceClass::UsbHid as u8 {
-        (PciClass::INPUT, PciClass::WILDCARD)
-    } else if tok.class == DeviceClass::I2cBus as u8 {
-        (PciClass::SERIAL_BUS, PciClass::SERIAL_I2C_SUB)
-    } else if tok.class == DeviceClass::NetworkEth as u8
-        || tok.class == DeviceClass::NetworkWifi as u8
-    {
-        (PciClass::NETWORK, PciClass::WILDCARD)
-    } else if tok.class == DeviceClass::DisplayGpu as u8 {
-        (PciClass::DISPLAY, PciClass::WILDCARD)
-    } else if tok.class == DeviceClass::Audio as u8 {
-        (PciClass::MULTIMEDIA, PciClass::WILDCARD)
-    } else {
-        (0xFF, 0xFF)
-    }
-}
-
-fn find_module_for_class(class_code: u8, subclass: u8) -> (u64, u64) {
-    // SAFETY: Read-only scan of registered `.adm` driver module callbacks.
-    let mods = unsafe { &*ADM_MODULES.0.get() };
-    let mut i = 0usize;
-    while i < MAX_ADM_MODULES {
-        let m = &mods[i];
-        if m.active != 0
-            && (m.class_code == class_code || m.class_code == 0xFF)
-            && (m.subclass == subclass || m.subclass == 0xFF || subclass == 0xFF)
-        {
-            return (m.entry_addr, m.detach_addr);
-        }
-        i += 1;
-    }
-    (0, 0)
-}
-
-#[no_mangle]
-pub extern "C" fn abanto_drivers_register_module(
-    class_code: u8,
-    subclass: u8,
-    entry_addr: u64,
-    detach_addr: u64,
-) -> i32 {
-    if entry_addr == 0 && detach_addr == 0 {
-        return AbiStatus::NullPointer as i32;
-    }
-    // SAFETY: Coordinator updates module registry sequentially.
-    let mods = unsafe { &mut *ADM_MODULES.0.get() };
-    let mut i = 0usize;
-    while i < MAX_ADM_MODULES {
-        if mods[i].active != 0
-            && mods[i].class_code == class_code
-            && mods[i].subclass == subclass
-        {
-            mods[i].entry_addr = entry_addr;
-            mods[i].detach_addr = detach_addr;
-            return AbiStatus::Ok as i32;
-        }
-        i += 1;
-    }
-    let mut j = 0usize;
-    while j < MAX_ADM_MODULES {
-        if mods[j].active == 0 {
-            mods[j] = AdmModuleBinding {
-                active: 1,
-                class_code,
-                subclass,
-                _pad: 0,
-                entry_addr,
-                detach_addr,
-            };
-            return AbiStatus::Ok as i32;
-        }
-        j += 1;
-    }
-    AbiStatus::InvalidRingOrStorage as i32
-}
-
-#[no_mangle]
-pub extern "C" fn abanto_drivers_register_power_hook(
-    driver_id: u32,
-    hook_addr: u64,
-    ctx_addr: u64,
-) -> i32 {
-    let Some(handle) = DriverHandle::from_raw(driver_id) else {
-        return AbiStatus::NotFound as i32;
-    };
-    let idx = handle.slot_index() as usize;
-    if idx >= MAX_DRIVER_SLOTS {
-        return AbiStatus::NotFound as i32;
-    }
-    SLOT_POWER_HOOKS[idx].store(hook_addr, Ordering::Release);
-    SLOT_POWER_CTXS[idx].store(ctx_addr, Ordering::Release);
-    AbiStatus::Ok as i32
-}
-
-fn dispatch_all_drivers_power_state_change(action: u32, target_state: u32) -> u32 {
-    let mut notified = 0u32;
-    let mut visited_entries = [0u64; MAX_ADM_MODULES];
-    let mut visited_count = 0usize;
-
-    let mut idx = 0usize;
-    while idx < MAX_DRIVER_SLOTS {
-        let driver_id = SLOT_DRIVER_IDS[idx].load(Ordering::Acquire);
-        if driver_id != INVALID_DRIVER_ID {
-            let hook_addr = SLOT_POWER_HOOKS[idx].load(Ordering::Acquire);
-            if hook_addr != 0 {
-                let ctx_ptr = SLOT_POWER_CTXS[idx].load(Ordering::Acquire) as usize as *mut c_void;
-                // SAFETY: Registered C-ABI `PowerStateChangeFn` for this active dynamic `driver_id`.
-                let hook: PowerStateChangeFn = unsafe { core::mem::transmute(hook_addr as usize) };
-                let _ = hook(ctx_ptr, driver_id, action, target_state);
-                notified = notified.saturating_add(1);
-            } else if let Some(h) = DriverHandle::from_raw(driver_id) {
-                if let Ok(info) = DRIVER_SLOTS.resolve(h) {
-                    if info.mod_entry != 0 {
-                        let mut sub = DriverAbiRequest::empty();
-                        sub.op = DriverAbiOp::OnPowerStateChange as u32;
-                        sub.bound_count = driver_id;
-                        sub.lba = action as u64;
-                        sub.buf_len = target_state as u64;
-                        sub.token = info.token;
-                        // SAFETY: Registered C-ABI `DriverAbiEntryFn` for this slot's `.adm` module.
-                        let entry_fn: DriverAbiEntryFn =
-                            unsafe { core::mem::transmute(info.mod_entry as usize) };
-                        let _ = entry_fn(&mut sub);
-                        if visited_count < MAX_ADM_MODULES {
-                            visited_entries[visited_count] = info.mod_entry;
-                            visited_count += 1;
-                        }
-                        notified = notified.saturating_add(1);
-                    }
-                }
-            }
-        }
-        idx += 1;
-    }
-
-    // Also notify any registered `.adm` module classes not directly attached via `SLOT_DRIVER_IDS`.
-    // SAFETY: Sequential scan of registered `.adm` modules during power transition.
-    let mods = unsafe { &*ADM_MODULES.0.get() };
-    let mut mi = 0usize;
-    while mi < MAX_ADM_MODULES {
-        let m = &mods[mi];
-        if m.active != 0 && m.entry_addr != 0 {
-            let mut seen = false;
-            let mut vi = 0usize;
-            while vi < visited_count {
-                if visited_entries[vi] == m.entry_addr {
-                    seen = true;
-                    break;
-                }
-                vi += 1;
-            }
-            if !seen {
-                let mut sub = DriverAbiRequest::empty();
-                sub.op = DriverAbiOp::OnPowerStateChange as u32;
-                sub.bound_count = INVALID_DRIVER_ID;
-                sub.lba = action as u64;
-                sub.buf_len = target_state as u64;
-                // SAFETY: Registered `.adm` module entry function.
-                let entry_fn: DriverAbiEntryFn =
-                    unsafe { core::mem::transmute(m.entry_addr as usize) };
-                let _ = entry_fn(&mut sub);
-                notified = notified.saturating_add(1);
-            }
-        }
-        mi += 1;
-    }
-
-    // Flush internal universal fallback device classes & power controller state.
-    let _ = storage::storage_on_power_state_change(core::ptr::null_mut(), 0, action, target_state);
-    let _ = usb_hid::usb_hid_on_power_state_change(core::ptr::null_mut(), 0, action, target_state);
-    let _ = net_drv::net_drv_on_power_state_change(core::ptr::null_mut(), 0, action, target_state);
-    let _ = gpu_audio::gpu_audio_on_power_state_change(core::ptr::null_mut(), 0, action, target_state);
-    let _ = power::power_driver_on_state_change(core::ptr::null_mut(), 0, action, target_state);
-    notified.saturating_add(5)
-}
-
-extern "C" fn power_ops_notify_drivers(_ctx: *mut c_void, action: u32, target_state: u32) -> i32 {
-    let _ = dispatch_all_drivers_power_state_change(action, target_state);
-    AbiStatus::Ok as i32
-}
-
-extern "C" fn power_ops_trigger(
-    _ctx: *mut c_void,
-    action: u32,
-    acpi_rsdp_or_dtb: u64,
-    flags: u32,
-) -> i32 {
-    let Some(act) = PowerAction::from_u32(action) else {
-        return AbiStatus::UnsupportedOp as i32;
-    };
-    // SAFETY: Unified power coordinator serializes access to `POWER_OPS`.
-    let ops = unsafe { &mut *POWER_OPS.0.get() };
-    power::execute_power_action(
-        act,
-        acpi_rsdp_or_dtb,
-        flags,
-        dispatch_all_drivers_power_state_change,
-        ops,
-    )
-}
-
-#[no_mangle]
-pub extern "C" fn adm_power_transition(action: u32, acpi_rsdp_or_dtb: u64) -> i32 {
-    power_ops_trigger(core::ptr::null_mut(), action, acpi_rsdp_or_dtb, 0)
-}
-
-fn push_device_event(
-    ring_ptr: *const SpscRing<IpcMessage, 64>,
-    event: DeviceEvent,
-    token: &CapabilityToken,
-) {
-    if ring_ptr.is_null() {
-        return;
-    }
-    // SAFETY: Caller passes an initialized `SpscRing<IpcMessage, 64>`.
-    let ring = unsafe { &*ring_ptr };
-    let _ = ring.push(event.to_ipc_message(*token));
-}
-
-fn detach_slot_internal(
-    driver_id: u32,
-    hid_ring: *const SpscRing<IpcMessage, 64>,
-    token_hint: &CapabilityToken,
-) -> i32 {
-    let Some(handle) = DriverHandle::from_raw(driver_id) else {
-        return AbiStatus::NotFound as i32;
-    };
-    let idx = handle.slot_index() as usize;
-    if idx >= MAX_DRIVER_SLOTS {
-        return AbiStatus::NotFound as i32;
-    }
-
-    match SLOT_DRIVER_IDS[idx].compare_exchange(
-        driver_id,
-        INVALID_DRIVER_ID,
-        Ordering::AcqRel,
-        Ordering::Acquire,
-    ) {
-        Ok(_) => {
-            SLOT_LAST_DETACHED[idx].store(driver_id, Ordering::Release);
-            let next_gen = if handle.generation() == u16::MAX {
-                1
-            } else {
-                handle.generation() + 1
-            };
-            let prev_min = SLOT_NEXT_GEN[idx].load(Ordering::Acquire);
-            if next_gen > prev_min || handle.generation() == u16::MAX {
-                SLOT_NEXT_GEN[idx].store(next_gen, Ordering::Release);
-            }
-            SLOT_PORTS[idx].store(0, Ordering::Release);
-            SLOT_CLASSES[idx].store(0, Ordering::Release);
-            SLOT_POWER_HOOKS[idx].store(0, Ordering::Release);
-            SLOT_POWER_CTXS[idx].store(0, Ordering::Release);
-
-            let mut ev_token = *token_hint;
-            if let Ok(info) = DRIVER_SLOTS.detach(handle) {
-                if ev_token.active == 0 {
-                    ev_token = info.token;
-                }
-                if info.detach_entry != 0 {
-                    // SAFETY: Registered C-ABI `DriverDetachFn` callback for this slot's module.
-                    let detach_fn: DriverDetachFn =
-                        unsafe { core::mem::transmute(info.detach_entry as usize) };
-                    let _ = detach_fn(driver_id);
-                } else if info.mod_entry != 0 {
-                    let mut sub = DriverAbiRequest::empty();
-                    sub.op = DriverAbiOp::Detach as u32;
-                    sub.bound_count = driver_id;
-                    sub.token = info.token;
-                    sub.hotplug = HotPlugEvent {
-                        kind: HotPlugKind::DeviceRemoved,
-                        attached: 0,
-                        port_id: info.port_or_bus_id,
-                        generation: next_gen as u32,
-                        token: info.token,
-                    };
-                    // SAFETY: Registered C-ABI `DriverAbiEntryFn` callback for this slot's module.
-                    let entry_fn: DriverAbiEntryFn =
-                        unsafe { core::mem::transmute(info.mod_entry as usize) };
-                    let _ = entry_fn(&mut sub);
-                }
-            }
-
-            let mut any_active = false;
-            let mut k = 0usize;
-            while k < MAX_DRIVER_SLOTS {
-                if SLOT_DRIVER_IDS[k].load(Ordering::Acquire) != INVALID_DRIVER_ID {
-                    any_active = true;
-                    break;
-                }
-                k += 1;
-            }
-            if !any_active {
-                usb_hid::reset_hotplug_state();
-            }
-
-            push_device_event(hid_ring, DeviceEvent::Removed { driver_id }, &ev_token);
-            let _ = KSVC.klog(
-                KlogLevel::INFO,
-                b"[abanto-drivers.adm] Detached dynamic driver handle.",
-            );
-            AbiStatus::Ok as i32
-        }
-        Err(cur) => {
-            if SLOT_LAST_DETACHED[idx].load(Ordering::Acquire) == driver_id
-                || handle.generation() < SLOT_NEXT_GEN[idx].load(Ordering::Acquire)
-            {
-                AbiStatus::StaleHandle as i32
-            } else if let Some(cur_h) = DriverHandle::from_raw(cur) {
-                if cur_h.slot_index() == handle.slot_index() {
-                    AbiStatus::StaleHandle as i32
-                } else {
-                    AbiStatus::NotFound as i32
-                }
-            } else {
-                AbiStatus::NotFound as i32
-            }
-        }
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn adm_device_detach(driver_id: u32) -> i32 {
-    detach_slot_internal(driver_id, core::ptr::null(), &CapabilityToken::empty())
-}
-
-#[no_mangle]
-#[link_section = ".adm_header"]
-pub static ADM8_BUNDLE_HEADER: Adm8Header = Adm8Header {
-    magic: ADM8_MAGIC,
-    abi_version: ABANTO_ABI_VERSION,
-    class_match: 0xFF, // wildcard universal bundle
-    subclass_match: 0xFF,
-    prog_if_match: 0xFF,
-    flags: 0x01, // hot-loadable
-    reserved: 0,
-    init_offset: 0,
-    hotplug_offset: 0,
-    irq_offset: 0,
-    crc32: 0,
-    name: *b"abanto-drivers-v9.0\0",
-};
-
-fn bind_node_generic(tok: &CapabilityToken, class_code: u8, subclass: u8, prog_if: u8) -> i32 {
-    if tok.active == 0 {
-        return AbiStatus::MissingProfileOrCap as i32;
-    }
-    let class = tok.class;
-    if class == DeviceClass::StorageNvme as u8
-        || class == DeviceClass::StorageAhci as u8
-        || class == DeviceClass::StorageUfs as u8
-        || class_code == PciClass::MASS_STORAGE
-    {
-        return storage::bind(tok);
-    }
-    if class == DeviceClass::UsbXhci as u8
-        || class == DeviceClass::UsbHid as u8
-        || (class_code == PciClass::SERIAL_BUS && subclass == PciClass::SERIAL_USB_SUB)
-        || class_code == 0x09
-    {
-        return usb_hid::bind(tok);
-    }
-    if class == DeviceClass::NetworkEth as u8
-        || class == DeviceClass::NetworkWifi as u8
-        || class_code == PciClass::NETWORK
-    {
-        return net_drv::bind(tok);
-    }
-    if class == DeviceClass::DisplayGpu as u8
-        || class == DeviceClass::Audio as u8
-        || class_code == PciClass::DISPLAY
-        || class_code == PciClass::MULTIMEDIA
-    {
-        return gpu_audio::bind(tok);
-    }
-    let _ = prog_if;
-    // Wildcard ADM8 class-code auto-binder for bridges, I2C, INTC, Timer, and future classes
-    if tok.has_perm(CapPerm::MMIO_READ) {
-        AbiStatus::Ok as i32
-    } else {
-        AbiStatus::MissingProfileOrCap as i32
-    }
-}
-
-fn attach_hotplug_internal(req: &mut DriverAbiRequest) -> i32 {
-    let hp = req.hotplug;
-    let (pci_class, pci_subclass) = class_info_from_token(&hp.token);
-    let (mod_entry, detach_entry) = find_module_for_class(pci_class, pci_subclass);
-
-    let handle = if req.bound_count == INVALID_DRIVER_ID {
-        match DRIVER_SLOTS.allocate(
-            pci_class,
-            pci_subclass,
-            0xFF,
-            hp.port_id,
-            mod_entry,
-            detach_entry,
-            hp.token,
-        ) {
-            Ok(h) => {
-                req.bound_count = h.raw();
-                h
-            }
-            Err(e) => return e as i32,
-        }
-    } else {
-        let Some(h) = DriverHandle::from_raw(req.bound_count) else {
-            return AbiStatus::NotFound as i32;
-        };
-        let idx = h.slot_index() as usize;
-        if idx >= MAX_DRIVER_SLOTS {
-            return AbiStatus::NotFound as i32;
-        }
-        if h.generation() < SLOT_NEXT_GEN[idx].load(Ordering::Acquire) {
-            return AbiStatus::StaleHandle as i32;
-        }
-        if let Err(e) = DRIVER_SLOTS.sync_external(
-            h,
-            pci_class,
-            pci_subclass,
-            0xFF,
-            hp.port_id,
-            mod_entry,
-            detach_entry,
-            hp.token,
-        ) {
-            return e as i32;
-        }
-        h
-    };
-
-    let idx = handle.slot_index() as usize;
-    let bind_rc = if mod_entry != 0 {
-        let mut sub = DriverAbiRequest {
-            abi_version: ABANTO_ABI_VERSION,
-            op: DriverAbiOp::HotPlug as u32,
-            result: 0,
-            bound_count: handle.raw(),
-            lba: req.lba,
-            buf_len: req.buf_len,
-            token: hp.token,
-            hotplug: hp,
-            profile_ptr: req.profile_ptr,
-            hid_ring: req.hid_ring,
-            buf_ptr: req.buf_ptr,
-            struct_size: core::mem::size_of::<DriverAbiRequest>() as u32,
-            _reserved: 0,
-        };
-        // SAFETY: Registered C-ABI `DriverAbiEntryFn` for the matching `.adm` module.
-        let entry_fn: DriverAbiEntryFn = unsafe { core::mem::transmute(mod_entry as usize) };
-        let rc = entry_fn(&mut sub);
-        if rc < 0 { rc } else { sub.result }
-    } else {
-        abanto_driver_dispatch_hotplug(&req.hotplug as *const HotPlugEvent)
-    };
-
-    if bind_rc != AbiStatus::Ok as i32 {
-        let _ = DRIVER_SLOTS.detach(handle);
-        return bind_rc;
-    }
-
-    SLOT_DRIVER_IDS[idx].store(handle.raw(), Ordering::Release);
-    SLOT_PORTS[idx].store(hp.port_id, Ordering::Release);
-    SLOT_CLASSES[idx].store(hp.token.class, Ordering::Release);
-    if handle.generation() > SLOT_NEXT_GEN[idx].load(Ordering::Acquire) {
-        SLOT_NEXT_GEN[idx].store(handle.generation(), Ordering::Release);
-    }
-
-    let event_class = if pci_class != 0xFF { pci_class } else { hp.token.class };
-    push_device_event(
-        req.hid_ring,
-        DeviceEvent::Added {
-            driver_id: handle.raw(),
-            class_code: event_class,
-        },
-        &hp.token,
-    );
-    AbiStatus::Ok as i32
-}
-
-/// Active ring-draining coordinator inside `abanto-drivers`: drains `DRIVER_HOTPLUG_RING`,
-/// allocates/detaches `DriverHandle` slots via `DRIVER_SLOTS`, invokes matching `.adm` modules,
-/// broadcasts `DeviceEvent` to `GUI_EVENT_RING`, and signals `abanto-os.aos` (`HotPlugNotify`).
-#[no_mangle]
-pub extern "C" fn abanto_drivers_drain_hotplug_ring(
-    hotplug_ring_ptr: *const SpscRing<HotPlugEvent, 64>,
-    gui_ring_ptr: *const SpscRing<IpcMessage, 64>,
-    os_entry_addr: u64,
-    profile_ptr: *const SavedHardwareProfile,
-) -> u32 {
-    if hotplug_ring_ptr.is_null() {
-        return 0;
-    }
-    // SAFETY: Caller provides a valid initialized `SpscRing<HotPlugEvent, 64>`.
-    let ring = unsafe { &*hotplug_ring_ptr };
-    let mut processed = 0u32;
-
-    while let Some(ev) = ring.pop() {
-        if ev.attached != 0 {
-            let mut req = DriverAbiRequest::empty();
-            req.op = DriverAbiOp::HotPlug as u32;
-            req.bound_count = INVALID_DRIVER_ID;
-            req.token = ev.token;
-            req.hotplug = ev;
-            req.profile_ptr = profile_ptr;
-            req.hid_ring = gui_ring_ptr;
-            let rc = attach_hotplug_internal(&mut req);
-            if rc == AbiStatus::Ok as i32 && os_entry_addr != 0 {
-                let (cls, _) = class_info_from_token(&ev.token);
-                let mut os_req = OsAbiRequest::empty();
-                os_req.op = OsAbiOp::HotPlugNotify as u32;
-                os_req.afs24_generation = req.bound_count;
-                os_req.active_procs = (1u32 << 8) | (cls as u32);
-                os_req.storage_cap = ev.token;
-                os_req.profile_ptr = profile_ptr;
-                // SAFETY: Caller passes valid `OsAbiEntryFn` address.
-                let os_fn: OsAbiEntryFn = unsafe { core::mem::transmute(os_entry_addr as usize) };
-                let _ = os_fn(&mut os_req);
-            }
-        } else {
-            let mut target_id = DRIVER_SLOTS
-                .find_by_port(ev.port_id)
-                .map(|h| h.raw())
-                .unwrap_or(INVALID_DRIVER_ID);
-            if target_id == INVALID_DRIVER_ID {
-                let mut k = 0usize;
-                while k < MAX_DRIVER_SLOTS {
-                    if SLOT_PORTS[k].load(Ordering::Acquire) == ev.port_id {
-                        let candidate = SLOT_DRIVER_IDS[k].load(Ordering::Acquire);
-                        if candidate != INVALID_DRIVER_ID {
-                            target_id = candidate;
-                            break;
-                        }
-                    }
-                    k += 1;
-                }
-            }
-            if target_id != INVALID_DRIVER_ID {
-                let rc = detach_slot_internal(target_id, gui_ring_ptr, &ev.token);
-                if rc == AbiStatus::Ok as i32 && os_entry_addr != 0 {
-                    let mut os_req = OsAbiRequest::empty();
-                    os_req.op = OsAbiOp::HotPlugNotify as u32;
-                    os_req.afs24_generation = target_id;
-                    os_req.active_procs = 0;
-                    os_req.storage_cap = ev.token;
-                    os_req.profile_ptr = profile_ptr;
-                    // SAFETY: Caller passes valid `OsAbiEntryFn` address.
-                    let os_fn: OsAbiEntryFn =
-                        unsafe { core::mem::transmute(os_entry_addr as usize) };
-                    let _ = os_fn(&mut os_req);
-                }
-            }
-        }
-        processed = processed.saturating_add(1);
-    }
-    processed
-}
-
-#[no_mangle]
-pub extern "C" fn adm_module_init(
-    prof_ptr: *const SavedHardwareProfile,
-    svc_ptr: *const KernelServiceVTable,
-) -> i32 {
-    if prof_ptr.is_null() || svc_ptr.is_null() {
-        return AbiStatus::NullPointer as i32;
-    }
-    let svc_rc = KSVC.bind_vtable(svc_ptr);
-    if svc_rc != AbiStatus::Ok as i32 {
-        return svc_rc;
-    }
-    DRV_DMA_ALLOC.attach_vtable(svc_ptr);
-
-    // SAFETY: Caller passes a valid sealed `SavedHardwareProfile`.
-    let prof = unsafe { &*prof_ptr };
-    let prof_rc = prof.verify_abi(core::mem::size_of::<SavedHardwareProfile>());
-    if prof_rc != AbiStatus::Ok as i32 {
-        return prof_rc;
-    }
-
-    let ncnt = (prof.node_count as usize).min(MAX_HARDWARE_NODES);
-    let mut bound = 0i32;
-    let mut i = 0usize;
-    while i < ncnt {
-        let node = &prof.nodes[i];
-        if node_matches_class(node, PciClass::WILDCARD, PciClass::WILDCARD, PciClass::WILDCARD)
-            && bind_node_generic(&node.cap, node.class_code, node.subclass, node.prog_if)
-                == AbiStatus::Ok as i32
-        {
-            bound = bound.saturating_add(1);
-        }
-        i += 1;
-    }
-    if !POWER_REGISTERED.swap(true, Ordering::AcqRel) {
-        // SAFETY: `POWER_OPS` lives for `'static` and is populated before `register_subsystem`.
-        let ops = unsafe { &mut *POWER_OPS.0.get() };
-        power::init_platform_power(0, ops);
-        let _ = KSVC.register_subsystem(SubsystemKind::Power, ops);
-    }
-
-    let _ = KSVC.klog(
-        KlogLevel::INFO,
-        b"[abanto-drivers.adm] Bound universal class + unified power driver bundle.",
-    );
-    bound
-}
-
-/// Standalone `ET_DYN` ELF64 PIE entry point invoked via Kernel->Driver ABI.
-#[no_mangle]
-#[link_section = ".text.entry"]
-pub extern "C" fn abanto_drivers_abi_entry(req_ptr: *mut DriverAbiRequest) -> i32 {
-    if req_ptr.is_null() {
-        return AbiStatus::NullPointer as i32;
-    }
-    // SAFETY: Caller passes a valid `DriverAbiRequest` struct across C ABI.
-    let req = unsafe { &mut *req_ptr };
-    let abi_rc = req.validate_abi();
-    if abi_rc != AbiStatus::Ok as i32 {
-        req.result = abi_rc;
-        return abi_rc;
-    }
-
-    if req.op == DriverAbiOp::InitWithServices as u32 {
-        if req.buf_ptr.is_null()
-            || (req.buf_len as usize) < core::mem::size_of::<KernelServiceVTable>()
-        {
-            req.result = AbiStatus::StructSizeMismatch as i32;
-            return req.result;
-        }
-        let svc_ptr = req.buf_ptr.cast::<KernelServiceVTable>();
-        let rc = adm_module_init(req.profile_ptr, svc_ptr);
-        if rc >= 0 {
-            req.bound_count = rc as u32;
-            req.result = AbiStatus::Ok as i32;
-            return AbiStatus::Ok as i32;
-        }
-        req.result = rc;
-        return rc;
-    }
-
-    if req.op == DriverAbiOp::BindAll as u32 {
-        if req.profile_ptr.is_null() {
-            req.result = AbiStatus::MissingProfileOrCap as i32;
-            return req.result;
-        }
-        // SAFETY: Caller passes a valid sealed `SavedHardwareProfile`.
-        let prof = unsafe { &*req.profile_ptr };
-        let prof_rc = prof.verify_abi(core::mem::size_of::<SavedHardwareProfile>());
-        if prof_rc != AbiStatus::Ok as i32 {
-            req.result = prof_rc;
-            return prof_rc;
-        }
-        let ncnt = (prof.node_count as usize).min(MAX_HARDWARE_NODES);
-        let mut bound = 0u32;
-        let mut i = 0usize;
-        while i < ncnt {
-            let node = &prof.nodes[i];
-            if node_matches_class(node, 0xFF, 0xFF, 0xFF)
-                && bind_node_generic(&node.cap, node.class_code, node.subclass, node.prog_if)
-                    == AbiStatus::Ok as i32
-            {
-                bound = bound.saturating_add(1);
-            }
-            i += 1;
-        }
-        req.bound_count = bound;
-        req.result = AbiStatus::Ok as i32;
-        return AbiStatus::Ok as i32;
-    }
-
-    if req.op == DriverAbiOp::HotPlug as u32 {
-        if req.hotplug.attached == 0 {
-            let target_id = if req.bound_count != INVALID_DRIVER_ID {
-                req.bound_count
-            } else {
-                DRIVER_SLOTS
-                    .find_by_port(req.hotplug.port_id)
-                    .map(|h| h.raw())
-                    .unwrap_or(INVALID_DRIVER_ID)
-            };
-            let rc = detach_slot_internal(target_id, req.hid_ring, &req.hotplug.token);
-            req.result = rc;
-            return rc;
-        }
-        let rc = attach_hotplug_internal(req);
-        req.result = rc;
-        return rc;
-    }
-
-    if req.op == DriverAbiOp::Detach as u32 {
-        let rc = detach_slot_internal(req.bound_count, req.hid_ring, &req.token);
-        req.result = rc;
-        return rc;
-    }
-
-    if req.op == DriverAbiOp::PollHid as u32 {
-        let pushed = usb_hid::poll_into_ring(&req.token, req.hid_ring, req.hotplug.generation);
-        req.bound_count = pushed;
-        req.result = AbiStatus::Ok as i32;
-        return AbiStatus::Ok as i32;
-    }
-
-    if req.op == DriverAbiOp::BlockWrite as u32 {
-        let rc = storage::write_atomic_extent(
-            &req.token,
-            req.lba,
-            req.buf_ptr,
-            req.buf_len as usize,
-        );
-        req.result = rc;
-        return rc;
-    }
-
-    if req.op == DriverAbiOp::OnPowerStateChange as u32 {
-        let action = (req.lba & 0xFFFF_FFFF) as u32;
-        let target_state = if req.buf_len != 0 {
-            req.buf_len as u32
-        } else {
-            PowerAction::from_u32(action)
-                .map(|a| a.target_state() as u32)
-                .unwrap_or(PowerState::Active as u32)
-        };
-        if req.bound_count == INVALID_DRIVER_ID {
-            let notified = dispatch_all_drivers_power_state_change(action, target_state);
-            req.bound_count = notified;
-            req.result = AbiStatus::Ok as i32;
-            return AbiStatus::Ok as i32;
-        }
-        let rc = power::power_driver_on_state_change(
-            core::ptr::null_mut(),
-            req.bound_count,
-            action,
-            target_state,
-        );
-        req.result = rc;
-        return rc;
-    }
-
-    if req.op == DriverAbiOp::PowerTransition as u32 {
-        let action = if (req.buf_len & 0xFFFF_FFFF) != 0 {
-            (req.buf_len & 0xFFFF_FFFF) as u32
-        } else if req.hotplug.generation != 0 {
-            req.hotplug.generation
-        } else {
-            req.bound_count
-        };
-        let flags = ((req.buf_len >> 32) & 0xFFFF_FFFF) as u32;
-        let rc = power_ops_trigger(core::ptr::null_mut(), action, req.lba, flags);
-        req.result = rc;
-        return rc;
-    }
-
-    // Keep exported coordinator symbols reachable even under --gc-sections.
-    let _reg_fn: u64 = abanto_drivers_register_module as usize as u64;
-    let _reg_pw_fn: u64 = abanto_drivers_register_power_hook as usize as u64;
-    let _drain_fn: u64 = abanto_drivers_drain_hotplug_ring as usize as u64;
-    let _pwr_fn: u64 = adm_power_transition as usize as u64;
-
-    req.result = AbiStatus::UnsupportedOp as i32;
-    AbiStatus::UnsupportedOp as i32
-}
-
-/// Dispatches a live hot-plug event received from Ring-0 SPSC ring to the matching driver.
-#[no_mangle]
-pub extern "C" fn abanto_driver_dispatch_hotplug(ev_ptr: *const HotPlugEvent) -> i32 {
-    if ev_ptr.is_null() {
-        return AbiStatus::NullPointer as i32;
-    }
-    // SAFETY: Caller supplies a valid `HotPlugEvent` across the C ABI boundary.
-    let ev = unsafe { &*ev_ptr };
-    let (pci_class, pci_subclass) = class_info_from_token(&ev.token);
-    bind_node_generic(&ev.token, pci_class, pci_subclass, 0xFF)
-}
-""",
+    '#![no_std]\n#![no_main]\n#![deny(unsafe_op_in_unsafe_fn)]\n\n//! ABANTO Universal Hot-Loadable Driver Framework (`abanto-drivers.adm`).\n//! Zero hardcoded MMIO addresses or vendor/device ID tables; binds exclusively\n//! via generic class codes, `DriverSlotTable<MAX_DRIVER_SLOTS>`, and Ring-0 minted\n//! `CapabilityToken` handles.\n\npub mod gpu_audio;\npub mod net_drv;\npub mod platform_conduit;\npub mod power;\npub mod storage;\npub mod usb_hid;\n\nuse abanto_abi::{\n    ak_driver_base, driver_base::DriverSlotTable, node_matches_class, AbiStatus, Adm8Header,\n    CapPerm, CapabilityToken, DeviceClass, DeviceEvent, DriverAbiEntryFn, DriverAbiOp,\n    DriverAbiRequest, DriverDetachFn, DriverHandle, HotPlugEvent, HotPlugKind, IpcMessage,\n    KernelServiceVTable, KlogLevel, OsAbiEntryFn, OsAbiOp, OsAbiRequest, PciClass, PowerAction,\n    PowerActionFlags, PowerDeviceOps, PowerState, PowerStateChangeFn, SavedHardwareProfile,\n    SpscRing, SubsystemKind, ABANTO_ABI_VERSION, ADM8_MAGIC, INVALID_DRIVER_ID, MAX_DRIVER_SLOTS,\n    MAX_HARDWARE_NODES,\n};\nuse core::cell::UnsafeCell;\nuse core::ffi::c_void;\nuse core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};\n\nak_driver_base!();\n\nconst MAX_ADM_MODULES: usize = 16;\n\nstatic DRIVER_SLOTS: DriverSlotTable<MAX_DRIVER_SLOTS> = DriverSlotTable::new();\nstatic SLOT_DRIVER_IDS: [AtomicU32; MAX_DRIVER_SLOTS] =\n    [const { AtomicU32::new(INVALID_DRIVER_ID) }; MAX_DRIVER_SLOTS];\nstatic SLOT_LAST_DETACHED: [AtomicU32; MAX_DRIVER_SLOTS] =\n    [const { AtomicU32::new(INVALID_DRIVER_ID) }; MAX_DRIVER_SLOTS];\nstatic SLOT_NEXT_GEN: [AtomicU16; MAX_DRIVER_SLOTS] =\n    [const { AtomicU16::new(1) }; MAX_DRIVER_SLOTS];\nstatic SLOT_PORTS: [AtomicU16; MAX_DRIVER_SLOTS] = [const { AtomicU16::new(0) }; MAX_DRIVER_SLOTS];\nstatic SLOT_CLASSES: [AtomicU8; MAX_DRIVER_SLOTS] = [const { AtomicU8::new(0) }; MAX_DRIVER_SLOTS];\nstatic SLOT_POWER_HOOKS: [AtomicU64; MAX_DRIVER_SLOTS] = [const { AtomicU64::new(0) }; MAX_DRIVER_SLOTS];\nstatic SLOT_POWER_CTXS: [AtomicU64; MAX_DRIVER_SLOTS] = [const { AtomicU64::new(0) }; MAX_DRIVER_SLOTS];\n\nstruct SyncPowerOps(UnsafeCell<PowerDeviceOps>);\n// SAFETY: Initialized and updated sequentially by the unified driver power coordinator.\nunsafe impl Sync for SyncPowerOps {}\n\nstatic POWER_OPS: SyncPowerOps = SyncPowerOps(UnsafeCell::new(PowerDeviceOps {\n    abi_version: ABANTO_ABI_VERSION,\n    struct_size: core::mem::size_of::<PowerDeviceOps>() as u32,\n    supported_actions: PowerActionFlags::ALL,\n    flags: power::POWER_FLAG_FALLBACK_READY,\n    acpi_rsdp_phys: 0,\n    pm1a_cnt_blk: 0,\n    pm1b_cnt_blk: 0,\n    reset_reg_addr: 0,\n    slp_typ_s5: 0,\n    slp_typ_s3: 0,\n    slp_typ_valid: 0,\n    reset_addr_space: 0,\n    reset_value: 0,\n    psci_conduit: 0,\n    trigger_power: power_ops_trigger,\n    notify_drivers: power_ops_notify_drivers,\n    on_power_state_change: power::power_driver_on_state_change,\n    ctx: core::ptr::null_mut(),\n    _reserved: [0; 4],\n}));\nstatic POWER_REGISTERED: AtomicBool = AtomicBool::new(false);\n\n#[derive(Clone, Copy)]\nstruct AdmModuleBinding {\n    active: u8,\n    class_code: u8,\n    subclass: u8,\n    _pad: u8,\n    entry_addr: u64,\n    detach_addr: u64,\n}\n\nimpl AdmModuleBinding {\n    const fn empty() -> Self {\n        Self {\n            active: 0,\n            class_code: 0,\n            subclass: 0xFF,\n            _pad: 0,\n            entry_addr: 0,\n            detach_addr: 0,\n        }\n    }\n}\n\nstruct SyncModuleRegistry(UnsafeCell<[AdmModuleBinding; MAX_ADM_MODULES]>);\n// SAFETY: Managed sequentially by the driver coordinator in Ring-3 / boot init context.\nunsafe impl Sync for SyncModuleRegistry {}\n\nstatic ADM_MODULES: SyncModuleRegistry =\n    SyncModuleRegistry(UnsafeCell::new([AdmModuleBinding::empty(); MAX_ADM_MODULES]));\n\nfn class_info_from_token(tok: &CapabilityToken) -> (u8, u8) {\n    if tok.class == DeviceClass::StorageNvme as u8\n        || tok.class == DeviceClass::StorageAhci as u8\n        || tok.class == DeviceClass::StorageUfs as u8\n    {\n        (PciClass::MASS_STORAGE, PciClass::WILDCARD)\n    } else if tok.class == DeviceClass::UsbXhci as u8 {\n        (PciClass::SERIAL_BUS, PciClass::SERIAL_USB_SUB)\n    } else if tok.class == DeviceClass::UsbHid as u8 {\n        (PciClass::INPUT, PciClass::WILDCARD)\n    } else if tok.class == DeviceClass::I2cBus as u8 {\n        (PciClass::SERIAL_BUS, PciClass::SERIAL_I2C_SUB)\n    } else if tok.class == DeviceClass::NetworkEth as u8\n        || tok.class == DeviceClass::NetworkWifi as u8\n    {\n        (PciClass::NETWORK, PciClass::WILDCARD)\n    } else if tok.class == DeviceClass::DisplayGpu as u8 {\n        (PciClass::DISPLAY, PciClass::WILDCARD)\n    } else if tok.class == DeviceClass::Audio as u8 {\n        (PciClass::MULTIMEDIA, PciClass::WILDCARD)\n    } else {\n        (0xFF, 0xFF)\n    }\n}\n\nfn find_module_for_class(class_code: u8, subclass: u8) -> (u64, u64) {\n    // SAFETY: Read-only scan of registered `.adm` driver module callbacks.\n    let mods = unsafe { &*ADM_MODULES.0.get() };\n    let mut i = 0usize;\n    while i < MAX_ADM_MODULES {\n        let m = &mods[i];\n        if m.active != 0\n            && (m.class_code == class_code || m.class_code == 0xFF)\n            && (m.subclass == subclass || m.subclass == 0xFF || subclass == 0xFF)\n        {\n            return (m.entry_addr, m.detach_addr);\n        }\n        i += 1;\n    }\n    (0, 0)\n}\n\n#[no_mangle]\npub extern "C" fn abanto_drivers_register_module(\n    class_code: u8,\n    subclass: u8,\n    entry_addr: u64,\n    detach_addr: u64,\n) -> i32 {\n    if entry_addr == 0 && detach_addr == 0 {\n        return AbiStatus::NullPointer as i32;\n    }\n    // SAFETY: Coordinator updates module registry sequentially.\n    let mods = unsafe { &mut *ADM_MODULES.0.get() };\n    let mut i = 0usize;\n    while i < MAX_ADM_MODULES {\n        if mods[i].active != 0\n            && mods[i].class_code == class_code\n            && mods[i].subclass == subclass\n        {\n            mods[i].entry_addr = entry_addr;\n            mods[i].detach_addr = detach_addr;\n            return AbiStatus::Ok as i32;\n        }\n        i += 1;\n    }\n    let mut j = 0usize;\n    while j < MAX_ADM_MODULES {\n        if mods[j].active == 0 {\n            mods[j] = AdmModuleBinding {\n                active: 1,\n                class_code,\n                subclass,\n                _pad: 0,\n                entry_addr,\n                detach_addr,\n            };\n            return AbiStatus::Ok as i32;\n        }\n        j += 1;\n    }\n    AbiStatus::InvalidRingOrStorage as i32\n}\n\n#[no_mangle]\npub extern "C" fn abanto_drivers_register_power_hook(\n    driver_id: u32,\n    hook_addr: u64,\n    ctx_addr: u64,\n) -> i32 {\n    let Some(handle) = DriverHandle::from_raw(driver_id) else {\n        return AbiStatus::NotFound as i32;\n    };\n    let idx = handle.slot_index() as usize;\n    if idx >= MAX_DRIVER_SLOTS {\n        return AbiStatus::NotFound as i32;\n    }\n    SLOT_POWER_HOOKS[idx].store(hook_addr, Ordering::Release);\n    SLOT_POWER_CTXS[idx].store(ctx_addr, Ordering::Release);\n    AbiStatus::Ok as i32\n}\n\nfn dispatch_all_drivers_power_state_change(action: u32, target_state: u32) -> u32 {\n    let mut notified = 0u32;\n    let mut visited_entries = [0u64; MAX_ADM_MODULES];\n    let mut visited_count = 0usize;\n\n    let mut idx = 0usize;\n    while idx < MAX_DRIVER_SLOTS {\n        let driver_id = SLOT_DRIVER_IDS[idx].load(Ordering::Acquire);\n        if driver_id != INVALID_DRIVER_ID {\n            let hook_addr = SLOT_POWER_HOOKS[idx].load(Ordering::Acquire);\n            if hook_addr != 0 {\n                let ctx_ptr = SLOT_POWER_CTXS[idx].load(Ordering::Acquire) as usize as *mut c_void;\n                // SAFETY: Registered C-ABI `PowerStateChangeFn` for this active dynamic `driver_id`.\n                let hook: PowerStateChangeFn = unsafe { core::mem::transmute(hook_addr as usize) };\n                let _ = hook(ctx_ptr, driver_id, action, target_state);\n                notified = notified.saturating_add(1);\n            } else if let Some(h) = DriverHandle::from_raw(driver_id) {\n                if let Ok(info) = DRIVER_SLOTS.resolve(h) {\n                    if info.mod_entry != 0 {\n                        let mut sub = DriverAbiRequest::empty();\n                        sub.op = DriverAbiOp::OnPowerStateChange as u32;\n                        sub.bound_count = driver_id;\n                        sub.lba = action as u64;\n                        sub.buf_len = target_state as u64;\n                        sub.token = info.token;\n                        // SAFETY: Registered C-ABI `DriverAbiEntryFn` for this slot\'s `.adm` module.\n                        let entry_fn: DriverAbiEntryFn =\n                            unsafe { core::mem::transmute(info.mod_entry as usize) };\n                        let _ = entry_fn(&mut sub);\n                        if visited_count < MAX_ADM_MODULES {\n                            visited_entries[visited_count] = info.mod_entry;\n                            visited_count += 1;\n                        }\n                        notified = notified.saturating_add(1);\n                    }\n                }\n            }\n        }\n        idx += 1;\n    }\n\n    // Also notify any registered `.adm` module classes not directly attached via `SLOT_DRIVER_IDS`.\n    // SAFETY: Sequential scan of registered `.adm` modules during power transition.\n    let mods = unsafe { &*ADM_MODULES.0.get() };\n    let mut mi = 0usize;\n    while mi < MAX_ADM_MODULES {\n        let m = &mods[mi];\n        if m.active != 0 && m.entry_addr != 0 {\n            let mut seen = false;\n            let mut vi = 0usize;\n            while vi < visited_count {\n                if visited_entries[vi] == m.entry_addr {\n                    seen = true;\n                    break;\n                }\n                vi += 1;\n            }\n            if !seen {\n                let mut sub = DriverAbiRequest::empty();\n                sub.op = DriverAbiOp::OnPowerStateChange as u32;\n                sub.bound_count = INVALID_DRIVER_ID;\n                sub.lba = action as u64;\n                sub.buf_len = target_state as u64;\n                // SAFETY: Registered `.adm` module entry function.\n                let entry_fn: DriverAbiEntryFn =\n                    unsafe { core::mem::transmute(m.entry_addr as usize) };\n                let _ = entry_fn(&mut sub);\n                notified = notified.saturating_add(1);\n            }\n        }\n        mi += 1;\n    }\n\n    // Flush internal universal fallback device classes & power controller state.\n    let _ = storage::storage_on_power_state_change(core::ptr::null_mut(), 0, action, target_state);\n    let _ = usb_hid::usb_hid_on_power_state_change(core::ptr::null_mut(), 0, action, target_state);\n    let _ = net_drv::net_drv_on_power_state_change(core::ptr::null_mut(), 0, action, target_state);\n    let _ = gpu_audio::gpu_audio_on_power_state_change(core::ptr::null_mut(), 0, action, target_state);\n    let _ = power::power_driver_on_state_change(core::ptr::null_mut(), 0, action, target_state);\n    notified.saturating_add(5)\n}\n\nextern "C" fn power_ops_notify_drivers(_ctx: *mut c_void, action: u32, target_state: u32) -> i32 {\n    let _ = dispatch_all_drivers_power_state_change(action, target_state);\n    AbiStatus::Ok as i32\n}\n\nextern "C" fn power_ops_trigger(\n    _ctx: *mut c_void,\n    action: u32,\n    acpi_rsdp_or_dtb: u64,\n    flags: u32,\n) -> i32 {\n    let Some(act) = PowerAction::from_u32(action) else {\n        return AbiStatus::UnsupportedOp as i32;\n    };\n    // SAFETY: Unified power coordinator serializes access to `POWER_OPS`.\n    let ops = unsafe { &mut *POWER_OPS.0.get() };\n    power::execute_power_action(\n        act,\n        acpi_rsdp_or_dtb,\n        flags,\n        dispatch_all_drivers_power_state_change,\n        ops,\n    )\n}\n\n#[no_mangle]\npub extern "C" fn abanto_drivers_register_uefi_reset(fn_addr: u64) -> i32 {\n    platform_conduit::register_uefi_reset_system(fn_addr);\n    AbiStatus::Ok as i32\n}\n\n#[no_mangle]\npub extern "C" fn adm_power_transition(action: u32, acpi_rsdp_or_dtb: u64) -> i32 {\n    power_ops_trigger(core::ptr::null_mut(), action, acpi_rsdp_or_dtb, 0)\n}\n\nfn push_device_event(\n    ring_ptr: *const SpscRing<IpcMessage, 64>,\n    event: DeviceEvent,\n    token: &CapabilityToken,\n) {\n    if ring_ptr.is_null() {\n        return;\n    }\n    // SAFETY: Caller passes an initialized `SpscRing<IpcMessage, 64>`.\n    let ring = unsafe { &*ring_ptr };\n    let _ = ring.push(event.to_ipc_message(*token));\n}\n\nfn detach_slot_internal(\n    driver_id: u32,\n    hid_ring: *const SpscRing<IpcMessage, 64>,\n    token_hint: &CapabilityToken,\n) -> i32 {\n    let Some(handle) = DriverHandle::from_raw(driver_id) else {\n        return AbiStatus::NotFound as i32;\n    };\n    let idx = handle.slot_index() as usize;\n    if idx >= MAX_DRIVER_SLOTS {\n        return AbiStatus::NotFound as i32;\n    }\n\n    match SLOT_DRIVER_IDS[idx].compare_exchange(\n        driver_id,\n        INVALID_DRIVER_ID,\n        Ordering::AcqRel,\n        Ordering::Acquire,\n    ) {\n        Ok(_) => {\n            SLOT_LAST_DETACHED[idx].store(driver_id, Ordering::Release);\n            let next_gen = if handle.generation() == u16::MAX {\n                1\n            } else {\n                handle.generation() + 1\n            };\n            let prev_min = SLOT_NEXT_GEN[idx].load(Ordering::Acquire);\n            if next_gen > prev_min || handle.generation() == u16::MAX {\n                SLOT_NEXT_GEN[idx].store(next_gen, Ordering::Release);\n            }\n            SLOT_PORTS[idx].store(0, Ordering::Release);\n            SLOT_CLASSES[idx].store(0, Ordering::Release);\n            SLOT_POWER_HOOKS[idx].store(0, Ordering::Release);\n            SLOT_POWER_CTXS[idx].store(0, Ordering::Release);\n\n            let mut ev_token = *token_hint;\n            if let Ok(info) = DRIVER_SLOTS.detach(handle) {\n                if ev_token.active == 0 {\n                    ev_token = info.token;\n                }\n                if info.detach_entry != 0 {\n                    // SAFETY: Registered C-ABI `DriverDetachFn` callback for this slot\'s module.\n                    let detach_fn: DriverDetachFn =\n                        unsafe { core::mem::transmute(info.detach_entry as usize) };\n                    let _ = detach_fn(driver_id);\n                } else if info.mod_entry != 0 {\n                    let mut sub = DriverAbiRequest::empty();\n                    sub.op = DriverAbiOp::Detach as u32;\n                    sub.bound_count = driver_id;\n                    sub.token = info.token;\n                    sub.hotplug = HotPlugEvent {\n                        kind: HotPlugKind::DeviceRemoved,\n                        attached: 0,\n                        port_id: info.port_or_bus_id,\n                        generation: next_gen as u32,\n                        token: info.token,\n                    };\n                    // SAFETY: Registered C-ABI `DriverAbiEntryFn` callback for this slot\'s module.\n                    let entry_fn: DriverAbiEntryFn =\n                        unsafe { core::mem::transmute(info.mod_entry as usize) };\n                    let _ = entry_fn(&mut sub);\n                }\n            }\n\n            let mut any_active = false;\n            let mut k = 0usize;\n            while k < MAX_DRIVER_SLOTS {\n                if SLOT_DRIVER_IDS[k].load(Ordering::Acquire) != INVALID_DRIVER_ID {\n                    any_active = true;\n                    break;\n                }\n                k += 1;\n            }\n            if !any_active {\n                usb_hid::reset_hotplug_state();\n            }\n\n            push_device_event(hid_ring, DeviceEvent::Removed { driver_id }, &ev_token);\n            let _ = KSVC.klog(\n                KlogLevel::INFO,\n                b"[abanto-drivers.adm] Detached dynamic driver handle.",\n            );\n            AbiStatus::Ok as i32\n        }\n        Err(cur) => {\n            if SLOT_LAST_DETACHED[idx].load(Ordering::Acquire) == driver_id\n                || handle.generation() < SLOT_NEXT_GEN[idx].load(Ordering::Acquire)\n            {\n                AbiStatus::StaleHandle as i32\n            } else if let Some(cur_h) = DriverHandle::from_raw(cur) {\n                if cur_h.slot_index() == handle.slot_index() {\n                    AbiStatus::StaleHandle as i32\n                } else {\n                    AbiStatus::NotFound as i32\n                }\n            } else {\n                AbiStatus::NotFound as i32\n            }\n        }\n    }\n}\n\n#[no_mangle]\npub extern "C" fn adm_device_detach(driver_id: u32) -> i32 {\n    detach_slot_internal(driver_id, core::ptr::null(), &CapabilityToken::empty())\n}\n\n#[no_mangle]\n#[link_section = ".adm_header"]\npub static ADM8_BUNDLE_HEADER: Adm8Header = Adm8Header {\n    magic: ADM8_MAGIC,\n    abi_version: ABANTO_ABI_VERSION,\n    class_match: 0xFF, // wildcard universal bundle\n    subclass_match: 0xFF,\n    prog_if_match: 0xFF,\n    flags: 0x01, // hot-loadable\n    reserved: 0,\n    init_offset: 0,\n    hotplug_offset: 0,\n    irq_offset: 0,\n    crc32: 0,\n    name: *b"abanto-drivers-v9.0\\0",\n};\n\nfn bind_node_generic(tok: &CapabilityToken, class_code: u8, subclass: u8, prog_if: u8) -> i32 {\n    if tok.active == 0 {\n        return AbiStatus::MissingProfileOrCap as i32;\n    }\n    let class = tok.class;\n    if class == DeviceClass::StorageNvme as u8\n        || class == DeviceClass::StorageAhci as u8\n        || class == DeviceClass::StorageUfs as u8\n        || class_code == PciClass::MASS_STORAGE\n    {\n        return storage::bind(tok);\n    }\n    if class == DeviceClass::UsbXhci as u8\n        || class == DeviceClass::UsbHid as u8\n        || (class_code == PciClass::SERIAL_BUS && subclass == PciClass::SERIAL_USB_SUB)\n        || class_code == 0x09\n    {\n        return usb_hid::bind(tok);\n    }\n    if class == DeviceClass::NetworkEth as u8\n        || class == DeviceClass::NetworkWifi as u8\n        || class_code == PciClass::NETWORK\n    {\n        return net_drv::bind(tok);\n    }\n    if class == DeviceClass::DisplayGpu as u8\n        || class == DeviceClass::Audio as u8\n        || class_code == PciClass::DISPLAY\n        || class_code == PciClass::MULTIMEDIA\n    {\n        return gpu_audio::bind(tok);\n    }\n    let _ = prog_if;\n    // Wildcard ADM8 class-code auto-binder for bridges, I2C, INTC, Timer, and future classes\n    if tok.has_perm(CapPerm::MMIO_READ) {\n        AbiStatus::Ok as i32\n    } else {\n        AbiStatus::MissingProfileOrCap as i32\n    }\n}\n\nfn attach_hotplug_internal(req: &mut DriverAbiRequest) -> i32 {\n    let hp = req.hotplug;\n    let (pci_class, pci_subclass) = class_info_from_token(&hp.token);\n    let (mod_entry, detach_entry) = find_module_for_class(pci_class, pci_subclass);\n\n    let handle = if req.bound_count == INVALID_DRIVER_ID {\n        match DRIVER_SLOTS.allocate(\n            pci_class,\n            pci_subclass,\n            0xFF,\n            hp.port_id,\n            mod_entry,\n            detach_entry,\n            hp.token,\n        ) {\n            Ok(h) => {\n                req.bound_count = h.raw();\n                h\n            }\n            Err(e) => return e as i32,\n        }\n    } else {\n        let Some(h) = DriverHandle::from_raw(req.bound_count) else {\n            return AbiStatus::NotFound as i32;\n        };\n        let idx = h.slot_index() as usize;\n        if idx >= MAX_DRIVER_SLOTS {\n            return AbiStatus::NotFound as i32;\n        }\n        if h.generation() < SLOT_NEXT_GEN[idx].load(Ordering::Acquire) {\n            return AbiStatus::StaleHandle as i32;\n        }\n        if let Err(e) = DRIVER_SLOTS.sync_external(\n            h,\n            pci_class,\n            pci_subclass,\n            0xFF,\n            hp.port_id,\n            mod_entry,\n            detach_entry,\n            hp.token,\n        ) {\n            return e as i32;\n        }\n        h\n    };\n\n    let idx = handle.slot_index() as usize;\n    let bind_rc = if mod_entry != 0 {\n        let mut sub = DriverAbiRequest {\n            abi_version: ABANTO_ABI_VERSION,\n            op: DriverAbiOp::HotPlug as u32,\n            result: 0,\n            bound_count: handle.raw(),\n            lba: req.lba,\n            buf_len: req.buf_len,\n            token: hp.token,\n            hotplug: hp,\n            profile_ptr: req.profile_ptr,\n            hid_ring: req.hid_ring,\n            buf_ptr: req.buf_ptr,\n            struct_size: core::mem::size_of::<DriverAbiRequest>() as u32,\n            _reserved: 0,\n        };\n        // SAFETY: Registered C-ABI `DriverAbiEntryFn` for the matching `.adm` module.\n        let entry_fn: DriverAbiEntryFn = unsafe { core::mem::transmute(mod_entry as usize) };\n        let rc = entry_fn(&mut sub);\n        if rc < 0 { rc } else { sub.result }\n    } else {\n        abanto_driver_dispatch_hotplug(&req.hotplug as *const HotPlugEvent)\n    };\n\n    if bind_rc != AbiStatus::Ok as i32 {\n        let _ = DRIVER_SLOTS.detach(handle);\n        return bind_rc;\n    }\n\n    SLOT_DRIVER_IDS[idx].store(handle.raw(), Ordering::Release);\n    SLOT_PORTS[idx].store(hp.port_id, Ordering::Release);\n    SLOT_CLASSES[idx].store(hp.token.class, Ordering::Release);\n    if handle.generation() > SLOT_NEXT_GEN[idx].load(Ordering::Acquire) {\n        SLOT_NEXT_GEN[idx].store(handle.generation(), Ordering::Release);\n    }\n\n    let event_class = if pci_class != 0xFF { pci_class } else { hp.token.class };\n    push_device_event(\n        req.hid_ring,\n        DeviceEvent::Added {\n            driver_id: handle.raw(),\n            class_code: event_class,\n        },\n        &hp.token,\n    );\n    AbiStatus::Ok as i32\n}\n\n/// Active ring-draining coordinator inside `abanto-drivers`: drains `DRIVER_HOTPLUG_RING`,\n/// allocates/detaches `DriverHandle` slots via `DRIVER_SLOTS`, invokes matching `.adm` modules,\n/// broadcasts `DeviceEvent` to `GUI_EVENT_RING`, and signals `abanto-os.aos` (`HotPlugNotify`).\n#[no_mangle]\npub extern "C" fn abanto_drivers_drain_hotplug_ring(\n    hotplug_ring_ptr: *const SpscRing<HotPlugEvent, 64>,\n    gui_ring_ptr: *const SpscRing<IpcMessage, 64>,\n    os_entry_addr: u64,\n    profile_ptr: *const SavedHardwareProfile,\n) -> u32 {\n    if hotplug_ring_ptr.is_null() {\n        return 0;\n    }\n    // SAFETY: Caller provides a valid initialized `SpscRing<HotPlugEvent, 64>`.\n    let ring = unsafe { &*hotplug_ring_ptr };\n    let mut processed = 0u32;\n\n    while let Some(ev) = ring.pop() {\n        if ev.attached != 0 {\n            let mut req = DriverAbiRequest::empty();\n            req.op = DriverAbiOp::HotPlug as u32;\n            req.bound_count = INVALID_DRIVER_ID;\n            req.token = ev.token;\n            req.hotplug = ev;\n            req.profile_ptr = profile_ptr;\n            req.hid_ring = gui_ring_ptr;\n            let rc = attach_hotplug_internal(&mut req);\n            if rc == AbiStatus::Ok as i32 && os_entry_addr != 0 {\n                let (cls, _) = class_info_from_token(&ev.token);\n                let mut os_req = OsAbiRequest::empty();\n                os_req.op = OsAbiOp::HotPlugNotify as u32;\n                os_req.afs24_generation = req.bound_count;\n                os_req.active_procs = (1u32 << 8) | (cls as u32);\n                os_req.storage_cap = ev.token;\n                os_req.profile_ptr = profile_ptr;\n                // SAFETY: Caller passes valid `OsAbiEntryFn` address.\n                let os_fn: OsAbiEntryFn = unsafe { core::mem::transmute(os_entry_addr as usize) };\n                let _ = os_fn(&mut os_req);\n            }\n        } else {\n            let mut target_id = DRIVER_SLOTS\n                .find_by_port(ev.port_id)\n                .map(|h| h.raw())\n                .unwrap_or(INVALID_DRIVER_ID);\n            if target_id == INVALID_DRIVER_ID {\n                let mut k = 0usize;\n                while k < MAX_DRIVER_SLOTS {\n                    if SLOT_PORTS[k].load(Ordering::Acquire) == ev.port_id {\n                        let candidate = SLOT_DRIVER_IDS[k].load(Ordering::Acquire);\n                        if candidate != INVALID_DRIVER_ID {\n                            target_id = candidate;\n                            break;\n                        }\n                    }\n                    k += 1;\n                }\n            }\n            if target_id != INVALID_DRIVER_ID {\n                let rc = detach_slot_internal(target_id, gui_ring_ptr, &ev.token);\n                if rc == AbiStatus::Ok as i32 && os_entry_addr != 0 {\n                    let mut os_req = OsAbiRequest::empty();\n                    os_req.op = OsAbiOp::HotPlugNotify as u32;\n                    os_req.afs24_generation = target_id;\n                    os_req.active_procs = 0;\n                    os_req.storage_cap = ev.token;\n                    os_req.profile_ptr = profile_ptr;\n                    // SAFETY: Caller passes valid `OsAbiEntryFn` address.\n                    let os_fn: OsAbiEntryFn =\n                        unsafe { core::mem::transmute(os_entry_addr as usize) };\n                    let _ = os_fn(&mut os_req);\n                }\n            }\n        }\n        processed = processed.saturating_add(1);\n    }\n    processed\n}\n\n#[no_mangle]\npub extern "C" fn adm_module_init(\n    prof_ptr: *const SavedHardwareProfile,\n    svc_ptr: *const KernelServiceVTable,\n) -> i32 {\n    if prof_ptr.is_null() || svc_ptr.is_null() {\n        return AbiStatus::NullPointer as i32;\n    }\n    let svc_rc = KSVC.bind_vtable(svc_ptr);\n    if svc_rc != AbiStatus::Ok as i32 {\n        return svc_rc;\n    }\n    DRV_DMA_ALLOC.attach_vtable(svc_ptr);\n\n    // SAFETY: Caller passes a valid sealed `SavedHardwareProfile`.\n    let prof = unsafe { &*prof_ptr };\n    let prof_rc = prof.verify_abi(core::mem::size_of::<SavedHardwareProfile>());\n    if prof_rc != AbiStatus::Ok as i32 {\n        return prof_rc;\n    }\n\n    let ncnt = (prof.node_count as usize).min(MAX_HARDWARE_NODES);\n    let mut bound = 0i32;\n    let mut i = 0usize;\n    while i < ncnt {\n        let node = &prof.nodes[i];\n        if node_matches_class(node, PciClass::WILDCARD, PciClass::WILDCARD, PciClass::WILDCARD)\n            && bind_node_generic(&node.cap, node.class_code, node.subclass, node.prog_if)\n                == AbiStatus::Ok as i32\n        {\n            bound = bound.saturating_add(1);\n        }\n        i += 1;\n    }\n    if prof.ecam_base != 0 {\n        platform_conduit::register_ecam_base(prof.ecam_base);\n    }\n    if !POWER_REGISTERED.swap(true, Ordering::AcqRel) {\n        // SAFETY: `POWER_OPS` lives for `\'static` and is populated before `register_subsystem`.\n        let ops = unsafe { &mut *POWER_OPS.0.get() };\n        power::init_platform_power(0, ops);\n        let _ = KSVC.register_subsystem(SubsystemKind::Power, ops);\n    }\n\n    let _ = KSVC.klog(\n        KlogLevel::INFO,\n        b"[abanto-drivers.adm] Bound universal class + unified power driver bundle.",\n    );\n    bound\n}\n\n/// Standalone `ET_DYN` ELF64 PIE entry point invoked via Kernel->Driver ABI.\n#[no_mangle]\n#[link_section = ".text.entry"]\npub extern "C" fn abanto_drivers_abi_entry(req_ptr: *mut DriverAbiRequest) -> i32 {\n    if req_ptr.is_null() {\n        return AbiStatus::NullPointer as i32;\n    }\n    // SAFETY: Caller passes a valid `DriverAbiRequest` struct across C ABI.\n    let req = unsafe { &mut *req_ptr };\n    let abi_rc = req.validate_abi();\n    if abi_rc != AbiStatus::Ok as i32 {\n        req.result = abi_rc;\n        return abi_rc;\n    }\n\n    if req.op == DriverAbiOp::InitWithServices as u32 {\n        if req.buf_ptr.is_null()\n            || (req.buf_len as usize) < core::mem::size_of::<KernelServiceVTable>()\n        {\n            req.result = AbiStatus::StructSizeMismatch as i32;\n            return req.result;\n        }\n        let svc_ptr = req.buf_ptr.cast::<KernelServiceVTable>();\n        let rc = adm_module_init(req.profile_ptr, svc_ptr);\n        if rc >= 0 {\n            req.bound_count = rc as u32;\n            req.result = AbiStatus::Ok as i32;\n            return AbiStatus::Ok as i32;\n        }\n        req.result = rc;\n        return rc;\n    }\n\n    if req.op == DriverAbiOp::BindAll as u32 {\n        if req.profile_ptr.is_null() {\n            req.result = AbiStatus::MissingProfileOrCap as i32;\n            return req.result;\n        }\n        // SAFETY: Caller passes a valid sealed `SavedHardwareProfile`.\n        let prof = unsafe { &*req.profile_ptr };\n        let prof_rc = prof.verify_abi(core::mem::size_of::<SavedHardwareProfile>());\n        if prof_rc != AbiStatus::Ok as i32 {\n            req.result = prof_rc;\n            return prof_rc;\n        }\n        let ncnt = (prof.node_count as usize).min(MAX_HARDWARE_NODES);\n        let mut bound = 0u32;\n        let mut i = 0usize;\n        while i < ncnt {\n            let node = &prof.nodes[i];\n            if node_matches_class(node, 0xFF, 0xFF, 0xFF)\n                && bind_node_generic(&node.cap, node.class_code, node.subclass, node.prog_if)\n                    == AbiStatus::Ok as i32\n            {\n                bound = bound.saturating_add(1);\n            }\n            i += 1;\n        }\n        req.bound_count = bound;\n        req.result = AbiStatus::Ok as i32;\n        return AbiStatus::Ok as i32;\n    }\n\n    if req.op == DriverAbiOp::HotPlug as u32 {\n        if req.hotplug.attached == 0 {\n            let target_id = if req.bound_count != INVALID_DRIVER_ID {\n                req.bound_count\n            } else {\n                DRIVER_SLOTS\n                    .find_by_port(req.hotplug.port_id)\n                    .map(|h| h.raw())\n                    .unwrap_or(INVALID_DRIVER_ID)\n            };\n            let rc = detach_slot_internal(target_id, req.hid_ring, &req.hotplug.token);\n            req.result = rc;\n            return rc;\n        }\n        let rc = attach_hotplug_internal(req);\n        req.result = rc;\n        return rc;\n    }\n\n    if req.op == DriverAbiOp::Detach as u32 {\n        let rc = detach_slot_internal(req.bound_count, req.hid_ring, &req.token);\n        req.result = rc;\n        return rc;\n    }\n\n    if req.op == DriverAbiOp::PollHid as u32 {\n        let pushed = usb_hid::poll_into_ring(&req.token, req.hid_ring, req.hotplug.generation);\n        req.bound_count = pushed;\n        req.result = AbiStatus::Ok as i32;\n        return AbiStatus::Ok as i32;\n    }\n\n    if req.op == DriverAbiOp::BlockWrite as u32 {\n        let rc = storage::write_atomic_extent(\n            &req.token,\n            req.lba,\n            req.buf_ptr,\n            req.buf_len as usize,\n        );\n        req.result = rc;\n        return rc;\n    }\n\n    if req.op == DriverAbiOp::OnPowerStateChange as u32 {\n        let action = (req.lba & 0xFFFF_FFFF) as u32;\n        let target_state = if req.buf_len != 0 {\n            req.buf_len as u32\n        } else {\n            PowerAction::from_u32(action)\n                .map(|a| a.target_state() as u32)\n                .unwrap_or(PowerState::Active as u32)\n        };\n        if req.bound_count == INVALID_DRIVER_ID {\n            let notified = dispatch_all_drivers_power_state_change(action, target_state);\n            req.bound_count = notified;\n            req.result = AbiStatus::Ok as i32;\n            return AbiStatus::Ok as i32;\n        }\n        let rc = power::power_driver_on_state_change(\n            core::ptr::null_mut(),\n            req.bound_count,\n            action,\n            target_state,\n        );\n        req.result = rc;\n        return rc;\n    }\n\n    if req.op == DriverAbiOp::PowerTransition as u32 {\n        let action = if (req.buf_len & 0xFFFF_FFFF) != 0 {\n            (req.buf_len & 0xFFFF_FFFF) as u32\n        } else if req.hotplug.generation != 0 {\n            req.hotplug.generation\n        } else {\n            req.bound_count\n        };\n        let flags = ((req.buf_len >> 32) & 0xFFFF_FFFF) as u32;\n        let rc = power_ops_trigger(core::ptr::null_mut(), action, req.lba, flags);\n        req.result = rc;\n        return rc;\n    }\n\n    // Keep exported coordinator symbols reachable even under --gc-sections.\n    let _reg_fn: u64 = abanto_drivers_register_module as usize as u64;\n    let _reg_pw_fn: u64 = abanto_drivers_register_power_hook as usize as u64;\n    let _reg_uefi_fn: u64 = abanto_drivers_register_uefi_reset as usize as u64;\n    let _drain_fn: u64 = abanto_drivers_drain_hotplug_ring as usize as u64;\n    let _pwr_fn: u64 = adm_power_transition as usize as u64;\n\n    req.result = AbiStatus::UnsupportedOp as i32;\n    AbiStatus::UnsupportedOp as i32\n}\n\n/// Dispatches a live hot-plug event received from Ring-0 SPSC ring to the matching driver.\n#[no_mangle]\npub extern "C" fn abanto_driver_dispatch_hotplug(ev_ptr: *const HotPlugEvent) -> i32 {\n    if ev_ptr.is_null() {\n        return AbiStatus::NullPointer as i32;\n    }\n    // SAFETY: Caller supplies a valid `HotPlugEvent` across the C ABI boundary.\n    let ev = unsafe { &*ev_ptr };\n    let (pci_class, pci_subclass) = class_info_from_token(&ev.token);\n    bind_node_generic(&ev.token, pci_class, pci_subclass, 0xFF)\n}\n',
 )
 
 reg(
     'crates/abanto-drivers/src/power.rs',
-    '//! Unified Architecture-Neutral Power Management Driver (`PowerDeviceOps`).\n//! Supports ACPI FADT/DSDT (`_S5_` PowerOff, `_S3_` Sleep, `RESET_REG` Restart) with\n//! virtual/legacy fallbacks on `x86_64`, ARM PSCI (`SYSTEM_OFF`/`SYSTEM_RESET`/`SYSTEM_SUSPEND`)\n//! on `aarch64`, and SBI SRST on `riscv64`. Strictly `#![no_std]`, zero kernel imports.\n\nuse abanto_abi::{AbiStatus, PowerAction, PowerActionFlags, PowerDeviceOps, PowerState, ABANTO_ABI_VERSION};\nuse core::cell::UnsafeCell;\nuse core::ffi::c_void;\nuse core::sync::atomic::{AtomicBool, AtomicU32, Ordering};\n\npub const POWER_FLAG_ACPI_READY: u32 = 1 << 0;\npub const POWER_FLAG_PSCI_READY: u32 = 1 << 1;\npub const POWER_FLAG_FALLBACK_READY: u32 = 1 << 2;\npub const POWER_FLAG_PREPARE_ONLY: u32 = 1 << 31;\n\npub const PSCI_CONDUIT_HVC: u8 = 1;\npub const PSCI_CONDUIT_SMC: u8 = 2;\n\npub const ARM_BOOT_ARCH_PSCI_COMPLIANT: u16 = 1 << 0;\npub const ARM_BOOT_ARCH_PSCI_USE_HVC: u16 = 1 << 1;\n\n#[cfg(target_arch = "aarch64")]\nconst PSCI_SYSTEM_OFF: u64 = 0x8400_0008;\n#[cfg(target_arch = "aarch64")]\nconst PSCI_SYSTEM_RESET: u64 = 0x8400_0009;\n#[cfg(target_arch = "aarch64")]\nconst PSCI_SYSTEM_SUSPEND: u64 = 0xC400_000E;\n\n#[derive(Clone, Copy)]\npub struct AcpiPowerPlan {\n    pub valid: bool,\n    pub s5_valid: bool,\n    pub s3_valid: bool,\n    pub reset_valid: bool,\n    pub pm1a_space: u8,\n    pub pm1b_space: u8,\n    pub reset_space: u8,\n    pub reset_value: u8,\n    pub pm1a_cnt_blk: u64,\n    pub pm1b_cnt_blk: u64,\n    pub reset_reg_addr: u64,\n    pub slp_typa_s5: u16,\n    pub slp_typb_s5: u16,\n    pub slp_typa_s3: u16,\n    pub slp_typb_s3: u16,\n    pub arm_boot_arch: u16,\n    pub arm_boot_arch_valid: bool,\n}\n\nimpl AcpiPowerPlan {\n    pub const fn empty() -> Self {\n        Self {\n            valid: false,\n            s5_valid: false,\n            s3_valid: false,\n            reset_valid: false,\n            pm1a_space: 1,\n            pm1b_space: 1,\n            reset_space: 1,\n            reset_value: 0,\n            pm1a_cnt_blk: 0,\n            pm1b_cnt_blk: 0,\n            reset_reg_addr: 0,\n            slp_typa_s5: 0,\n            slp_typb_s5: 0,\n            slp_typa_s3: 0,\n            slp_typb_s3: 0,\n            arm_boot_arch: 0,\n            arm_boot_arch_valid: false,\n        }\n    }\n}\n\npub struct PowerDriverState {\n    pub current_state: u32,\n    pub last_action: u32,\n    pub drivers_notified: u32,\n    pub rsdp_or_dtb_phys: u64,\n    pub psci_conduit: u8, // 1=HVC, 2=SMC\n    pub acpi: AcpiPowerPlan,\n}\n\nimpl PowerDriverState {\n    pub const fn empty() -> Self {\n        Self {\n            current_state: PowerState::Active as u32,\n            last_action: 0,\n            drivers_notified: 0,\n            rsdp_or_dtb_phys: 0,\n            psci_conduit: PSCI_CONDUIT_SMC,\n            acpi: AcpiPowerPlan::empty(),\n        }\n    }\n}\n\nstruct SyncPowerState(UnsafeCell<PowerDriverState>);\n// SAFETY: Managed sequentially by the unified power coordinator in driver context.\nunsafe impl Sync for SyncPowerState {}\n\npub static POWER_STATE: SyncPowerState = SyncPowerState(UnsafeCell::new(PowerDriverState::empty()));\npub static POWER_TRANSITION_COUNT: AtomicU32 = AtomicU32::new(0);\npub static POWER_OPS_READY: AtomicBool = AtomicBool::new(false);\n\n#[inline]\nunsafe fn read_u8(addr: u64) -> u8 {\n    // SAFETY: Caller verified non-null ACPI/DTB table bounds within identity/mapped RAM.\n    unsafe { core::ptr::read_volatile(addr as *const u8) }\n}\n\n#[inline]\nunsafe fn read_u16_unaligned(addr: u64) -> u16 {\n    // SAFETY: Caller verified readable table bytes within ACPI/DTB structure bounds.\n    unsafe { core::ptr::read_unaligned(addr as *const u16) }\n}\n\n#[inline]\nunsafe fn read_u32_unaligned(addr: u64) -> u32 {\n    // SAFETY: Caller verified readable table bytes within ACPI/DTB structure bounds.\n    unsafe { core::ptr::read_unaligned(addr as *const u32) }\n}\n\n#[inline]\nunsafe fn read_u64_unaligned(addr: u64) -> u64 {\n    // SAFETY: Caller verified readable table bytes within ACPI/DTB structure bounds.\n    unsafe { core::ptr::read_unaligned(addr as *const u64) }\n}\n\nfn verify_checksum(base: u64, len: usize) -> bool {\n    if base == 0 || len == 0 || len > 0x0040_0000 {\n        return false;\n    }\n    let mut sum = 0u8;\n    let mut i = 0usize;\n    while i < len {\n        // SAFETY: Caller validated table length and base address.\n        sum = sum.wrapping_add(unsafe { read_u8(base + i as u64) });\n        i += 1;\n    }\n    sum == 0\n}\n\nfn parse_aml_slp_object(aml_base: u64, aml_len: usize, tag: &[u8; 4]) -> Option<(u16, u16)> {\n    if aml_base == 0 || aml_len < 12 {\n        return None;\n    }\n    let limit = aml_len.saturating_sub(8);\n    let mut i = 0usize;\n    while i < limit {\n        // SAFETY: `i + 4 <= aml_len`.\n        let b0 = unsafe { read_u8(aml_base + i as u64) };\n        let b1 = unsafe { read_u8(aml_base + i as u64 + 1) };\n        let b2 = unsafe { read_u8(aml_base + i as u64 + 2) };\n        let b3 = unsafe { read_u8(aml_base + i as u64 + 3) };\n        if [b0, b1, b2, b3] == *tag {\n            let mut pos = i + 4;\n            // PackageOp = 0x12\n            if pos + 4 <= aml_len && unsafe { read_u8(aml_base + pos as u64) } == 0x12 {\n                pos += 1;\n                let lead = unsafe { read_u8(aml_base + pos as u64) };\n                let pkg_len_bytes = if (lead & 0xC0) == 0 {\n                    1usize\n                } else {\n                    ((lead >> 6) as usize) + 1\n                };\n                pos += pkg_len_bytes;\n                if pos + 2 <= aml_len {\n                    let num_elems = unsafe { read_u8(aml_base + pos as u64) };\n                    pos += 1;\n                    if num_elems >= 2 {\n                        let (typa, step1) = decode_aml_int(aml_base, aml_len, pos)?;\n                        pos += step1;\n                        let (typb, _) = decode_aml_int(aml_base, aml_len, pos)?;\n                        return Some((typa, typb));\n                    }\n                }\n            }\n        }\n        i += 1;\n    }\n    None\n}\n\nfn decode_aml_int(base: u64, len: usize, pos: usize) -> Option<(u16, usize)> {\n    if pos >= len {\n        return None;\n    }\n    // SAFETY: `pos < len` bounds checked above.\n    let op = unsafe { read_u8(base + pos as u64) };\n    match op {\n        0x00 => Some((0, 1)), // ZeroOp\n        0x01 => Some((1, 1)), // OneOp\n        0x0A => {\n            if pos + 1 >= len {\n                return None;\n            }\n            // SAFETY: `pos + 1 < len`.\n            let v = unsafe { read_u8(base + pos as u64 + 1) } as u16;\n            Some((v & 0x07, 2))\n        }\n        0x0B => {\n            if pos + 2 >= len {\n                return None;\n            }\n            // SAFETY: `pos + 2 < len`.\n            let v = unsafe { read_u16_unaligned(base + pos as u64 + 1) };\n            Some((v & 0x07, 3))\n        }\n        v if v < 0x10 => Some((v as u16, 1)),\n        _ => None,\n    }\n}\n\npub fn discover_acpi_power_plan(rsdp_phys: u64) -> AcpiPowerPlan {\n    let mut plan = AcpiPowerPlan::empty();\n    if rsdp_phys == 0 {\n        return plan;\n    }\n\n    // Verify "RSD PTR " signature (8 bytes).\n    let sig_lo = unsafe { read_u32_unaligned(rsdp_phys) };\n    let sig_hi = unsafe { read_u32_unaligned(rsdp_phys + 4) };\n    if sig_lo != u32::from_le_bytes(*b"RSD ") || sig_hi != u32::from_le_bytes(*b"PTR ") {\n        return plan;\n    }\n    if !verify_checksum(rsdp_phys, 20) {\n        return plan;\n    }\n\n    let rev = unsafe { read_u8(rsdp_phys + 15) };\n    let rsdt_addr = unsafe { read_u32_unaligned(rsdp_phys + 16) } as u64;\n    let mut xsdt_addr = 0u64;\n    if rev >= 2 {\n        let rsdp_len = unsafe { read_u32_unaligned(rsdp_phys + 20) } as usize;\n        if rsdp_len >= 36 && rsdp_len <= 128 && verify_checksum(rsdp_phys, rsdp_len) {\n            xsdt_addr = unsafe { read_u64_unaligned(rsdp_phys + 24) };\n        }\n    }\n\n    let mut fadt_phys = 0u64;\n    if xsdt_addr != 0 {\n        let hdr_sig = unsafe { read_u32_unaligned(xsdt_addr) };\n        let hdr_len = unsafe { read_u32_unaligned(xsdt_addr + 4) } as usize;\n        if hdr_sig == u32::from_le_bytes(*b"XSDT")\n            && hdr_len >= 36\n            && hdr_len <= 0x10000\n            && verify_checksum(xsdt_addr, hdr_len)\n        {\n            let count = (hdr_len - 36) / 8;\n            let mut i = 0usize;\n            while i < count {\n                let tbl = unsafe { read_u64_unaligned(xsdt_addr + 36 + (i as u64) * 8) };\n                if tbl != 0 && unsafe { read_u32_unaligned(tbl) } == u32::from_le_bytes(*b"FACP") {\n                    fadt_phys = tbl;\n                    break;\n                }\n                i += 1;\n            }\n        }\n    }\n\n    if fadt_phys == 0 && rsdt_addr != 0 {\n        let hdr_sig = unsafe { read_u32_unaligned(rsdt_addr) };\n        let hdr_len = unsafe { read_u32_unaligned(rsdt_addr + 4) } as usize;\n        if hdr_sig == u32::from_le_bytes(*b"RSDT")\n            && hdr_len >= 36\n            && hdr_len <= 0x10000\n            && verify_checksum(rsdt_addr, hdr_len)\n        {\n            let count = (hdr_len - 36) / 4;\n            let mut i = 0usize;\n            while i < count {\n                let tbl = unsafe { read_u32_unaligned(rsdt_addr + 36 + (i as u64) * 4) } as u64;\n                if tbl != 0 && unsafe { read_u32_unaligned(tbl) } == u32::from_le_bytes(*b"FACP") {\n                    fadt_phys = tbl;\n                    break;\n                }\n                i += 1;\n            }\n        }\n    }\n\n    if fadt_phys == 0 {\n        return plan;\n    }\n\n    let fadt_len = unsafe { read_u32_unaligned(fadt_phys + 4) } as usize;\n    if fadt_len < 116 || fadt_len > 0x10000 || !verify_checksum(fadt_phys, fadt_len) {\n        return plan;\n    }\n\n    plan.valid = true;\n\n    // PM1a_CNT_BLK / PM1b_CNT_BLK (prefer ACPI 2.0+ GAS if present and non-zero).\n    let legacy_pm1a = unsafe { read_u32_unaligned(fadt_phys + 64) } as u64;\n    let legacy_pm1b = unsafe { read_u32_unaligned(fadt_phys + 68) } as u64;\n    plan.pm1a_cnt_blk = legacy_pm1a;\n    plan.pm1a_space = 1;\n    plan.pm1b_cnt_blk = legacy_pm1b;\n    plan.pm1b_space = 1;\n\n    if fadt_len >= 184 {\n        let x_pm1a_space = unsafe { read_u8(fadt_phys + 172) };\n        let x_pm1a_addr = unsafe { read_u64_unaligned(fadt_phys + 176) };\n        if x_pm1a_addr != 0 && (x_pm1a_space == 0 || x_pm1a_space == 1) {\n            plan.pm1a_space = x_pm1a_space;\n            plan.pm1a_cnt_blk = x_pm1a_addr;\n        }\n    }\n    if fadt_len >= 196 {\n        let x_pm1b_space = unsafe { read_u8(fadt_phys + 184) };\n        let x_pm1b_addr = unsafe { read_u64_unaligned(fadt_phys + 188) };\n        if x_pm1b_addr != 0 && (x_pm1b_space == 0 || x_pm1b_space == 1) {\n            plan.pm1b_space = x_pm1b_space;\n            plan.pm1b_cnt_blk = x_pm1b_addr;\n        }\n    }\n\n    // RESET_REG GAS (offset 116) & RESET_VALUE (offset 128) gated by FADT flag bit 10 (offset 112).\n    let fadt_flags = unsafe { read_u32_unaligned(fadt_phys + 112) };\n    if (fadt_flags & (1 << 10)) != 0 && fadt_len >= 129 {\n        let r_space = unsafe { read_u8(fadt_phys + 116) };\n        let r_addr = unsafe { read_u64_unaligned(fadt_phys + 120) };\n        let r_val = unsafe { read_u8(fadt_phys + 128) };\n        if r_addr != 0 && (r_space == 0 || r_space == 1) {\n            plan.reset_valid = true;\n            plan.reset_space = r_space;\n            plan.reset_reg_addr = r_addr;\n            plan.reset_value = r_val;\n        }\n    }\n\n    // ACPI 5.1+ FADT ARM_BOOT_ARCH (offset 129, u16):\n    // bit 0 = PSCI_COMPLIANT (0x0001), bit 1 = PSCI_USE_HVC (0x0002).\n    if fadt_len >= 131 {\n        plan.arm_boot_arch = unsafe { read_u16_unaligned(fadt_phys + 129) };\n        plan.arm_boot_arch_valid = true;\n    }\n\n    // DSDT AML table (prefer X_DSDT at offset 140 if present).\n    let mut dsdt_phys = unsafe { read_u32_unaligned(fadt_phys + 40) } as u64;\n    if fadt_len >= 148 {\n        let x_dsdt = unsafe { read_u64_unaligned(fadt_phys + 140) };\n        if x_dsdt != 0 {\n            dsdt_phys = x_dsdt;\n        }\n    }\n    if dsdt_phys != 0 && unsafe { read_u32_unaligned(dsdt_phys) } == u32::from_le_bytes(*b"DSDT") {\n        let dsdt_len = unsafe { read_u32_unaligned(dsdt_phys + 4) } as usize;\n        if dsdt_len > 36 && dsdt_len <= 0x0040_0000 && verify_checksum(dsdt_phys, dsdt_len) {\n            let aml_base = dsdt_phys + 36;\n            let aml_len = dsdt_len - 36;\n            if let Some((a, b)) = parse_aml_slp_object(aml_base, aml_len, b"_S5_") {\n                plan.s5_valid = true;\n                plan.slp_typa_s5 = a;\n                plan.slp_typb_s5 = b;\n            }\n            if let Some((a, b)) = parse_aml_slp_object(aml_base, aml_len, b"_S3_") {\n                plan.s3_valid = true;\n                plan.slp_typa_s3 = a;\n                plan.slp_typb_s3 = b;\n            }\n        }\n    }\n\n    plan\n}\n\npub fn discover_psci_conduit(rsdp_or_dtb_phys: u64) -> u8 {\n    if rsdp_or_dtb_phys == 0 {\n        return PSCI_CONDUIT_SMC; // Default to SMC on physical ARM hardware (fallback tries HVC)\n    }\n    // 1. Prefer ACPI FADT ARM_BOOT_ARCH (PSCI_USE_HVC bit) when an ACPI RSDP is supplied.\n    let acpi_plan = discover_acpi_power_plan(rsdp_or_dtb_phys);\n    if acpi_plan.valid && acpi_plan.arm_boot_arch_valid {\n        return if (acpi_plan.arm_boot_arch & ARM_BOOT_ARCH_PSCI_USE_HVC) != 0 {\n            PSCI_CONDUIT_HVC\n        } else {\n            PSCI_CONDUIT_SMC\n        };\n    }\n    // 2. Otherwise inspect Flattened Device Tree magic 0xD00DFEED for PSCI method ("smc" vs "hvc").\n    let be_magic = u32::from_be(unsafe { read_u32_unaligned(rsdp_or_dtb_phys) });\n    if be_magic != 0xD00D_FEED {\n        return PSCI_CONDUIT_SMC;\n    }\n    let total_size = u32::from_be(unsafe { read_u32_unaligned(rsdp_or_dtb_phys + 4) }) as usize;\n    if total_size < 40 || total_size > 0x0040_0000 {\n        return PSCI_CONDUIT_SMC;\n    }\n    let off_dt_struct = u32::from_be(unsafe { read_u32_unaligned(rsdp_or_dtb_phys + 8) }) as usize;\n    let size_dt_struct = u32::from_be(unsafe { read_u32_unaligned(rsdp_or_dtb_phys + 36) }) as usize;\n    if off_dt_struct.saturating_add(size_dt_struct) > total_size {\n        return PSCI_CONDUIT_SMC;\n    }\n    // Scan DTB struct section cleanly for ASCII "smc\\0" vs "hvc\\0" near "psci".\n    let start = rsdp_or_dtb_phys + off_dt_struct as u64;\n    let end_off = size_dt_struct.saturating_sub(4);\n    let mut found_psci = false;\n    let mut i = 0usize;\n    while i < end_off {\n        let w = unsafe { read_u32_unaligned(start + i as u64) };\n        if w == u32::from_le_bytes(*b"psci") {\n            found_psci = true;\n        }\n        if found_psci {\n            let b0 = unsafe { read_u8(start + i as u64) };\n            let b1 = unsafe { read_u8(start + i as u64 + 1) };\n            let b2 = unsafe { read_u8(start + i as u64 + 2) };\n            let b3 = unsafe { read_u8(start + i as u64 + 3) };\n            if [b0, b1, b2, b3] == *b"smc\\0" {\n                return PSCI_CONDUIT_SMC;\n            }\n            if [b0, b1, b2, b3] == *b"hvc\\0" {\n                return PSCI_CONDUIT_HVC;\n            }\n        }\n        i += 1;\n    }\n    PSCI_CONDUIT_SMC\n}\n\n#[cfg(target_arch = "x86_64")]\n#[inline]\nunsafe fn x86_outb(port: u16, val: u8) {\n    // SAFETY: Caller explicitly triggered hardware power transition on x86_64.\n    unsafe {\n        core::arch::asm!(\n            "out dx, al",\n            in("dx") port,\n            in("al") val,\n            options(nomem, nostack, preserves_flags),\n        );\n    }\n}\n\n#[cfg(target_arch = "x86_64")]\n#[inline]\nunsafe fn x86_outw(port: u16, val: u16) {\n    // SAFETY: Caller explicitly triggered ACPI/virtual power port transition on x86_64.\n    unsafe {\n        core::arch::asm!(\n            "out dx, ax",\n            in("dx") port,\n            in("ax") val,\n            options(nomem, nostack, preserves_flags),\n        );\n    }\n}\n\n#[cfg(target_arch = "x86_64")]\n#[inline]\nunsafe fn x86_inb(port: u16) -> u8 {\n    let val: u8;\n    // SAFETY: Caller probes keyboard/system controller port status cleanly.\n    unsafe {\n        core::arch::asm!(\n            "in al, dx",\n            in("dx") port,\n            out("al") val,\n            options(nomem, nostack, preserves_flags),\n        );\n    }\n    val\n}\n\n#[cfg(target_arch = "x86_64")]\nfn x86_write_pm1_cnt(addr_space: u8, addr: u64, slp_typ: u16) {\n    if addr == 0 {\n        return;\n    }\n    let slp_en: u16 = 1u16 << 13;\n    let val = ((slp_typ & 0x07) << 10) | slp_en;\n    if addr_space == 1 {\n        // SAFETY: ACPI FADT Port I/O `PM1a_CNT_BLK` / `PM1b_CNT_BLK`.\n        unsafe { x86_outw(addr as u16, val) };\n    } else if addr_space == 0 {\n        // SAFETY: ACPI FADT MMIO `X_PM1a_CNT_BLK` / `X_PM1b_CNT_BLK`.\n        unsafe { core::ptr::write_volatile(addr as *mut u16, val) };\n    }\n}\n\n#[cfg(target_arch = "x86_64")]\nfn execute_arch_power_transition(action: PowerAction, st: &PowerDriverState) -> i32 {\n    // Flush processor write-back caches cleanly before platform power state change.\n    // SAFETY: All drivers already flushed DMA/caches via `on_power_state_change`.\n    unsafe { core::arch::asm!("wbinvd", options(nomem, nostack, preserves_flags)) };\n\n    match action {\n        PowerAction::PowerOff => {\n            if st.acpi.valid && st.acpi.s5_valid && st.acpi.pm1a_cnt_blk != 0 {\n                x86_write_pm1_cnt(st.acpi.pm1a_space, st.acpi.pm1a_cnt_blk, st.acpi.slp_typa_s5);\n                if st.acpi.pm1b_cnt_blk != 0 {\n                    x86_write_pm1_cnt(\n                        st.acpi.pm1b_space,\n                        st.acpi.pm1b_cnt_blk,\n                        st.acpi.slp_typb_s5,\n                    );\n                }\n            }\n            // Virtual/legacy fallbacks (QEMU Q35/PIIX4 `0x604`, Bochs `0xB004`, VBox `0x4004`).\n            // SAFETY: Standard platform shutdown I/O ports after ACPI S5 fallback.\n            unsafe {\n                x86_outw(0x0604, 0x2000);\n                x86_outw(0xB004, 0x2000);\n                x86_outw(0x4004, 0x3400);\n                core::arch::asm!("cli; hlt", options(nomem, nostack, preserves_flags));\n            }\n            AbiStatus::Ok as i32\n        }\n        PowerAction::Sleep => {\n            if st.acpi.valid && st.acpi.s3_valid && st.acpi.pm1a_cnt_blk != 0 {\n                x86_write_pm1_cnt(st.acpi.pm1a_space, st.acpi.pm1a_cnt_blk, st.acpi.slp_typa_s3);\n                if st.acpi.pm1b_cnt_blk != 0 {\n                    x86_write_pm1_cnt(\n                        st.acpi.pm1b_space,\n                        st.acpi.pm1b_cnt_blk,\n                        st.acpi.slp_typb_s3,\n                    );\n                }\n            }\n            // SAFETY: Enter halted suspend state until wake interrupt.\n            unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)) };\n            AbiStatus::Ok as i32\n        }\n        PowerAction::Restart => {\n            // SAFETY: Interrupts off during hardware reset sequence.\n            unsafe { core::arch::asm!("cli", options(nomem, nostack, preserves_flags)) };\n            if st.acpi.valid && st.acpi.reset_valid && st.acpi.reset_reg_addr != 0 {\n                if st.acpi.reset_space == 1 {\n                    // SAFETY: ACPI FADT Port I/O `RESET_REG`.\n                    unsafe { x86_outb(st.acpi.reset_reg_addr as u16, st.acpi.reset_value) };\n                } else if st.acpi.reset_space == 0 {\n                    // SAFETY: ACPI FADT MMIO `RESET_REG`.\n                    unsafe {\n                        core::ptr::write_volatile(\n                            st.acpi.reset_reg_addr as *mut u8,\n                            st.acpi.reset_value,\n                        );\n                    }\n                }\n            }\n            // Safe legacy fallbacks: PCI Reset Control (`0xCF9`) then i8042 keyboard reset (`0x64`).\n            // SAFETY: Standard PCI Reset Control (`0xCF9`) hard-reset pulse.\n            unsafe {\n                x86_outb(0x0CF9, 0x02);\n                x86_outb(0x0CF9, 0x06);\n            }\n            let mut spins = 0u32;\n            while spins < 4096 {\n                // SAFETY: Polling i8042 status port (`0x64`) input-buffer-full bit 1.\n                if (unsafe { x86_inb(0x0064) } & 0x02) == 0 {\n                    break;\n                }\n                spins += 1;\n            }\n            // SAFETY: Standard i8042 System Reset command `0xFE`.\n            unsafe {\n                x86_outb(0x0064, 0xFE);\n                core::arch::asm!("hlt", options(nomem, nostack, preserves_flags));\n            }\n            AbiStatus::Ok as i32\n        }\n    }\n}\n\n#[cfg(target_arch = "aarch64")]\n#[inline]\nunsafe fn psci_call_smc(fn_id: u64, arg0: u64, arg1: u64, arg2: u64) -> i64 {\n    let mut r0 = fn_id;\n    // SAFETY: ARM SMC Calling Convention (`SMC #0`) for PSCI v0.2+ on physical ARM silicon.\n    // `.arch_extension sec` enables EL3 secure-monitor `smc` encoding on `aarch64-unknown-none`.\n    unsafe {\n        core::arch::asm!(\n            ".arch_extension sec\\n smc #0",\n            inout("x0") r0,\n            in("x1") arg0,\n            in("x2") arg1,\n            in("x3") arg2,\n            options(nomem, nostack),\n        );\n    }\n    r0 as i64\n}\n\n#[cfg(target_arch = "aarch64")]\n#[inline]\nunsafe fn psci_call_hvc(fn_id: u64, arg0: u64, arg1: u64, arg2: u64) -> i64 {\n    let mut r0 = fn_id;\n    // SAFETY: ARM SMC Calling Convention (`HVC #0`) for PSCI v0.2+ under hypervisors / QEMU VMs.\n    unsafe {\n        core::arch::asm!(\n            "hvc #0",\n            inout("x0") r0,\n            in("x1") arg0,\n            in("x2") arg1,\n            in("x3") arg2,\n            options(nomem, nostack),\n        );\n    }\n    r0 as i64\n}\n\n#[cfg(target_arch = "aarch64")]\n#[inline]\nunsafe fn psci_call(conduit: u8, fn_id: u64, arg0: u64, arg1: u64, arg2: u64) -> i64 {\n    if conduit == PSCI_CONDUIT_HVC {\n        // SAFETY: Caller selected hypervisor `HVC #0` PSCI conduit.\n        unsafe { psci_call_hvc(fn_id, arg0, arg1, arg2) }\n    } else {\n        // SAFETY: Caller selected bare-metal `SMC #0` PSCI conduit.\n        unsafe { psci_call_smc(fn_id, arg0, arg1, arg2) }\n    }\n}\n\n#[cfg(target_arch = "aarch64")]\nfn execute_arch_power_transition(action: PowerAction, st: &PowerDriverState) -> i32 {\n    // SAFETY: ARMv8 Data Synchronization Barrier before PSCI firmware transition.\n    unsafe { core::arch::asm!("dsb sy; isb", options(nomem, nostack, preserves_flags)) };\n    let primary = if st.psci_conduit == PSCI_CONDUIT_HVC {\n        PSCI_CONDUIT_HVC\n    } else {\n        PSCI_CONDUIT_SMC\n    };\n    let fallback = if primary == PSCI_CONDUIT_HVC {\n        PSCI_CONDUIT_SMC\n    } else {\n        PSCI_CONDUIT_HVC\n    };\n    let fn_id = match action {\n        PowerAction::PowerOff => PSCI_SYSTEM_OFF,\n        PowerAction::Restart => PSCI_SYSTEM_RESET,\n        PowerAction::Sleep => PSCI_SYSTEM_SUSPEND,\n    };\n    // SAFETY: Invoke dynamically selected PSCI conduit (`HVC #0` or `SMC #0`).\n    let rc = unsafe { psci_call(primary, fn_id, 0, 0, 0) };\n    // Automatic fallback if primary conduit returns an error (or returns at all for Off/Reset).\n    let needs_fallback = match action {\n        PowerAction::Sleep => rc < 0,\n        PowerAction::PowerOff | PowerAction::Restart => true,\n    };\n    if needs_fallback {\n        // SAFETY: Retry via alternate PSCI conduit (`SMC #0` <-> `HVC #0`).\n        let _ = unsafe { psci_call(fallback, fn_id, 0, 0, 0) };\n    }\n    // SAFETY: Enter low-power wait-for-interrupt if firmware/emulator returns from PSCI.\n    unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)) };\n    AbiStatus::Ok as i32\n}\n\n#[cfg(target_arch = "riscv64")]\nfn execute_arch_power_transition(action: PowerAction, _st: &PowerDriverState) -> i32 {\n    let reset_type: u64 = match action {\n        PowerAction::PowerOff | PowerAction::Sleep => 0, // SBI_SRST_RESET_TYPE_SHUTDOWN\n        PowerAction::Restart => 1,                       // SBI_SRST_RESET_TYPE_COLD_REBOOT\n    };\n    // SAFETY: RISC-V SBI SRST extension (`EID = 0x53525354`, `FID = 0`).\n    unsafe {\n        core::arch::asm!(\n            "ecall",\n            in("a7") 0x5352_5354u64,\n            in("a6") 0u64,\n            in("a0") reset_type,\n            in("a1") 0u64,\n            options(nomem, nostack),\n        );\n        core::arch::asm!("wfi", options(nomem, nostack, preserves_flags));\n    }\n    AbiStatus::Ok as i32\n}\n\n#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")))]\nfn execute_arch_power_transition(_action: PowerAction, _st: &PowerDriverState) -> i32 {\n    AbiStatus::Ok as i32\n}\n\npub fn init_platform_power(rsdp_or_dtb_phys: u64, ops: &mut PowerDeviceOps) {\n    // SAFETY: Single coordinator initializes `POWER_STATE` and populates `PowerDeviceOps`.\n    let st = unsafe { &mut *POWER_STATE.0.get() };\n    if rsdp_or_dtb_phys != 0 {\n        st.rsdp_or_dtb_phys = rsdp_or_dtb_phys;\n        #[cfg(target_arch = "x86_64")]\n        {\n            st.acpi = discover_acpi_power_plan(rsdp_or_dtb_phys);\n            ops.acpi_rsdp_phys = rsdp_or_dtb_phys;\n            ops.pm1a_cnt_blk = st.acpi.pm1a_cnt_blk;\n            ops.pm1b_cnt_blk = st.acpi.pm1b_cnt_blk;\n            ops.reset_reg_addr = st.acpi.reset_reg_addr;\n            ops.slp_typ_s5 = st.acpi.slp_typa_s5;\n            ops.slp_typ_s3 = st.acpi.slp_typa_s3;\n            ops.slp_typ_valid = ((st.acpi.s5_valid as u8) & 1)\n                | (((st.acpi.s3_valid as u8) & 1) << 1)\n                | (((st.acpi.reset_valid as u8) & 1) << 2);\n            ops.reset_addr_space = st.acpi.reset_space;\n            ops.reset_value = st.acpi.reset_value;\n            ops.flags = if st.acpi.valid {\n                POWER_FLAG_ACPI_READY | POWER_FLAG_FALLBACK_READY\n            } else {\n                POWER_FLAG_FALLBACK_READY\n            };\n        }\n        #[cfg(target_arch = "aarch64")]\n        {\n            st.acpi = discover_acpi_power_plan(rsdp_or_dtb_phys);\n            st.psci_conduit = if st.acpi.valid && st.acpi.arm_boot_arch_valid {\n                if (st.acpi.arm_boot_arch & ARM_BOOT_ARCH_PSCI_USE_HVC) != 0 {\n                    PSCI_CONDUIT_HVC\n                } else {\n                    PSCI_CONDUIT_SMC\n                }\n            } else {\n                discover_psci_conduit(rsdp_or_dtb_phys)\n            };\n            ops.acpi_rsdp_phys = rsdp_or_dtb_phys;\n            ops.psci_conduit = st.psci_conduit;\n            ops.flags = if st.acpi.valid {\n                POWER_FLAG_ACPI_READY | POWER_FLAG_PSCI_READY | POWER_FLAG_FALLBACK_READY\n            } else {\n                POWER_FLAG_PSCI_READY | POWER_FLAG_FALLBACK_READY\n            };\n        }\n        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]\n        {\n            ops.acpi_rsdp_phys = rsdp_or_dtb_phys;\n            ops.psci_conduit = 3;\n            ops.flags = POWER_FLAG_FALLBACK_READY;\n        }\n    } else {\n        ops.flags |= POWER_FLAG_FALLBACK_READY;\n    }\n    ops.abi_version = ABANTO_ABI_VERSION;\n    ops.struct_size = core::mem::size_of::<PowerDeviceOps>() as u32;\n    ops.supported_actions = PowerActionFlags::ALL;\n    POWER_OPS_READY.store(true, Ordering::Release);\n}\n\npub fn execute_power_action(\n    action: PowerAction,\n    rsdp_or_dtb_phys: u64,\n    flags: u32,\n    notify_all_drivers: fn(u32, u32) -> u32,\n    ops: &mut PowerDeviceOps,\n) -> i32 {\n    let target_state = action.target_state() as u32;\n\n    if rsdp_or_dtb_phys != 0 {\n        init_platform_power(rsdp_or_dtb_phys, ops);\n    }\n\n    let notified = notify_all_drivers(action as u32, target_state);\n    core::sync::atomic::fence(Ordering::SeqCst);\n\n    // SAFETY: Unified power transition serialized by coordinator.\n    let st = unsafe { &mut *POWER_STATE.0.get() };\n    st.last_action = action as u32;\n    st.current_state = target_state;\n    st.drivers_notified = notified;\n    POWER_TRANSITION_COUNT.fetch_add(1, Ordering::AcqRel);\n\n    if (flags & POWER_FLAG_PREPARE_ONLY) != 0 {\n        return AbiStatus::Ok as i32;\n    }\n\n    execute_arch_power_transition(action, st)\n}\n\n#[no_mangle]\npub extern "C" fn power_driver_on_state_change(\n    _ctx: *mut c_void,\n    _driver_id: u32,\n    action: u32,\n    target_state: u32,\n) -> i32 {\n    // SAFETY: Power subsystem records target state and issues full memory fence.\n    let st = unsafe { &mut *POWER_STATE.0.get() };\n    st.last_action = action;\n    st.current_state = target_state;\n    core::sync::atomic::fence(Ordering::SeqCst);\n    AbiStatus::Ok as i32\n}\n',
+    '//! Unified Architecture-Neutral Power Management Driver (`PowerDeviceOps`).\n//!\n//! Contains zero inline assembly: all low-level firmware/hardware conduits are\n//! delegated to `crate::platform_conduit`. Execution priority is strictly\n//! data-driven across x86_64, AArch64, and RISC-V:\n//!   1. UEFI Runtime Services `ResetSystem` (when registered)\n//!   2. ACPI Generic Address Structure (GAS: MMIO, System I/O, PCI Config ECAM)\n//!   3. Architecture firmware conduit fallback (PSCI SMC/HVC, SBI SRST, legacy x86)\n\nuse crate::platform_conduit::{\n    self, GasRegister, GAS_SPACE_PCI_CONFIG, GAS_SPACE_SYSTEM_IO, GAS_SPACE_SYSTEM_MEMORY,\n    PSCI_CONDUIT_HVC, PSCI_CONDUIT_SMC,\n};\nuse abanto_abi::{\n    AbiStatus, PowerAction, PowerActionFlags, PowerDeviceOps, PowerState, ABANTO_ABI_VERSION,\n};\nuse core::cell::UnsafeCell;\nuse core::ffi::c_void;\nuse core::sync::atomic::{AtomicBool, AtomicU32, Ordering};\n\npub const POWER_FLAG_ACPI_READY: u32 = 1 << 0;\npub const POWER_FLAG_PSCI_READY: u32 = 1 << 1;\npub const POWER_FLAG_FALLBACK_READY: u32 = 1 << 2;\npub const POWER_FLAG_UEFI_READY: u32 = 1 << 3;\npub const POWER_FLAG_PREPARE_ONLY: u32 = 1 << 31;\n\npub const ARM_BOOT_ARCH_PSCI_COMPLIANT: u16 = 1 << 0;\npub const ARM_BOOT_ARCH_PSCI_USE_HVC: u16 = 1 << 1;\n\n#[derive(Clone, Copy)]\npub struct AcpiPowerPlan {\n    pub valid: bool,\n    pub s5_valid: bool,\n    pub s3_valid: bool,\n    pub reset_valid: bool,\n    pub arm_boot_arch_valid: bool,\n    pub reset_value: u8,\n    pub arm_boot_arch: u16,\n    pub slp_typa_s5: u16,\n    pub slp_typb_s5: u16,\n    pub slp_typa_s3: u16,\n    pub slp_typb_s3: u16,\n    pub ecam_base: u64,\n    pub pm1a_cnt: GasRegister,\n    pub pm1b_cnt: GasRegister,\n    pub reset_reg: GasRegister,\n}\n\nimpl AcpiPowerPlan {\n    pub const fn empty() -> Self {\n        Self {\n            valid: false,\n            s5_valid: false,\n            s3_valid: false,\n            reset_valid: false,\n            arm_boot_arch_valid: false,\n            reset_value: 0,\n            arm_boot_arch: 0,\n            slp_typa_s5: 0,\n            slp_typb_s5: 0,\n            slp_typa_s3: 0,\n            slp_typb_s3: 0,\n            ecam_base: 0,\n            pm1a_cnt: GasRegister::empty(),\n            pm1b_cnt: GasRegister::empty(),\n            reset_reg: GasRegister::empty(),\n        }\n    }\n}\n\npub struct PowerDriverState {\n    pub current_state: u32,\n    pub last_action: u32,\n    pub drivers_notified: u32,\n    pub rsdp_or_dtb_phys: u64,\n    pub psci_conduit: u8, // 1=HVC, 2=SMC\n    pub acpi: AcpiPowerPlan,\n}\n\nimpl PowerDriverState {\n    pub const fn empty() -> Self {\n        Self {\n            current_state: PowerState::Active as u32,\n            last_action: 0,\n            drivers_notified: 0,\n            rsdp_or_dtb_phys: 0,\n            psci_conduit: PSCI_CONDUIT_SMC,\n            acpi: AcpiPowerPlan::empty(),\n        }\n    }\n}\n\nstruct SyncPowerState(UnsafeCell<PowerDriverState>);\n// SAFETY: Managed sequentially by the unified power coordinator in driver context.\nunsafe impl Sync for SyncPowerState {}\n\npub static POWER_STATE: SyncPowerState = SyncPowerState(UnsafeCell::new(PowerDriverState::empty()));\npub static POWER_TRANSITION_COUNT: AtomicU32 = AtomicU32::new(0);\npub static POWER_OPS_READY: AtomicBool = AtomicBool::new(false);\n\n#[inline]\nunsafe fn read_u8(addr: u64) -> u8 {\n    // SAFETY: Caller verified non-null ACPI/DTB table bounds within identity/mapped RAM.\n    unsafe { core::ptr::read_volatile(addr as *const u8) }\n}\n\n#[inline]\nunsafe fn read_u16_unaligned(addr: u64) -> u16 {\n    // SAFETY: Caller verified readable table bytes within ACPI/DTB structure bounds.\n    unsafe { core::ptr::read_unaligned(addr as *const u16) }\n}\n\n#[inline]\nunsafe fn read_u32_unaligned(addr: u64) -> u32 {\n    // SAFETY: Caller verified readable table bytes within ACPI/DTB structure bounds.\n    unsafe { core::ptr::read_unaligned(addr as *const u32) }\n}\n\n#[inline]\nunsafe fn read_u64_unaligned(addr: u64) -> u64 {\n    // SAFETY: Caller verified readable table bytes within ACPI/DTB structure bounds.\n    unsafe { core::ptr::read_unaligned(addr as *const u64) }\n}\n\n#[inline]\nfn is_supported_gas_space(space_id: u8) -> bool {\n    space_id == GAS_SPACE_SYSTEM_MEMORY\n        || space_id == GAS_SPACE_SYSTEM_IO\n        || space_id == GAS_SPACE_PCI_CONFIG\n}\n\n#[inline]\nunsafe fn read_gas(base: u64) -> GasRegister {\n    // SAFETY: Caller verified 12-byte ACPI GAS structure lies within table bounds.\n    unsafe {\n        GasRegister {\n            space_id: read_u8(base),\n            bit_width: read_u8(base + 1),\n            bit_offset: read_u8(base + 2),\n            access_size: read_u8(base + 3),\n            address: read_u64_unaligned(base + 4),\n        }\n    }\n}\n\nfn verify_checksum(base: u64, len: usize) -> bool {\n    if base == 0 || len == 0 || len > 0x0040_0000 {\n        return false;\n    }\n    let mut sum = 0u8;\n    let mut i = 0usize;\n    while i < len {\n        // SAFETY: Caller validated table length and base address.\n        sum = sum.wrapping_add(unsafe { read_u8(base + i as u64) });\n        i += 1;\n    }\n    sum == 0\n}\n\nfn parse_aml_slp_object(aml_base: u64, aml_len: usize, tag: &[u8; 4]) -> Option<(u16, u16)> {\n    if aml_base == 0 || aml_len < 12 {\n        return None;\n    }\n    let limit = aml_len.saturating_sub(8);\n    let mut i = 0usize;\n    while i < limit {\n        // SAFETY: `i + 4 <= aml_len`.\n        let b0 = unsafe { read_u8(aml_base + i as u64) };\n        let b1 = unsafe { read_u8(aml_base + i as u64 + 1) };\n        let b2 = unsafe { read_u8(aml_base + i as u64 + 2) };\n        let b3 = unsafe { read_u8(aml_base + i as u64 + 3) };\n        if [b0, b1, b2, b3] == *tag {\n            let mut pos = i + 4;\n            if pos + 4 <= aml_len && unsafe { read_u8(aml_base + pos as u64) } == 0x12 {\n                pos += 1;\n                let lead = unsafe { read_u8(aml_base + pos as u64) };\n                let pkg_len_bytes = if (lead & 0xC0) == 0 {\n                    1usize\n                } else {\n                    ((lead >> 6) as usize) + 1\n                };\n                pos += pkg_len_bytes;\n                if pos + 2 <= aml_len {\n                    let num_elems = unsafe { read_u8(aml_base + pos as u64) };\n                    pos += 1;\n                    if num_elems >= 2 {\n                        let (typa, step1) = decode_aml_int(aml_base, aml_len, pos)?;\n                        pos += step1;\n                        let (typb, _) = decode_aml_int(aml_base, aml_len, pos)?;\n                        return Some((typa, typb));\n                    }\n                }\n            }\n        }\n        i += 1;\n    }\n    None\n}\n\nfn decode_aml_int(base: u64, len: usize, pos: usize) -> Option<(u16, usize)> {\n    if pos >= len {\n        return None;\n    }\n    // SAFETY: `pos < len` bounds checked above.\n    let op = unsafe { read_u8(base + pos as u64) };\n    match op {\n        0x00 => Some((0, 1)),\n        0x01 => Some((1, 1)),\n        0x0A => {\n            if pos + 1 >= len {\n                return None;\n            }\n            // SAFETY: `pos + 1 < len`.\n            let v = unsafe { read_u8(base + pos as u64 + 1) } as u16;\n            Some((v & 0x07, 2))\n        }\n        0x0B => {\n            if pos + 2 >= len {\n                return None;\n            }\n            // SAFETY: `pos + 2 < len`.\n            let v = unsafe { read_u16_unaligned(base + pos as u64 + 1) };\n            Some((v & 0x07, 3))\n        }\n        v if v < 0x10 => Some((v as u16, 1)),\n        _ => None,\n    }\n}\n\nfn inspect_acpi_sdt(tbl: u64, fadt_out: &mut u64, ecam_out: &mut u64) {\n    if tbl == 0 {\n        return;\n    }\n    // SAFETY: Caller read table physical pointer from checksummed XSDT/RSDT.\n    let sig = unsafe { read_u32_unaligned(tbl) };\n    if *fadt_out == 0 && sig == u32::from_le_bytes(*b"FACP") {\n        *fadt_out = tbl;\n    } else if *ecam_out == 0 && sig == u32::from_le_bytes(*b"MCFG") {\n        let len = unsafe { read_u32_unaligned(tbl + 4) } as usize;\n        if len >= 60 && len <= 0x10000 && verify_checksum(tbl, len) {\n            let base = unsafe { read_u64_unaligned(tbl + 44) };\n            if base != 0 {\n                *ecam_out = base;\n            }\n        }\n    }\n}\n\npub fn discover_acpi_power_plan(rsdp_phys: u64) -> AcpiPowerPlan {\n    let mut plan = AcpiPowerPlan::empty();\n    if rsdp_phys == 0 {\n        return plan;\n    }\n\n    // Verify "RSD PTR " signature (8 bytes).\n    let sig_lo = unsafe { read_u32_unaligned(rsdp_phys) };\n    let sig_hi = unsafe { read_u32_unaligned(rsdp_phys + 4) };\n    if sig_lo != u32::from_le_bytes(*b"RSD ") || sig_hi != u32::from_le_bytes(*b"PTR ") {\n        return plan;\n    }\n    if !verify_checksum(rsdp_phys, 20) {\n        return plan;\n    }\n\n    let rev = unsafe { read_u8(rsdp_phys + 15) };\n    let rsdt_addr = unsafe { read_u32_unaligned(rsdp_phys + 16) } as u64;\n    let xsdt_addr = if rev >= 2 {\n        let rsdp_len = unsafe { read_u32_unaligned(rsdp_phys + 20) } as usize;\n        if rsdp_len >= 36 && rsdp_len <= 128 && verify_checksum(rsdp_phys, rsdp_len) {\n            unsafe { read_u64_unaligned(rsdp_phys + 24) }\n        } else {\n            0\n        }\n    } else {\n        0\n    };\n\n    let mut fadt_phys = 0u64;\n    let mut ecam_base = 0u64;\n    if xsdt_addr != 0 {\n        let hdr_sig = unsafe { read_u32_unaligned(xsdt_addr) };\n        let hdr_len = unsafe { read_u32_unaligned(xsdt_addr + 4) } as usize;\n        if hdr_sig == u32::from_le_bytes(*b"XSDT")\n            && hdr_len >= 36\n            && hdr_len <= 0x10000\n            && verify_checksum(xsdt_addr, hdr_len)\n        {\n            let count = (hdr_len - 36) / 8;\n            let mut i = 0usize;\n            while i < count {\n                let tbl = unsafe { read_u64_unaligned(xsdt_addr + 36 + (i as u64) * 8) };\n                inspect_acpi_sdt(tbl, &mut fadt_phys, &mut ecam_base);\n                i += 1;\n            }\n        }\n    }\n\n    if (fadt_phys == 0 || ecam_base == 0) && rsdt_addr != 0 {\n        let hdr_sig = unsafe { read_u32_unaligned(rsdt_addr) };\n        let hdr_len = unsafe { read_u32_unaligned(rsdt_addr + 4) } as usize;\n        if hdr_sig == u32::from_le_bytes(*b"RSDT")\n            && hdr_len >= 36\n            && hdr_len <= 0x10000\n            && verify_checksum(rsdt_addr, hdr_len)\n        {\n            let count = (hdr_len - 36) / 4;\n            let mut i = 0usize;\n            while i < count {\n                let tbl = unsafe { read_u32_unaligned(rsdt_addr + 36 + (i as u64) * 4) } as u64;\n                inspect_acpi_sdt(tbl, &mut fadt_phys, &mut ecam_base);\n                i += 1;\n            }\n        }\n    }\n\n    plan.ecam_base = ecam_base;\n    if fadt_phys == 0 {\n        return plan;\n    }\n\n    let fadt_len = unsafe { read_u32_unaligned(fadt_phys + 4) } as usize;\n    if fadt_len < 116 || fadt_len > 0x10000 || !verify_checksum(fadt_phys, fadt_len) {\n        return plan;\n    }\n\n    plan.valid = true;\n\n    // PM1a_CNT_BLK / PM1b_CNT_BLK (prefer ACPI 2.0+ GAS descriptors when valid).\n    let legacy_pm1a = unsafe { read_u32_unaligned(fadt_phys + 64) } as u64;\n    let legacy_pm1b = unsafe { read_u32_unaligned(fadt_phys + 68) } as u64;\n    plan.pm1a_cnt = GasRegister::from_legacy_io(legacy_pm1a, 16);\n    plan.pm1b_cnt = GasRegister::from_legacy_io(legacy_pm1b, 16);\n\n    if fadt_len >= 184 {\n        let x_pm1a = unsafe { read_gas(fadt_phys + 172) };\n        if x_pm1a.is_valid() && is_supported_gas_space(x_pm1a.space_id) {\n            plan.pm1a_cnt = x_pm1a;\n        }\n    }\n    if fadt_len >= 196 {\n        let x_pm1b = unsafe { read_gas(fadt_phys + 184) };\n        if x_pm1b.is_valid() && is_supported_gas_space(x_pm1b.space_id) {\n            plan.pm1b_cnt = x_pm1b;\n        }\n    }\n\n    // RESET_REG GAS (offset 116) & RESET_VALUE (offset 128) gated by FADT flag bit 10 (offset 112).\n    let fadt_flags = unsafe { read_u32_unaligned(fadt_phys + 112) };\n    if (fadt_flags & (1 << 10)) != 0 && fadt_len >= 129 {\n        let r_gas = unsafe { read_gas(fadt_phys + 116) };\n        let r_val = unsafe { read_u8(fadt_phys + 128) };\n        if r_gas.is_valid() && is_supported_gas_space(r_gas.space_id) {\n            plan.reset_valid = true;\n            plan.reset_reg = r_gas;\n            plan.reset_value = r_val;\n        }\n    }\n\n    // ACPI 5.1+ FADT ARM_BOOT_ARCH (offset 129, u16):\n    // bit 0 = PSCI_COMPLIANT (0x0001), bit 1 = PSCI_USE_HVC (0x0002).\n    if fadt_len >= 131 {\n        plan.arm_boot_arch = unsafe { read_u16_unaligned(fadt_phys + 129) };\n        plan.arm_boot_arch_valid = true;\n    }\n\n    // DSDT AML table (prefer X_DSDT at offset 140 if present).\n    let dsdt_phys = if fadt_len >= 148 {\n        let x_dsdt = unsafe { read_u64_unaligned(fadt_phys + 140) };\n        if x_dsdt != 0 {\n            x_dsdt\n        } else {\n            unsafe { read_u32_unaligned(fadt_phys + 40) } as u64\n        }\n    } else {\n        unsafe { read_u32_unaligned(fadt_phys + 40) } as u64\n    };\n\n    if dsdt_phys != 0 && unsafe { read_u32_unaligned(dsdt_phys) } == u32::from_le_bytes(*b"DSDT") {\n        let dsdt_len = unsafe { read_u32_unaligned(dsdt_phys + 4) } as usize;\n        if dsdt_len > 36 && dsdt_len <= 0x0040_0000 && verify_checksum(dsdt_phys, dsdt_len) {\n            let aml_base = dsdt_phys + 36;\n            let aml_len = dsdt_len - 36;\n            if let Some((a, b)) = parse_aml_slp_object(aml_base, aml_len, b"_S5_") {\n                plan.s5_valid = true;\n                plan.slp_typa_s5 = a;\n                plan.slp_typb_s5 = b;\n            }\n            if let Some((a, b)) = parse_aml_slp_object(aml_base, aml_len, b"_S3_") {\n                plan.s3_valid = true;\n                plan.slp_typa_s3 = a;\n                plan.slp_typb_s3 = b;\n            }\n        }\n    }\n\n    plan\n}\n\nfn select_psci_conduit_from_acpi(plan: &AcpiPowerPlan) -> Option<u8> {\n    if plan.valid && plan.arm_boot_arch_valid {\n        if (plan.arm_boot_arch & ARM_BOOT_ARCH_PSCI_USE_HVC) != 0 {\n            return Some(PSCI_CONDUIT_HVC);\n        }\n        return Some(PSCI_CONDUIT_SMC);\n    }\n    None\n}\n\npub fn discover_psci_conduit(rsdp_or_dtb_phys: u64) -> u8 {\n    if rsdp_or_dtb_phys == 0 {\n        return PSCI_CONDUIT_SMC;\n    }\n    // 1. Prefer ACPI FADT ARM_BOOT_ARCH (PSCI_USE_HVC bit) when an ACPI RSDP is supplied.\n    let acpi_plan = discover_acpi_power_plan(rsdp_or_dtb_phys);\n    if let Some(conduit) = select_psci_conduit_from_acpi(&acpi_plan) {\n        return conduit;\n    }\n    // 2. Otherwise inspect Flattened Device Tree magic 0xD00DFEED for PSCI method ("smc" vs "hvc").\n    let be_magic = u32::from_be(unsafe { read_u32_unaligned(rsdp_or_dtb_phys) });\n    if be_magic != 0xD00D_FEED {\n        return PSCI_CONDUIT_SMC;\n    }\n    let total_size = u32::from_be(unsafe { read_u32_unaligned(rsdp_or_dtb_phys + 4) }) as usize;\n    if total_size < 40 || total_size > 0x0040_0000 {\n        return PSCI_CONDUIT_SMC;\n    }\n    let off_dt_struct = u32::from_be(unsafe { read_u32_unaligned(rsdp_or_dtb_phys + 8) }) as usize;\n    let size_dt_struct = u32::from_be(unsafe { read_u32_unaligned(rsdp_or_dtb_phys + 36) }) as usize;\n    if off_dt_struct.saturating_add(size_dt_struct) > total_size {\n        return PSCI_CONDUIT_SMC;\n    }\n    let start = rsdp_or_dtb_phys + off_dt_struct as u64;\n    let end_off = size_dt_struct.saturating_sub(4);\n    let mut found_psci = false;\n    let mut i = 0usize;\n    while i < end_off {\n        let w = unsafe { read_u32_unaligned(start + i as u64) };\n        if w == u32::from_le_bytes(*b"psci") {\n            found_psci = true;\n        }\n        if found_psci {\n            let b0 = unsafe { read_u8(start + i as u64) };\n            let b1 = unsafe { read_u8(start + i as u64 + 1) };\n            let b2 = unsafe { read_u8(start + i as u64 + 2) };\n            let b3 = unsafe { read_u8(start + i as u64 + 3) };\n            if [b0, b1, b2, b3] == *b"smc\\0" {\n                return PSCI_CONDUIT_SMC;\n            }\n            if [b0, b1, b2, b3] == *b"hvc\\0" {\n                return PSCI_CONDUIT_HVC;\n            }\n        }\n        i += 1;\n    }\n    PSCI_CONDUIT_SMC\n}\n\nfn spin_briefly() {\n    let mut i = 0u32;\n    while i < 4096 {\n        core::hint::spin_loop();\n        i += 1;\n    }\n}\n\nfn try_acpi_gas_transition(action: PowerAction, plan: &AcpiPowerPlan) -> bool {\n    if !plan.valid {\n        return false;\n    }\n    let ecam = plan.ecam_base;\n    match action {\n        PowerAction::PowerOff => {\n            if !plan.s5_valid || !plan.pm1a_cnt.is_valid() {\n                return false;\n            }\n            let val_a = (((plan.slp_typa_s5 & 0x07) << 10) | (1u16 << 13)) as u64;\n            let ok_a = platform_conduit::write_gas_register(&plan.pm1a_cnt, val_a, 2, ecam);\n            if plan.pm1b_cnt.is_valid() {\n                let val_b = (((plan.slp_typb_s5 & 0x07) << 10) | (1u16 << 13)) as u64;\n                let _ = platform_conduit::write_gas_register(&plan.pm1b_cnt, val_b, 2, ecam);\n            }\n            if ok_a {\n                spin_briefly();\n            }\n            ok_a\n        }\n        PowerAction::Sleep => {\n            if !plan.s3_valid || !plan.pm1a_cnt.is_valid() {\n                return false;\n            }\n            let val_a = (((plan.slp_typa_s3 & 0x07) << 10) | (1u16 << 13)) as u64;\n            let ok_a = platform_conduit::write_gas_register(&plan.pm1a_cnt, val_a, 2, ecam);\n            if plan.pm1b_cnt.is_valid() {\n                let val_b = (((plan.slp_typb_s3 & 0x07) << 10) | (1u16 << 13)) as u64;\n                let _ = platform_conduit::write_gas_register(&plan.pm1b_cnt, val_b, 2, ecam);\n            }\n            if ok_a {\n                platform_conduit::cpu_wait_low_power(false);\n                return true;\n            }\n            false\n        }\n        PowerAction::Restart => {\n            if !plan.reset_valid || !plan.reset_reg.is_valid() {\n                return false;\n            }\n            let ok = platform_conduit::write_gas_register(\n                &plan.reset_reg,\n                plan.reset_value as u64,\n                1,\n                ecam,\n            );\n            if ok {\n                spin_briefly();\n            }\n            ok\n        }\n    }\n}\n\nfn execute_platform_power_transition(\n    action: PowerAction,\n    st: &PowerDriverState,\n    uefi_reset_override: u64,\n) -> i32 {\n    // Prepare CPU caches and memory barriers cleanly before entering firmware/hardware.\n    platform_conduit::cpu_prepare_power_transition();\n\n    // 1. Primary Universal Path: UEFI Runtime Services `ResetSystem`.\n    if platform_conduit::try_uefi_reset(action, uefi_reset_override) {\n        return AbiStatus::Ok as i32;\n    }\n\n    // 2. Secondary Universal Path: Data-Driven ACPI Generic Address Structure (GAS).\n    let acpi_dispatched = try_acpi_gas_transition(action, &st.acpi);\n    if action == PowerAction::Sleep && acpi_dispatched {\n        return AbiStatus::Ok as i32;\n    }\n\n    // 3. Architecture Firmware Conduit Fallback (PSCI SMC/HVC, SBI SRST, legacy x86).\n    platform_conduit::execute_fallback_conduit(action, st.psci_conduit);\n    AbiStatus::Ok as i32\n}\n\npub fn init_platform_power(rsdp_or_dtb_phys: u64, ops: &mut PowerDeviceOps) {\n    // SAFETY: Single coordinator initializes `POWER_STATE` and populates `PowerDeviceOps`.\n    let st = unsafe { &mut *POWER_STATE.0.get() };\n    let mut ready_flags = POWER_FLAG_FALLBACK_READY;\n\n    if platform_conduit::has_uefi_reset_system(ops._reserved[0]) {\n        ready_flags |= POWER_FLAG_UEFI_READY;\n    }\n\n    if rsdp_or_dtb_phys != 0 {\n        st.rsdp_or_dtb_phys = rsdp_or_dtb_phys;\n        st.acpi = discover_acpi_power_plan(rsdp_or_dtb_phys);\n        if st.acpi.ecam_base != 0 {\n            platform_conduit::register_ecam_base(st.acpi.ecam_base);\n        }\n\n        ops.acpi_rsdp_phys = rsdp_or_dtb_phys;\n        if st.acpi.valid {\n            ops.pm1a_cnt_blk = st.acpi.pm1a_cnt.address;\n            ops.pm1b_cnt_blk = st.acpi.pm1b_cnt.address;\n            ops.reset_reg_addr = st.acpi.reset_reg.address;\n            ops.slp_typ_s5 = st.acpi.slp_typa_s5;\n            ops.slp_typ_s3 = st.acpi.slp_typa_s3;\n            ops.slp_typ_valid = ((st.acpi.s5_valid as u8) & 1)\n                | (((st.acpi.s3_valid as u8) & 1) << 1)\n                | (((st.acpi.reset_valid as u8) & 1) << 2);\n            ops.reset_addr_space = st.acpi.reset_reg.space_id;\n            ops.reset_value = st.acpi.reset_value;\n            ready_flags |= POWER_FLAG_ACPI_READY;\n        }\n\n        #[cfg(target_arch = "aarch64")]\n        {\n            st.psci_conduit = select_psci_conduit_from_acpi(&st.acpi)\n                .unwrap_or_else(|| discover_psci_conduit(rsdp_or_dtb_phys));\n            ops.psci_conduit = st.psci_conduit;\n            ready_flags |= POWER_FLAG_PSCI_READY;\n        }\n        #[cfg(target_arch = "riscv64")]\n        {\n            ops.psci_conduit = 3; // SBI SRST\n        }\n        #[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]\n        {\n            ops.psci_conduit = 0;\n        }\n    }\n\n    ops.flags = ready_flags;\n    ops.abi_version = ABANTO_ABI_VERSION;\n    ops.struct_size = core::mem::size_of::<PowerDeviceOps>() as u32;\n    ops.supported_actions = PowerActionFlags::ALL;\n    POWER_OPS_READY.store(true, Ordering::Release);\n}\n\npub fn execute_power_action(\n    action: PowerAction,\n    rsdp_or_dtb_phys: u64,\n    flags: u32,\n    notify_all_drivers: fn(u32, u32) -> u32,\n    ops: &mut PowerDeviceOps,\n) -> i32 {\n    let target_state = action.target_state() as u32;\n\n    if rsdp_or_dtb_phys != 0 {\n        init_platform_power(rsdp_or_dtb_phys, ops);\n    }\n\n    let notified = notify_all_drivers(action as u32, target_state);\n    core::sync::atomic::fence(Ordering::SeqCst);\n\n    // SAFETY: Unified power transition serialized by coordinator.\n    let st = unsafe { &mut *POWER_STATE.0.get() };\n    st.last_action = action as u32;\n    st.current_state = target_state;\n    st.drivers_notified = notified;\n    POWER_TRANSITION_COUNT.fetch_add(1, Ordering::AcqRel);\n\n    if (flags & POWER_FLAG_PREPARE_ONLY) != 0 {\n        return AbiStatus::Ok as i32;\n    }\n\n    execute_platform_power_transition(action, st, ops._reserved[0])\n}\n\n#[no_mangle]\npub extern "C" fn power_driver_on_state_change(\n    _ctx: *mut c_void,\n    _driver_id: u32,\n    action: u32,\n    target_state: u32,\n) -> i32 {\n    // SAFETY: Power subsystem records target state and issues full memory fence.\n    let st = unsafe { &mut *POWER_STATE.0.get() };\n    st.last_action = action;\n    st.current_state = target_state;\n    core::sync::atomic::fence(Ordering::SeqCst);\n    AbiStatus::Ok as i32\n}\n',
+)
+
+reg(
+    'crates/abanto-drivers/src/platform_conduit.rs',
+    r"""
+//! Isolated Platform Firmware & Hardware Conduit Layer (`#![no_std]`).
+//!
+//! All architecture-specific instructions are confined to this single module so
+//! driver logic (`power.rs`, `lib.rs`, device drivers) contains zero fragile
+//! inline assembly or compiler-dependent assembler extensions:
+//!   1. Primary universal path: UEFI Runtime Services `ResetSystem` and
+//!      data-driven ACPI Generic Address Structure (GAS) writes supporting
+//!      System Memory (MMIO), System I/O, and PCI Config Space (via ECAM).
+//!   2. AArch64 PSCI fallback: encodes the secure monitor call as raw opcode
+//!      `.inst 0xd4000003` alongside `hvc #0` (zero compiler-specific target
+//!      extension directives).
+//!   3. RISC-V SBI fallback: standard SBI SRST (`eid = 0x53525354`, `fid = 0`).
+//!   4. x86_64 legacy/hypervisor fallback: only used when UEFI and ACPI GAS
+//!      are absent or do not complete the transition.
+
+use abanto_abi::PowerAction;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+/// ACPI Generic Address Structure (GAS) Address Space IDs.
+pub const GAS_SPACE_SYSTEM_MEMORY: u8 = 0;
+pub const GAS_SPACE_SYSTEM_IO: u8 = 1;
+pub const GAS_SPACE_PCI_CONFIG: u8 = 2;
+
+/// UEFI Runtime Services `EFI_RESET_TYPE` values.
+pub const EFI_RESET_COLD: u32 = 0;
+pub const EFI_RESET_SHUTDOWN: u32 = 2;
+
+/// Dynamic ARM PSCI conduit selectors.
+pub const PSCI_CONDUIT_HVC: u8 = 1;
+pub const PSCI_CONDUIT_SMC: u8 = 2;
+
+/// C-ABI signature matching UEFI `EFI_RUNTIME_SERVICES.ResetSystem`.
+pub type UefiResetSystemFn =
+    extern "C" fn(reset_type: u32, reset_status: usize, data_size: usize, reset_data: *const u8);
+
+/// Strictly-typed ACPI Generic Address Structure (GAS) descriptor.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GasRegister {
+    pub space_id: u8,
+    pub bit_width: u8,
+    pub bit_offset: u8,
+    pub access_size: u8,
+    pub address: u64,
+}
+
+impl GasRegister {
+    pub const fn empty() -> Self {
+        Self {
+            space_id: GAS_SPACE_SYSTEM_IO,
+            bit_width: 0,
+            bit_offset: 0,
+            access_size: 0,
+            address: 0,
+        }
+    }
+
+    pub const fn from_legacy_io(port: u64, bit_width: u8) -> Self {
+        Self {
+            space_id: GAS_SPACE_SYSTEM_IO,
+            bit_width,
+            bit_offset: 0,
+            access_size: 0,
+            address: port,
+        }
+    }
+
+    pub const fn is_valid(&self) -> bool {
+        self.address != 0
+    }
+
+    /// Resolves ACPI access width in bytes (1, 2, 4, or 8).
+    pub fn effective_width_bytes(&self, default_bytes: u8) -> u8 {
+        match self.access_size {
+            1 => 1,
+            2 => 2,
+            3 => 4,
+            4 => 8,
+            _ => {
+                if self.bit_width == 0 {
+                    default_bytes
+                } else if self.bit_width <= 8 {
+                    1
+                } else if self.bit_width <= 16 {
+                    2
+                } else if self.bit_width <= 32 {
+                    4
+                } else {
+                    8
+                }
+            }
+        }
+    }
+}
+
+static UEFI_RESET_SYSTEM_ADDR: AtomicU64 = AtomicU64::new(0);
+static PCI_ECAM_BASE: AtomicU64 = AtomicU64::new(0);
+
+/// Registers the firmware-provided UEFI Runtime Services `ResetSystem` pointer.
+pub fn register_uefi_reset_system(fn_addr: u64) {
+    UEFI_RESET_SYSTEM_ADDR.store(fn_addr, Ordering::Release);
+}
+
+/// Returns true if a UEFI Runtime Services `ResetSystem` callback is available.
+pub fn has_uefi_reset_system(override_addr: u64) -> bool {
+    override_addr != 0 || UEFI_RESET_SYSTEM_ADDR.load(Ordering::Acquire) != 0
+}
+
+/// Registers the dynamically discovered PCIe ECAM base (from ACPI MCFG or hardware profile).
+pub fn register_ecam_base(ecam_base: u64) {
+    if ecam_base != 0 {
+        PCI_ECAM_BASE.store(ecam_base, Ordering::Release);
+    }
+}
+
+/// Returns the currently registered PCIe ECAM base address, or 0 if unavailable.
+pub fn current_ecam_base() -> u64 {
+    PCI_ECAM_BASE.load(Ordering::Acquire)
+}
+
+/// Attempts power transition via UEFI Runtime Services `ResetSystem`.
+/// Returns `false` for `Sleep` (no UEFI reset type) or if firmware is unavailable/returns.
+pub fn try_uefi_reset(action: PowerAction, override_fn_addr: u64) -> bool {
+    let reset_type = match action {
+        PowerAction::Restart => EFI_RESET_COLD,
+        PowerAction::PowerOff => EFI_RESET_SHUTDOWN,
+        PowerAction::Sleep => return false,
+    };
+    let fn_addr = if override_fn_addr != 0 {
+        override_fn_addr
+    } else {
+        UEFI_RESET_SYSTEM_ADDR.load(Ordering::Acquire)
+    };
+    if fn_addr == 0 {
+        return false;
+    }
+    // SAFETY: Caller or bootloader registered a valid C-ABI UEFI `ResetSystem` function pointer.
+    let reset_fn: UefiResetSystemFn = unsafe { core::mem::transmute(fn_addr as usize) };
+    reset_fn(reset_type, 0, 0, core::ptr::null());
+    false
+}
+
+/// Resolves an ACPI 6.4 PCI Configuration Space GAS address via ECAM without hardcoded ports.
+/// Bits 47:32 = device, bits 31:16 = function, bits 15:0 = register offset (segment 0, bus 0).
+fn resolve_pci_ecam_addr(gas_addr: u64, ecam_base_hint: u64) -> Option<u64> {
+    let ecam = if ecam_base_hint != 0 {
+        ecam_base_hint
+    } else {
+        current_ecam_base()
+    };
+    if ecam == 0 {
+        return None;
+    }
+    let dev = (gas_addr >> 32) & 0x1F;
+    let func = (gas_addr >> 16) & 0x07;
+    let offset = gas_addr & 0x0FFF;
+    let addr = ecam
+        .checked_add(dev << 15)?
+        .checked_add(func << 12)?
+        .checked_add(offset)?;
+    Some(addr)
+}
+
+/// Writes a value to an ACPI Generic Address Structure (System Memory, System I/O, or PCI Config).
+/// Returns `true` if the address space was supported and the write was dispatched.
+pub fn write_gas_register(reg: &GasRegister, raw_value: u64, default_width: u8, ecam_hint: u64) -> bool {
+    if !reg.is_valid() {
+        return false;
+    }
+    let width = reg.effective_width_bytes(default_width);
+    let value = if reg.bit_offset < 64 {
+        raw_value << (reg.bit_offset as u32)
+    } else {
+        raw_value
+    };
+    match reg.space_id {
+        GAS_SPACE_SYSTEM_MEMORY => {
+            // SAFETY: Caller validated ACPI GAS MMIO address from checksummed FADT.
+            unsafe {
+                match width {
+                    1 => core::ptr::write_volatile(reg.address as *mut u8, value as u8),
+                    2 => core::ptr::write_volatile(reg.address as *mut u16, value as u16),
+                    4 => core::ptr::write_volatile(reg.address as *mut u32, value as u32),
+                    _ => core::ptr::write_volatile(reg.address as *mut u64, value),
+                }
+            }
+            true
+        }
+        GAS_SPACE_SYSTEM_IO => write_system_io(reg.address as u16, width, value),
+        GAS_SPACE_PCI_CONFIG => {
+            let Some(ecam_addr) = resolve_pci_ecam_addr(reg.address, ecam_hint) else {
+                return false;
+            };
+            // SAFETY: ECAM address computed from verified ACPI MCFG / hardware profile base.
+            unsafe {
+                match width {
+                    1 => core::ptr::write_volatile(ecam_addr as *mut u8, value as u8),
+                    2 => core::ptr::write_volatile(ecam_addr as *mut u16, value as u16),
+                    _ => core::ptr::write_volatile(ecam_addr as *mut u32, value as u32),
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn x86_outb(port: u16, val: u8) {
+    // SAFETY: Caller requested validated System I/O port write on x86_64.
+    unsafe {
+        core::arch::asm!(
+            "out dx, al",
+            in("dx") port,
+            in("al") val,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn x86_outw(port: u16, val: u16) {
+    // SAFETY: Caller requested validated System I/O port write on x86_64.
+    unsafe {
+        core::arch::asm!(
+            "out dx, ax",
+            in("dx") port,
+            in("ax") val,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn x86_outd(port: u16, val: u32) {
+    // SAFETY: Caller requested validated System I/O port write on x86_64.
+    unsafe {
+        core::arch::asm!(
+            "out dx, eax",
+            in("dx") port,
+            in("eax") val,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn x86_inb(port: u16) -> u8 {
+    let val: u8;
+    // SAFETY: Caller probes system controller port status cleanly on x86_64.
+    unsafe {
+        core::arch::asm!(
+            "in al, dx",
+            in("dx") port,
+            out("al") val,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    val
+}
+
+#[cfg(target_arch = "x86_64")]
+fn write_system_io(port: u16, width: u8, value: u64) -> bool {
+    // SAFETY: Dynamic ACPI GAS System I/O dispatch on x86_64.
+    unsafe {
+        match width {
+            1 => x86_outb(port, value as u8),
+            2 => x86_outw(port, value as u16),
+            _ => x86_outd(port, value as u32),
+        }
+    }
+    true
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn write_system_io(_port: u16, _width: u8, _value: u64) -> bool {
+    false
+}
+
+/// Architecture cache/barrier preparation executed before any firmware power transition.
+pub fn cpu_prepare_power_transition() {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: All drivers already flushed DMA/caches via `on_power_state_change`.
+        unsafe { core::arch::asm!("wbinvd", options(nomem, nostack, preserves_flags)) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: ARMv8 Data & Instruction Synchronization Barriers before firmware transition.
+        unsafe { core::arch::asm!("dsb sy; isb", options(nomem, nostack, preserves_flags)) };
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        // SAFETY: Full RISC-V memory/MMIO fence before SBI SRST transition.
+        unsafe { core::arch::asm!("fence iorw, iorw", options(nomem, nostack, preserves_flags)) };
+    }
+}
+
+/// Places the calling CPU into a low-power wait state.
+pub fn cpu_wait_low_power(disable_irq: bool) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: Halting x86_64 CPU after power transition request.
+        unsafe {
+            if disable_irq {
+                core::arch::asm!("cli; hlt", options(nomem, nostack, preserves_flags));
+            } else {
+                core::arch::asm!("hlt", options(nomem, nostack, preserves_flags));
+            }
+        }
+    }
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+    {
+        let _ = disable_irq;
+        // SAFETY: Entering low-power wait-for-interrupt state.
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack, preserves_flags)) };
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")))]
+    {
+        let _ = disable_irq;
+    }
+}
+
+/// AArch64 PSCI secure monitor call encoded directly as raw opcode `.inst 0xd4000003`
+/// so future LLVM/Rust updates never depend on assembler target-extension directives.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn psci_call_smc_raw(fn_id: u64, arg0: u64, arg1: u64, arg2: u64) -> i64 {
+    let mut r0 = fn_id;
+    // SAFETY: ARMv8-A `SMC #0` encoding (`0xD400_0003`) per SMCCC for PSCI v0.2+.
+    unsafe {
+        core::arch::asm!(
+            ".inst 0xd4000003",
+            inout("x0") r0,
+            in("x1") arg0,
+            in("x2") arg1,
+            in("x3") arg2,
+            options(nomem, nostack),
+        );
+    }
+    r0 as i64
+}
+
+/// AArch64 PSCI HVC conduit for hypervisors / QEMU virtual machines.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn psci_call_hvc_raw(fn_id: u64, arg0: u64, arg1: u64, arg2: u64) -> i64 {
+    let mut r0 = fn_id;
+    // SAFETY: ARMv8-A `HVC #0` per SMCCC for PSCI v0.2+ under hypervisors.
+    unsafe {
+        core::arch::asm!(
+            "hvc #0",
+            inout("x0") r0,
+            in("x1") arg0,
+            in("x2") arg1,
+            in("x3") arg2,
+            options(nomem, nostack),
+        );
+    }
+    r0 as i64
+}
+
+/// Executes the architecture-specific firmware fallback when UEFI `ResetSystem`
+/// and ACPI GAS are unavailable or return without completing the transition.
+pub fn execute_fallback_conduit(action: PowerAction, psci_conduit: u8) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let _ = psci_conduit;
+        match action {
+            PowerAction::PowerOff => {
+                // Virtual/legacy last-resort shutdown ports (QEMU Q35/PIIX4, Bochs, VirtualBox).
+                // SAFETY: Last-resort shutdown after UEFI ResetSystem and ACPI GAS fallback.
+                unsafe {
+                    x86_outw(0x0604, 0x2000);
+                    x86_outw(0xB004, 0x2000);
+                    x86_outw(0x4004, 0x3400);
+                }
+                cpu_wait_low_power(true);
+            }
+            PowerAction::Sleep => {
+                cpu_wait_low_power(false);
+            }
+            PowerAction::Restart => {
+                // SAFETY: Interrupts disabled before legacy PCI/i8042 reset sequence.
+                unsafe {
+                    core::arch::asm!("cli", options(nomem, nostack, preserves_flags));
+                    x86_outb(0x0CF9, 0x02);
+                    x86_outb(0x0CF9, 0x06);
+                }
+                let mut spins = 0u32;
+                while spins < 4096 {
+                    // SAFETY: Polling i8042 status port input-buffer-full bit 1.
+                    if (unsafe { x86_inb(0x0064) } & 0x02) == 0 {
+                        break;
+                    }
+                    spins += 1;
+                }
+                // SAFETY: Standard i8042 System Reset command `0xFE`.
+                unsafe { x86_outb(0x0064, 0xFE) };
+                cpu_wait_low_power(true);
+            }
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        const PSCI_SYSTEM_OFF: u64 = 0x8400_0008;
+        const PSCI_SYSTEM_RESET: u64 = 0x8400_0009;
+        const PSCI_SYSTEM_SUSPEND: u64 = 0xC400_000E;
+
+        let fn_id = match action {
+            PowerAction::PowerOff => PSCI_SYSTEM_OFF,
+            PowerAction::Restart => PSCI_SYSTEM_RESET,
+            PowerAction::Sleep => PSCI_SYSTEM_SUSPEND,
+        };
+        let try_hvc_first = psci_conduit == PSCI_CONDUIT_HVC;
+        // SAFETY: Dispatch selected PSCI conduit (`HVC #0` or raw-encoded `SMC #0`).
+        let rc = unsafe {
+            if try_hvc_first {
+                psci_call_hvc_raw(fn_id, 0, 0, 0)
+            } else {
+                psci_call_smc_raw(fn_id, 0, 0, 0)
+            }
+        };
+        let needs_alt = match action {
+            PowerAction::Sleep => rc < 0,
+            PowerAction::PowerOff | PowerAction::Restart => true,
+        };
+        if needs_alt {
+            // SAFETY: Automatic alternate PSCI conduit fallback (`SMC <-> HVC`).
+            let _ = unsafe {
+                if try_hvc_first {
+                    psci_call_smc_raw(fn_id, 0, 0, 0)
+                } else {
+                    psci_call_hvc_raw(fn_id, 0, 0, 0)
+                }
+            };
+        }
+        cpu_wait_low_power(true);
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    {
+        let _ = psci_conduit;
+        const SBI_SRST_EID: u64 = 0x5352_5354;
+        const SBI_SRST_FID_SYSTEM_RESET: u64 = 0;
+        let reset_type: u64 = match action {
+            PowerAction::PowerOff | PowerAction::Sleep => 0, // SHUTDOWN
+            PowerAction::Restart => 1,                       // COLD_REBOOT
+        };
+        // SAFETY: Standard RISC-V SBI SRST extension (`eid = 0x53525354`, `fid = 0`).
+        unsafe {
+            core::arch::asm!(
+                "ecall",
+                in("a7") SBI_SRST_EID,
+                in("a6") SBI_SRST_FID_SYSTEM_RESET,
+                in("a0") reset_type,
+                in("a1") 0u64,
+                options(nomem, nostack),
+            );
+        }
+        cpu_wait_low_power(true);
+    }
+
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")))]
+    {
+        let _ = (action, psci_conduit);
+    }
+}
+""",
 )
 
 reg(
