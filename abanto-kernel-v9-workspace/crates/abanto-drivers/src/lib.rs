@@ -102,16 +102,16 @@ pub extern "C" fn abanto_drivers_abi_entry(req_ptr: *mut DriverAbiRequest) -> i3
         if !req.hid_ring.is_null() {
             // SAFETY: Ring-0 passed a valid initialized `SpscRing<IpcMessage, 64>`.
             let ring = unsafe { &*req.hid_ring };
-            let _ = ring.push(IpcMessage {
-                src_pid: 2,
-                dst_pid: 3,
-                opcode: HID_OP_HOTPLUG,
-                cap_slot: req.hotplug.token.slot_id,
-                arg0: req.hotplug.port_id as u64,
-                arg1: req.hotplug.generation as u64,
-                payload_crc: req.hotplug.token.nonce,
-                _pad: 0,
-            });
+            let mut msg = IpcMessage::empty();
+            msg.src_pid = 2;
+            msg.dst_pid = 3;
+            msg.opcode = HID_OP_HOTPLUG;
+            msg.cap_slot = req.hotplug.token.slot_id;
+            msg.arg0 = req.hotplug.port_id as u64;
+            msg.arg1 = req.hotplug.generation as u64;
+            msg.payload_crc = req.hotplug.token.nonce;
+            msg.token = req.hotplug.token;
+            let _ = ring.push(msg);
             req.bound_count = req.bound_count.saturating_add(1);
         }
         req.result = rc;

@@ -2,6 +2,8 @@
 //! PLIC and CLINT MMIO bases are discovered dynamically from the firmware DTB.
 
 use super::{mmio_write32, ArchBackend, PteFlags};
+use abanto_abi::{BootHandoff, SavedHardwareProfile};
+use core::cell::UnsafeCell;
 
 pub struct RiscV64Backend;
 
@@ -15,6 +17,62 @@ const PTE_X: u64 = 1 << 3;
 const PTE_U: u64 = 1 << 4;
 const PTE_A: u64 = 1 << 6;
 const PTE_D: u64 = 1 << 7;
+
+#[repr(C, align(4096))]
+struct Sv39Table {
+    entries: [u64; 512],
+}
+
+struct SyncSv39(UnsafeCell<Sv39Table>);
+unsafe impl Sync for SyncSv39 {}
+
+static SV39_ROOT: SyncSv39 = SyncSv39(UnsafeCell::new(Sv39Table { entries: [0; 512] }));
+
+#[cfg(target_arch = "riscv64")]
+core::arch::global_asm!(
+    ".balign 4",
+    ".global abanto_riscv_stvec",
+    "abanto_riscv_stvec:",
+    "sret",
+);
+
+#[cfg(target_arch = "riscv64")]
+extern "C" {
+    static abanto_riscv_stvec: u8;
+}
+
+/// Installs Supervisor trap vector (`stvec`) and Sv39 identity page table (`satp`).
+pub fn init_mmu_and_traps(handoff: &BootHandoff, _profile: &SavedHardwareProfile) -> u32 {
+    #[cfg(target_arch = "riscv64")]
+    unsafe {
+        let stvec_addr = ((&abanto_riscv_stvec as *const u8) as u64) & !0x3;
+        core::arch::asm!("csrw stvec, {}", in(reg) stvec_addr, options(nostack));
+
+        let root = &mut *SV39_ROOT.0.get();
+        let mut i = 0usize;
+        while i < 64 {
+            let ppn = ((i as u64) << 18) << 10;
+            root.entries[i] = ppn | PTE_V | PTE_R | PTE_W | PTE_X | PTE_A | PTE_D;
+            i += 1;
+        }
+        if handoff.hhdm_offset == 0 {
+            let root_phys = root as *const Sv39Table as u64;
+            let satp_val = (8u64 << 60) | (root_phys >> 12);
+            core::arch::asm!(
+                "csrw satp, {}",
+                "sfence.vma zero, zero",
+                in(reg) satp_val,
+                options(nostack),
+            );
+        }
+        return 64 * 512;
+    }
+    #[cfg(not(target_arch = "riscv64"))]
+    {
+        let _ = handoff;
+        0
+    }
+}
 
 impl ArchBackend for RiscV64Backend {
     fn init_interrupt_controller(&self, plic_base: u64) {

@@ -32,7 +32,13 @@ const EFI_LOADER_CODE: u32 = 1;
 const EFI_LOADER_DATA: u32 = 2;
 const EFI_BOOT_SERVICES_CODE: u32 = 3;
 const EFI_BOOT_SERVICES_DATA: u32 = 4;
+const EFI_RUNTIME_SERVICES_CODE: u32 = 5;
+const EFI_RUNTIME_SERVICES_DATA: u32 = 6;
 const EFI_CONVENTIONAL_MEMORY: u32 = 7;
+const EFI_ACPI_RECLAIM_MEMORY: u32 = 9;
+const EFI_ACPI_MEMORY_NVS: u32 = 10;
+const EFI_MEMORY_MAPPED_IO: u32 = 11;
+const EFI_MEMORY_MAPPED_IO_PORT_SPACE: u32 = 12;
 const EFI_FILE_MODE_READ: u64 = 0x0000_0000_0000_0001;
 const EFI_FILE_MODE_WRITE: u64 = 0x0000_0000_0000_0002;
 const EFI_FILE_MODE_CREATE: u64 = 0x8000_0000_0000_0000;
@@ -309,23 +315,7 @@ struct StaticCell<T>(UnsafeCell<T>);
 unsafe impl<T> Sync for StaticCell<T> {}
 
 static SYNTH_CTX: StaticCell<SynthRuntimeCtx> = StaticCell(UnsafeCell::new(SynthRuntimeCtx {
-    handoff: BootHandoff {
-        isa: IsaKind::Unknown,
-        serial_addr_space: 0,
-        kaslr_active: 0,
-        _pad: [0; 5],
-        hhdm_offset: 0,
-        rsdp_phys: 0,
-        dtb_phys: 0,
-        serial_base: 0,
-        fb: FbInfo::empty(),
-        region_count: 0,
-        regions: [MemRegion::empty(); 16],
-        module_count: 0,
-        modules: [BootModule::empty(); MAX_BOOT_MODULES],
-        boot_profile_phys: 0,
-        boot_profile_len: 0,
-    },
+    handoff: BootHandoff::empty(),
     profile: SavedHardwareProfile::empty(),
     os_entry_addr: 0,
     drv_entry_addr: 0,
@@ -349,7 +339,7 @@ static SYNTH_CTX: StaticCell<SynthRuntimeCtx> = StaticCell(UnsafeCell::new(Synth
     synthesized_bytes: 0,
     steps_executed: 0,
     gui_rc: 0,
-    _pad1: 0,
+    gui_frame_seq: 0,
 }));
 
 static NATIVE_CACHE_HDR: StaticCell<NativeCacheHeader> = StaticCell(UnsafeCell::new(NativeCacheHeader {
@@ -366,11 +356,107 @@ static GUI_EVENT_RING: SpscRing<IpcMessage, 64> = SpscRing::new();
 static MMAP_BUF: StaticCell<[u8; 65536]> = StaticCell(UnsafeCell::new([0u8; 65536]));
 static STORAGE_CAP: StaticCell<CapabilityToken> = StaticCell(UnsafeCell::new(CapabilityToken::empty()));
 
-// Zero-heap MMU page-isolation descriptor table & SMP per-core runqueues
-const MAX_MMU_DESCS: usize = 64;
-static MMU_ISOLATION_PTE_TABLE: StaticCell<[u64; MAX_MMU_DESCS]> = StaticCell(UnsafeCell::new([0u64; MAX_MMU_DESCS]));
+// Zero-heap hardware MMU tables (4KB-aligned) + SMP per-core runqueues + CPU trap tables
 const MAX_SMP_CORES: usize = 16;
 static SMP_RUNQUEUE_LOAD: StaticCell<[u32; MAX_SMP_CORES]> = StaticCell(UnsafeCell::new([0u32; MAX_SMP_CORES]));
+
+#[repr(C, align(4096))]
+struct PtPage([u64; 512]);
+const ZERO_PT: PtPage = PtPage([0; 512]);
+
+#[cfg(target_arch = "x86_64")]
+static X86_PML4: StaticCell<PtPage> = StaticCell(UnsafeCell::new(ZERO_PT));
+#[cfg(target_arch = "x86_64")]
+static X86_PDPT: StaticCell<PtPage> = StaticCell(UnsafeCell::new(ZERO_PT));
+#[cfg(target_arch = "x86_64")]
+static X86_PD_LOW: StaticCell<[PtPage; 4]> = StaticCell(UnsafeCell::new([ZERO_PT; 4]));
+#[cfg(target_arch = "x86_64")]
+static X86_PD_HIGH: StaticCell<[PtPage; 8]> = StaticCell(UnsafeCell::new([ZERO_PT; 8]));
+#[cfg(target_arch = "x86_64")]
+static X86_PD_HIGH_GB: StaticCell<[u16; 8]> = StaticCell(UnsafeCell::new([0xFFFF; 8]));
+
+#[cfg(target_arch = "x86_64")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct X86IdtEntry {
+    offset_lo: u16,
+    selector: u16,
+    ist: u8,
+    type_attr: u8,
+    offset_mid: u16,
+    offset_hi: u32,
+    zero: u32,
+}
+
+#[cfg(target_arch = "x86_64")]
+#[repr(C, packed)]
+struct X86Idtr {
+    limit: u16,
+    base: u64,
+}
+
+#[cfg(target_arch = "x86_64")]
+static X86_IDT: StaticCell<[X86IdtEntry; 256]> = StaticCell(UnsafeCell::new([X86IdtEntry {
+    offset_lo: 0,
+    selector: 0,
+    ist: 0,
+    type_attr: 0,
+    offset_mid: 0,
+    offset_hi: 0,
+    zero: 0,
+}; 256]));
+
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    ".global ak_loader_x86_isr_noerr",
+    "ak_loader_x86_isr_noerr:",
+    "iretq",
+    ".global ak_loader_x86_isr_err",
+    "ak_loader_x86_isr_err:",
+    "add rsp, 8",
+    "iretq",
+);
+
+#[cfg(target_arch = "x86_64")]
+extern "C" {
+    fn ak_loader_x86_isr_noerr();
+    fn ak_loader_x86_isr_err();
+}
+
+#[cfg(target_arch = "aarch64")]
+static AA64_L1_TABLE: StaticCell<PtPage> = StaticCell(UnsafeCell::new(ZERO_PT));
+
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    ".balign 2048",
+    ".global ak_loader_aa64_vbar",
+    "ak_loader_aa64_vbar:",
+    ".rept 16",
+    "eret",
+    ".balign 128",
+    ".endr",
+);
+
+#[cfg(target_arch = "aarch64")]
+extern "C" {
+    static ak_loader_aa64_vbar: u8;
+}
+
+#[cfg(target_arch = "riscv64")]
+static RV64_SV39_ROOT: StaticCell<PtPage> = StaticCell(UnsafeCell::new(ZERO_PT));
+
+#[cfg(target_arch = "riscv64")]
+core::arch::global_asm!(
+    ".balign 4",
+    ".global ak_loader_rv64_stvec",
+    "ak_loader_rv64_stvec:",
+    "sret",
+);
+
+#[cfg(target_arch = "riscv64")]
+extern "C" {
+    static ak_loader_rv64_stvec: u8;
+}
 
 // ---------------------------------------------------------------------------
 // Cross-Module Driver Block Bridge (OS -> Bootloader -> abanto-drivers.adm)
@@ -435,6 +521,156 @@ fn op_scan_check_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
 }
 
 #[cfg(target_arch = "x86_64")]
+fn is_uc_2m_range(addr: u64, ctx: &SynthRuntimeCtx) -> bool {
+    let p_end = addr.saturating_add(0x20_0000);
+    let overlaps = |base: u64, size: u64| -> bool {
+        if base == 0 {
+            return false;
+        }
+        let end = base.saturating_add(size.max(0x1000));
+        addr < end && base < p_end
+    };
+    if overlaps(ctx.handoff.fb.phys_addr, ctx.handoff.fb.size_bytes)
+        || overlaps(ctx.profile.intc_base, 0x1000)
+        || overlaps(ctx.profile.timer_base, 0x1000)
+        || overlaps(ctx.profile.ecam_base, 0x10_0000)
+    {
+        return true;
+    }
+    let mut s = 0usize;
+    while s < ctx.profile.segment_count as usize && s < abanto_abi::MAX_PCIE_SEGMENTS {
+        let seg = ctx.profile.segments[s];
+        if seg.active != 0 {
+            let sz = (seg.end_bus.saturating_sub(seg.start_bus) as u64 + 1) << 20;
+            if overlaps(seg.ecam_base, sz) {
+                return true;
+            }
+        }
+        s += 1;
+    }
+    let mut r = 0usize;
+    while r < ctx.handoff.region_count && r < ctx.handoff.regions.len() {
+        let reg = ctx.handoff.regions[r];
+        if reg.kind == 2 && overlaps(reg.base, reg.length) {
+            return true;
+        }
+        r += 1;
+    }
+    let ncnt = (ctx.profile.node_count as usize).min(abanto_abi::MAX_HARDWARE_NODES);
+    let mut n = 0usize;
+    while n < ncnt {
+        let mut b = 0usize;
+        while b < (ctx.profile.nodes[n].bar_count as usize).min(abanto_abi::MAX_MMIO_BARS) {
+            let bar = ctx.profile.nodes[n].bars[b];
+            if bar.active != 0 && overlaps(bar.phys_addr, bar.size) {
+                return true;
+            }
+            b += 1;
+        }
+        n += 1;
+    }
+    let dcnt = (ctx.handoff.device_count as usize).min(abanto_abi::MAX_UNIVERSAL_DEVICES);
+    let mut d = 0usize;
+    while d < dcnt {
+        let udev = &ctx.handoff.devices[d];
+        let bcnt = (udev.bar_count as usize).min(abanto_abi::MAX_MMIO_BARS);
+        let mut b = 0usize;
+        while b < bcnt {
+            let bar = udev.bars[b];
+            if bar.active != 0 && bar.is_io == 0 && overlaps(bar.phys_addr, bar.size) {
+                return true;
+            }
+            b += 1;
+        }
+        d += 1;
+    }
+    false
+}
+
+#[cfg(target_arch = "x86_64")]
+fn ensure_x86_pd_for_gb(
+    gb_slot: usize,
+    pdpt: &mut PtPage,
+    pd_low: &mut [PtPage; 4],
+    pd_high: &mut [PtPage; 8],
+    pd_high_gb: &mut [u16; 8],
+) -> Option<&'static mut PtPage> {
+    if gb_slot < 4 {
+        let ptr = (&mut pd_low[gb_slot]) as *mut PtPage;
+        pdpt.0[gb_slot] = (ptr as u64) | 0x03;
+        return Some(unsafe { &mut *ptr });
+    }
+    let mut h = 0usize;
+    while h < 8 {
+        if pd_high_gb[h] == gb_slot as u16 {
+            let ptr = (&mut pd_high[h]) as *mut PtPage;
+            return Some(unsafe { &mut *ptr });
+        }
+        if pd_high_gb[h] == 0xFFFF {
+            pd_high_gb[h] = gb_slot as u16;
+            let ptr = (&mut pd_high[h]) as *mut PtPage;
+            pdpt.0[gb_slot] = (ptr as u64) | 0x03;
+            return Some(unsafe { &mut *ptr });
+        }
+        h += 1;
+    }
+    None
+}
+
+#[cfg(target_arch = "x86_64")]
+fn map_x86_high_2m(
+    base: u64,
+    size: u64,
+    uc: bool,
+    pdpt: &mut PtPage,
+    pd_low: &mut [PtPage; 4],
+    pd_high: &mut [PtPage; 8],
+    pd_high_gb: &mut [u16; 8],
+) -> u32 {
+    if base == 0 || size == 0 {
+        return 0;
+    }
+    let flags = if uc { 0x9B | (1u64 << 63) } else { 0x83 }; // P|RW|PS (+PWT|PCD|NX if UC)
+    let start = base & !0x1F_FFFF;
+    let end = base.saturating_add(size.max(0x1000)).saturating_add(0x1F_FFFF) & !0x1F_FFFF;
+    let mut cur = start;
+    let mut pages = 0u32;
+    while cur < end && cur < (512u64 << 30) {
+        let gb_slot = (cur >> 30) as usize;
+        if gb_slot >= 4 {
+            let pd_idx = ((cur >> 21) & 0x1FF) as usize;
+            if let Some(pd) = ensure_x86_pd_for_gb(gb_slot, pdpt, pd_low, pd_high, pd_high_gb) {
+                pd.0[pd_idx] = cur | flags;
+                pages = pages.saturating_add(512);
+            }
+        }
+        cur = cur.saturating_add(0x20_0000);
+    }
+    pages
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn x86_rdmsr(msr: u32) -> u64 {
+    let lo: u32;
+    let hi: u32;
+    unsafe {
+        core::arch::asm!("rdmsr", in("ecx") msr, out("eax") lo, out("edx") hi, options(nomem, nostack, preserves_flags));
+    }
+    ((hi as u64) << 32) | (lo as u64)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn x86_wrmsr(msr: u32, val: u64) {
+    let lo = (val & 0xFFFF_FFFF) as u32;
+    let hi = (val >> 32) as u32;
+    unsafe {
+        core::arch::asm!("wrmsr", in("ecx") msr, in("eax") lo, in("edx") hi, options(nomem, nostack, preserves_flags));
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
 extern "efiapi" fn op_init_mmu(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
     op_init_mmu_impl(ctx_ptr)
 }
@@ -445,39 +681,213 @@ extern "C" fn op_init_mmu(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
 fn op_init_mmu_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
     let ctx = unsafe { &mut *ctx_ptr };
     ctx.steps_executed = ctx.steps_executed.saturating_add(1);
-    let table = unsafe { &mut *MMU_ISOLATION_PTE_TABLE.0.get() };
     let mut mapped: u32 = 0;
-    let mut idx = 0usize;
 
-    // Synthesize Ring-0 / Ring-3 RAM descriptors from UEFI firmware memory map
-    let mut r = 0usize;
-    while r < ctx.handoff.region_count && r < ctx.handoff.regions.len() && idx < MAX_MMU_DESCS {
-        let reg = ctx.handoff.regions[r];
-        let pages = ((reg.length / 4096) as u32).max(1);
-        mapped = mapped.saturating_add(pages);
-        table[idx] = (reg.base & !0xFFF) | 0x3; // Present + Writable Ring-0/3 isolation tag
-        idx += 1;
-        r += 1;
-    }
-    // Map discovered MMIO BARs strictly as Uncacheable Device regions
-    let ncnt = (ctx.profile.node_count as usize).min(abanto_abi::MAX_HARDWARE_NODES);
-    let mut n = 0usize;
-    while n < ncnt && idx < MAX_MMU_DESCS {
-        let bar = ctx.profile.nodes[n].bars[0];
-        if bar.active != 0 && bar.phys_addr != 0 {
-            let uc_bits = match ctx.profile.isa {
-                IsaKind::X86_64 => 0x1B | (1u64 << 63), // P|RW|PWT|PCD|NX
-                IsaKind::AArch64 => 0x407,               // AF|Device-nGnRnE|VALID
-                IsaKind::RiscV64 => 0x0C7,               // D|A|W|R|V
-                IsaKind::Unknown => 0x1B,
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        // 1. Load 256-entry IDT using dynamic active CS selector + iretq stubs.
+        let cs: u16;
+        core::arch::asm!("mov {0:x}, cs", out(reg) cs, options(nomem, nostack));
+        let idt = &mut *X86_IDT.0.get();
+        let noerr = ak_loader_x86_isr_noerr as usize as u64;
+        let err = ak_loader_x86_isr_err as usize as u64;
+        let mut vec = 0usize;
+        while vec < 256 {
+            let has_err = matches!(vec, 8 | 10 | 11 | 12 | 13 | 14 | 17 | 21 | 29 | 30);
+            let h = if has_err { err } else { noerr };
+            idt[vec] = X86IdtEntry {
+                offset_lo: (h & 0xFFFF) as u16,
+                selector: cs,
+                ist: 0,
+                type_attr: 0x8E,
+                offset_mid: ((h >> 16) & 0xFFFF) as u16,
+                offset_hi: (h >> 32) as u32,
+                zero: 0,
             };
-            table[idx] = (bar.phys_addr & !0xFFF) | uc_bits;
-            mapped = mapped.saturating_add(((bar.size.max(4096)) / 4096) as u32);
-            idx += 1;
+            vec += 1;
         }
-        n += 1;
+        let idtr = X86Idtr {
+            limit: (core::mem::size_of::<[X86IdtEntry; 256]>() - 1) as u16,
+            base: idt.as_ptr() as u64,
+        };
+        core::arch::asm!("lidt [{}]", in(reg) &idtr, options(nostack));
+
+        // 2. Build 4KB-aligned identity page tables covering 0..4 GiB + >4 GiB RAM/MMIO.
+        let pml4 = &mut *X86_PML4.0.get();
+        let pdpt = &mut *X86_PDPT.0.get();
+        let pd_low = &mut *X86_PD_LOW.0.get();
+        let pd_high = &mut *X86_PD_HIGH.0.get();
+        let pd_high_gb = &mut *X86_PD_HIGH_GB.0.get();
+        *pml4 = ZERO_PT;
+        *pdpt = ZERO_PT;
+        *pd_high_gb = [0xFFFF; 8];
+        pml4.0[0] = (pdpt as *const PtPage as u64) | 0x03;
+
+        let mut gb = 0usize;
+        while gb < 4 {
+            pdpt.0[gb] = (&pd_low[gb] as *const PtPage as u64) | 0x03;
+            let mut j = 0usize;
+            while j < 512 {
+                let paddr = ((gb as u64) << 30) | ((j as u64) << 21);
+                let flags = if is_uc_2m_range(paddr, ctx) {
+                    0x9B | (1u64 << 63) // P|RW|PWT|PCD|PS|NX
+                } else {
+                    0x83 // P|RW|PS
+                };
+                pd_low[gb].0[j] = paddr | flags;
+                mapped = mapped.saturating_add(512);
+                j += 1;
+            }
+            gb += 1;
+        }
+
+        let mut r = 0usize;
+        while r < ctx.handoff.region_count && r < ctx.handoff.regions.len() {
+            let reg = ctx.handoff.regions[r];
+            mapped = mapped.saturating_add(map_x86_high_2m(
+                reg.base,
+                reg.length,
+                reg.kind == 2,
+                pdpt,
+                pd_low,
+                pd_high,
+                pd_high_gb,
+            ));
+            r += 1;
+        }
+        mapped = mapped.saturating_add(map_x86_high_2m(
+            ctx.handoff.fb.phys_addr,
+            ctx.handoff.fb.size_bytes.max(0x20_0000),
+            true,
+            pdpt,
+            pd_low,
+            pd_high,
+            pd_high_gb,
+        ));
+        let mut s = 0usize;
+        while s < ctx.profile.segment_count as usize && s < abanto_abi::MAX_PCIE_SEGMENTS {
+            let seg = ctx.profile.segments[s];
+            if seg.active != 0 {
+                let sz = (seg.end_bus.saturating_sub(seg.start_bus) as u64 + 1) << 20;
+                mapped = mapped.saturating_add(map_x86_high_2m(
+                    seg.ecam_base,
+                    sz,
+                    true,
+                    pdpt,
+                    pd_low,
+                    pd_high,
+                    pd_high_gb,
+                ));
+            }
+            s += 1;
+        }
+        let ncnt = (ctx.profile.node_count as usize).min(abanto_abi::MAX_HARDWARE_NODES);
+        let mut n = 0usize;
+        while n < ncnt {
+            let mut b = 0usize;
+            while b < (ctx.profile.nodes[n].bar_count as usize).min(abanto_abi::MAX_MMIO_BARS) {
+                let bar = ctx.profile.nodes[n].bars[b];
+                if bar.active != 0 {
+                    mapped = mapped.saturating_add(map_x86_high_2m(
+                        bar.phys_addr,
+                        bar.size,
+                        true,
+                        pdpt,
+                        pd_low,
+                        pd_high,
+                        pd_high_gb,
+                    ));
+                }
+                b += 1;
+            }
+            n += 1;
+        }
+        let dcnt = (ctx.handoff.device_count as usize).min(abanto_abi::MAX_UNIVERSAL_DEVICES);
+        let mut d = 0usize;
+        while d < dcnt {
+            let udev = &ctx.handoff.devices[d];
+            let bcnt = (udev.bar_count as usize).min(abanto_abi::MAX_MMIO_BARS);
+            let mut b = 0usize;
+            while b < bcnt {
+                let bar = udev.bars[b];
+                if bar.active != 0 && bar.is_io == 0 {
+                    mapped = mapped.saturating_add(map_x86_high_2m(
+                        bar.phys_addr,
+                        bar.size,
+                        true,
+                        pdpt,
+                        pd_low,
+                        pd_high,
+                        pd_high_gb,
+                    ));
+                }
+                b += 1;
+            }
+            d += 1;
+        }
+        core::arch::asm!("mov cr3, {}", in(reg) (pml4 as *const PtPage as u64), options(nostack));
     }
-    ctx.mmu_mapped_pages = mapped;
+
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let cur_el: u64;
+        core::arch::asm!("mrs {}, CurrentEL", out(reg) cur_el, options(nomem, nostack));
+        let el = (cur_el >> 2) & 0x3;
+        let vbar = (&ak_loader_aa64_vbar as *const u8) as u64;
+        if el == 2 {
+            core::arch::asm!("msr vbar_el2, {}", "isb", in(reg) vbar, options(nostack));
+            mapped = 64 * 512;
+        } else if el == 1 {
+            core::arch::asm!("msr vbar_el1, {}", "isb", in(reg) vbar, options(nostack));
+            let l1 = &mut *AA64_L1_TABLE.0.get();
+            let mut gb = 0usize;
+            while gb < 64 {
+                let phys = (gb as u64) << 30;
+                let fb = ctx.handoff.fb.phys_addr;
+                let is_dev = fb >= phys && fb < phys.saturating_add(1u64 << 30);
+                let attr = if is_dev {
+                    0x01 | (1 << 10) | (1 << 2) | (1u64 << 54) | (1u64 << 53)
+                } else {
+                    0x01 | (1 << 10) | (0b11 << 8)
+                };
+                l1.0[gb] = phys | attr;
+                gb += 1;
+            }
+            let mair: u64 = 0x00FF;
+            let tcr: u64 = (16u64 << 0) | (0b01 << 8) | (0b01 << 10) | (0b11 << 12) | (0b101u64 << 32);
+            core::arch::asm!(
+                "msr mair_el1, {mair}",
+                "msr tcr_el1, {tcr}",
+                "msr ttbr0_el1, {ttbr}",
+                "dsb ish",
+                "tlbi vmalle1",
+                "isb",
+                mair = in(reg) mair,
+                tcr = in(reg) tcr,
+                ttbr = in(reg) (l1 as *const PtPage as u64),
+                options(nostack),
+            );
+            mapped = 64 * 512;
+        }
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    unsafe {
+        let stvec_addr = ((&ak_loader_rv64_stvec as *const u8) as u64) & !0x3;
+        core::arch::asm!("csrw stvec, {}", in(reg) stvec_addr, options(nostack));
+        let root = &mut *RV64_SV39_ROOT.0.get();
+        let mut i = 0usize;
+        while i < 64 {
+            let ppn = ((i as u64) << 18) << 10;
+            root.0[i] = ppn | 0xCF; // V|R|W|X|A|D
+            i += 1;
+        }
+        let satp_val = (8u64 << 60) | ((root as *const PtPage as u64) >> 12);
+        core::arch::asm!("csrw satp, {}", "sfence.vma zero, zero", in(reg) satp_val, options(nostack));
+        mapped = 64 * 512;
+    }
+
+    ctx.mmu_mapped_pages = mapped.max(1);
     if ctx.handoff.region_count > 0 {
         ctx.mmu_ready = 1;
         0
@@ -502,9 +912,14 @@ fn op_init_intc_timer_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
 
     match ctx.profile.isa {
         IsaKind::X86_64 => {
-            if intc != 0 {
-                // Enable Local APIC Spurious Vector Register dynamically from MADT
-                unsafe {
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                // Check IA32_APIC_BASE MSR (0x1B) bit 10 (x2APIC): never access MMIO LAPIC if set!
+                let apic_msr = x86_rdmsr(0x1B);
+                if (apic_msr & (1 << 10)) != 0 {
+                    let svr = x86_rdmsr(0x80F) as u32;
+                    x86_wrmsr(0x80F, (svr | (1 << 8) | 0xFF) as u64);
+                } else if intc != 0 {
                     let cur = read_volatile((intc + 0x00F0) as *const u32);
                     write_volatile((intc + 0x00F0) as *mut u32, cur | (1 << 8) | 0xFF);
                 }
@@ -873,7 +1288,7 @@ fn op_handoff_gui_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
 
     let handshake = GuiAbiHandshake {
         abi_version: GUI_ABI_VERSION,
-        _pad: 0,
+        frame_seq: ctx.gui_frame_seq,
         surface: GuiSurfaceGrant {
             cap: fb_cap,
             fb: ctx.handoff.fb,
@@ -886,6 +1301,27 @@ fn op_handoff_gui_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
     let rc = entry(&handshake);
     ctx.gui_rc = rc;
     rc
+}
+
+#[cfg(target_arch = "x86_64")]
+extern "efiapi" fn op_enter_idle_tick(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
+    op_enter_idle_tick_impl(ctx_ptr)
+}
+#[cfg(not(target_arch = "x86_64"))]
+extern "C" fn op_enter_idle_tick(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
+    op_enter_idle_tick_impl(ctx_ptr)
+}
+fn op_enter_idle_tick_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
+    let ctx = unsafe { &mut *ctx_ptr };
+    let _ = op_hotplug_daemon_impl(ctx_ptr);
+    ctx.gui_frame_seq = ctx.gui_frame_seq.wrapping_add(1).max(1);
+    let _ = op_handoff_gui_impl(ctx_ptr);
+    let mut spin = 0u32;
+    while spin < 256 {
+        core::hint::spin_loop();
+        spin += 1;
+    }
+    0
 }
 
 // ---------------------------------------------------------------------------
@@ -1157,19 +1593,19 @@ fn preload_fat_module(
     entry_addr
 }
 
-fn push_region_merged(bh: &mut BootHandoff, base: u64, length: u64) {
+fn push_region_merged(bh: &mut BootHandoff, base: u64, length: u64, kind: u32) {
     if length == 0 {
         return;
     }
     if bh.region_count > 0 {
         let last = &mut bh.regions[bh.region_count - 1];
-        if last.base.saturating_add(last.length) == base {
+        if last.kind == kind && last.base.saturating_add(last.length) == base {
             last.length = last.length.saturating_add(length);
             return;
         }
     }
     if bh.region_count < bh.regions.len() {
-        bh.regions[bh.region_count] = MemRegion { base, length, kind: 1, _pad: 0 };
+        bh.regions[bh.region_count] = MemRegion { base, length, kind, _pad: 0 };
         bh.region_count += 1;
     }
 }
@@ -1189,11 +1625,20 @@ fn capture_mmap(bs: *mut EfiBootServices, bh: &mut BootHandoff) -> Option<usize>
     let mut off = 0usize;
     while off + desc_size <= map_size {
         let desc: EfiMemoryDescriptor = unsafe { read_unaligned(buf.add(off).cast::<EfiMemoryDescriptor>()) };
-        if desc.ty == EFI_CONVENTIONAL_MEMORY
-            || desc.ty == EFI_BOOT_SERVICES_CODE
-            || desc.ty == EFI_BOOT_SERVICES_DATA
-        {
-            push_region_merged(bh, desc.physical_start, desc.number_of_pages.saturating_mul(4096));
+        let len = desc.number_of_pages.saturating_mul(4096);
+        let kind = match desc.ty {
+            EFI_CONVENTIONAL_MEMORY | EFI_BOOT_SERVICES_CODE | EFI_BOOT_SERVICES_DATA => 1,
+            EFI_LOADER_CODE
+            | EFI_LOADER_DATA
+            | EFI_RUNTIME_SERVICES_CODE
+            | EFI_RUNTIME_SERVICES_DATA
+            | EFI_ACPI_RECLAIM_MEMORY
+            | EFI_ACPI_MEMORY_NVS => 3,
+            EFI_MEMORY_MAPPED_IO | EFI_MEMORY_MAPPED_IO_PORT_SPACE => 2,
+            _ => 0,
+        };
+        if kind != 0 {
+            push_region_merged(bh, desc.physical_start, len, kind);
         }
         off += desc_size;
     }
@@ -1368,6 +1813,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
         emit_serial: op_emit_serial,
         handoff_os: op_handoff_os,
         handoff_gui: op_handoff_gui,
+        enter_idle_tick: op_enter_idle_tick,
     };
 
     let Some(synth_len) = synth::synthesize_from_ir(

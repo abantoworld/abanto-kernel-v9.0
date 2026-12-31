@@ -48,13 +48,20 @@ impl WindowSurface {
 }
 
 struct CompositorState {
+    initialized: u8,
     width: u32,
     height: u32,
     cursor_x: i32,
     cursor_y: i32,
+    last_drawn_cx: i32,
+    last_drawn_cy: i32,
+    cursor_saved_valid: u8,
+    cursor_saved: [u32; 144],
     hid_count: u32,
     hotplug_count: u32,
     last_key: u8,
+    typed_len: usize,
+    typed_buf: [u8; 44],
     windows: [WindowSurface; MAX_WINDOWS],
 }
 
@@ -64,23 +71,40 @@ struct SyncCompositor(UnsafeCell<CompositorState>);
 unsafe impl Sync for SyncCompositor {}
 
 static COMP: SyncCompositor = SyncCompositor(UnsafeCell::new(CompositorState {
+    initialized: 0,
     width: 0,
     height: 0,
     cursor_x: 420,
     cursor_y: 260,
+    last_drawn_cx: 420,
+    last_drawn_cy: 260,
+    cursor_saved_valid: 0,
+    cursor_saved: [0; 144],
     hid_count: 0,
     hotplug_count: 0,
     last_key: b'_',
+    typed_len: 0,
+    typed_buf: [0; 44],
     windows: [WindowSurface::empty(); MAX_WINDOWS],
 }));
+
+pub fn is_initialized() -> bool {
+    // SAFETY: Single compositor thread.
+    let st = unsafe { &*COMP.0.get() };
+    st.initialized != 0
+}
 
 pub fn init(fb: &FbInfo) {
     // SAFETY: Single compositor thread.
     let st = unsafe { &mut *COMP.0.get() };
+    st.initialized = 1;
     st.width = fb.width;
     st.height = fb.height;
     st.cursor_x = (fb.width / 2) as i32;
     st.cursor_y = (fb.height / 2) as i32;
+    st.last_drawn_cx = st.cursor_x;
+    st.last_drawn_cy = st.cursor_y;
+    st.cursor_saved_valid = 0;
 
     let pad: u32 = if fb.width >= 960 { 20 } else { 10 };
     let top_y: u32 = 38;
@@ -131,24 +155,69 @@ pub fn init(fb: &FbInfo) {
 }
 
 /// Drains HID pointer, keyboard, and hot-plug events from Ring-0 `SpscRing`.
-pub fn process_hid_ring(ring: &SpscRing<IpcMessage, 64>) {
+/// Returns `true` if visible state changed and a dirty redraw is required.
+pub fn process_hid_ring(ring: &SpscRing<IpcMessage, 64>) -> bool {
     // SAFETY: Single compositor thread.
     let st = unsafe { &mut *COMP.0.get() };
+    let mut dirty = false;
     while let Some(msg) = ring.pop() {
         st.hid_count = st.hid_count.saturating_add(1);
         if msg.opcode == HID_OP_MOUSE {
-            let nx = (msg.arg0 as i32).clamp(12, st.width.saturating_sub(16) as i32);
-            let ny = (msg.arg1 as i32).clamp(32, st.height.saturating_sub(36) as i32);
-            st.cursor_x = nx;
-            st.cursor_y = ny;
+            let max_x = st.width.saturating_sub(14) as i32;
+            let max_y = st.height.saturating_sub(16) as i32;
+            if (msg.payload[0] & (1u64 << 40)) != 0 {
+                let dx = ((msg.payload[0] & 0xFFFF) as u16) as i16 as i32;
+                let dy = (((msg.payload[0] >> 16) & 0xFFFF) as u16) as i16 as i32;
+                st.cursor_x = st.cursor_x.saturating_add(dx).clamp(4, max_x.max(4));
+                st.cursor_y = st.cursor_y.saturating_add(dy).clamp(4, max_y.max(4));
+            } else {
+                let nx = (msg.arg0 as i32).clamp(4, max_x.max(4));
+                let ny = (msg.arg1 as i32).clamp(4, max_y.max(4));
+                st.cursor_x = nx;
+                st.cursor_y = ny;
+            }
+            dirty = true;
         } else if msg.opcode == HID_OP_KEY {
             let ch = (msg.arg0 & 0x7F) as u8;
-            if (0x20..=0x7E).contains(&ch) {
+            if ch == 0x08 || ch == 0x7F {
+                if st.typed_len > 0 {
+                    st.typed_len -= 1;
+                }
+                dirty = true;
+            } else if ch == b'\r' || ch == b'\n' {
+                st.typed_len = 0;
+                st.last_key = b'>';
+                dirty = true;
+            } else if (0x20..=0x7E).contains(&ch) {
                 st.last_key = ch;
+                if st.typed_len >= st.typed_buf.len() {
+                    st.typed_len = 0;
+                }
+                st.typed_buf[st.typed_len] = ch;
+                st.typed_len += 1;
+                dirty = true;
             }
         } else if msg.opcode == HID_OP_HOTPLUG {
             st.hotplug_count = st.hotplug_count.saturating_add(1);
+            dirty = true;
         }
+    }
+    dirty
+}
+
+#[inline]
+fn get_pixel(fb: &FbInfo, x: i32, y: i32) -> u32 {
+    if x < 0 || y < 0 || (x as u32) >= fb.width || (y as u32) >= fb.height {
+        return COL_BG;
+    }
+    let idx = (y as usize) * (fb.stride_pixels as usize) + (x as usize);
+    let max_px = (fb.size_bytes / 4) as usize;
+    if idx < max_px {
+        let base = fb.phys_addr as *const u32;
+        // SAFETY: Bounded strictly by `max_px` derived from `fb.size_bytes`.
+        unsafe { core::ptr::read_volatile(base.add(idx)) }
+    } else {
+        COL_BG
     }
 }
 
@@ -482,8 +551,51 @@ fn draw_terminal_window(
 
     if y + 16 < win.y + win.h as i32 {
         n = 0;
-        push_bytes(&mut line, &mut n, b"abanto@ak9:/system$ ls -l");
+        push_bytes(&mut line, &mut n, b"abanto@ak9:/system$ ");
+        if st.typed_len > 0 {
+            push_bytes(&mut line, &mut n, &st.typed_buf[..st.typed_len]);
+        } else {
+            push_bytes(&mut line, &mut n, b"_");
+        }
         draw_text(fb, lx, y, &line[..n], COL_WHITE, 1);
+    }
+}
+
+fn draw_terminal_dynamic_rows(fb: &FbInfo, win: &WindowSurface, st: &CompositorState) {
+    if win.visible == 0 || win.w <= 24 {
+        return;
+    }
+    let lx = win.x + 12;
+    let clear_w = win.w.saturating_sub(24);
+    let mut line = [0u8; 96];
+
+    // Row 5 (y = win.y + 36 + 16 + 15 + 15 + 15 = win.y + 97): HID SpscRing stats
+    let hid_y = win.y + 97;
+    if hid_y + 12 < win.y + win.h as i32 {
+        fill_rect(fb, lx, hid_y, clear_w, 12, COL_WIN_BODY);
+        let mut n = 0usize;
+        push_bytes(&mut line, &mut n, b"  HID SpscRing  : rx=");
+        push_u64_dec(&mut line, &mut n, st.hid_count as u64);
+        push_bytes(&mut line, &mut n, b" hotplug=");
+        push_u64_dec(&mut line, &mut n, st.hotplug_count as u64);
+        push_bytes(&mut line, &mut n, b" key='");
+        push_bytes(&mut line, &mut n, &[st.last_key]);
+        push_bytes(&mut line, &mut n, b"'");
+        draw_text(fb, lx, hid_y, &line[..n], COL_AMBER, 1);
+    }
+
+    // Row 7 (y = win.y + 36 + 16 + 15 + 15 + 15 + 15 + 18 = win.y + 130): Interactive command input
+    let cmd_y = win.y + 130;
+    if cmd_y + 14 < win.y + win.h as i32 {
+        fill_rect(fb, lx, cmd_y, clear_w, 14, COL_WIN_BODY);
+        let mut n = 0usize;
+        push_bytes(&mut line, &mut n, b"abanto@ak9:/system$ ");
+        if st.typed_len > 0 {
+            push_bytes(&mut line, &mut n, &st.typed_buf[..st.typed_len]);
+        } else {
+            push_bytes(&mut line, &mut n, b"_");
+        }
+        draw_text(fb, lx, cmd_y, &line[..n], COL_WHITE, 1);
     }
 }
 
@@ -534,6 +646,30 @@ fn draw_firefox_window(fb: &FbInfo, win: &WindowSurface, tel: &KernelTelemetryVi
     draw_text(fb, lx, y, &line[..n], COL_SLATE_TXT, 1);
 }
 
+fn save_cursor_under(fb: &FbInfo, cx: i32, cy: i32, saved: &mut [u32; 144]) {
+    let mut dy = 0i32;
+    while dy < 12 {
+        let mut dx = 0i32;
+        while dx < 12 {
+            saved[(dy as usize) * 12 + (dx as usize)] = get_pixel(fb, cx + dx, cy + dy);
+            dx += 1;
+        }
+        dy += 1;
+    }
+}
+
+fn restore_cursor_under(fb: &FbInfo, cx: i32, cy: i32, saved: &[u32; 144]) {
+    let mut dy = 0i32;
+    while dy < 12 {
+        let mut dx = 0i32;
+        while dx < 12 {
+            put_pixel(fb, cx + dx, cy + dy, saved[(dy as usize) * 12 + (dx as usize)]);
+            dx += 1;
+        }
+        dy += 1;
+    }
+}
+
 fn draw_cursor(fb: &FbInfo, cx: i32, cy: i32) {
     // Crisp 10x12 arrow cursor outline + white fill
     let mut dy = 0i32;
@@ -547,6 +683,24 @@ fn draw_cursor(fb: &FbInfo, cx: i32, cy: i32) {
         }
         dy += 1;
     }
+}
+
+/// Zero-flicker incremental redraw when HID cursor/keyboard/hotplug events arrive.
+pub fn render_dirty_region(fb: &FbInfo, _tel: &KernelTelemetryView) {
+    if fb.phys_addr == 0 || fb.width == 0 || fb.height == 0 || fb.stride_pixels == 0 {
+        return;
+    }
+    // SAFETY: Single compositor thread.
+    let st = unsafe { &mut *COMP.0.get() };
+    if st.cursor_saved_valid != 0 {
+        restore_cursor_under(fb, st.last_drawn_cx, st.last_drawn_cy, &st.cursor_saved);
+    }
+    draw_terminal_dynamic_rows(fb, &st.windows[1], st);
+    save_cursor_under(fb, st.cursor_x, st.cursor_y, &mut st.cursor_saved);
+    st.cursor_saved_valid = 1;
+    st.last_drawn_cx = st.cursor_x;
+    st.last_drawn_cy = st.cursor_y;
+    draw_cursor(fb, st.cursor_x, st.cursor_y);
 }
 
 /// Renders the dark cyber-slate desktop, interactive `.aep` windows, and live telemetry.
@@ -580,7 +734,7 @@ pub fn render_desktop_with_telemetry(fb: &FbInfo, tel: &KernelTelemetryView) {
     );
 
     // SAFETY: Single compositor thread.
-    let st = unsafe { &*COMP.0.get() };
+    let st = unsafe { &mut *COMP.0.get() };
     if st.windows[0].visible != 0 {
         draw_telemetry_window(fb, &st.windows[0], tel);
     }
@@ -604,5 +758,9 @@ pub fn render_desktop_with_telemetry(fb: &FbInfo, tel: &KernelTelemetryView) {
         1,
     );
 
+    save_cursor_under(fb, st.cursor_x, st.cursor_y, &mut st.cursor_saved);
+    st.cursor_saved_valid = 1;
+    st.last_drawn_cx = st.cursor_x;
+    st.last_drawn_cy = st.cursor_y;
     draw_cursor(fb, st.cursor_x, st.cursor_y);
 }

@@ -5,7 +5,7 @@ pub mod aarch64;
 pub mod riscv64;
 pub mod x86_64;
 
-use abanto_abi::IsaKind;
+use abanto_abi::{BootHandoff, IsaKind, SavedHardwareProfile};
 use core::ptr::{read_volatile, write_volatile};
 
 /// Unified page permission flags mapped onto x86_64/ARM64/RISC-V PTEs.
@@ -27,6 +27,16 @@ pub trait ArchBackend {
     fn invalidate_tlb_page(&self, virt_addr: u64);
     fn acknowledge_irq(&self, intc_base: u64, vector: u32);
     fn wait_for_interrupt(&self);
+}
+
+#[inline]
+pub fn init_mmu_and_traps(handoff: &BootHandoff, profile: &SavedHardwareProfile) -> u32 {
+    match profile.isa {
+        IsaKind::X86_64 => x86_64::init_mmu_and_traps(handoff, profile),
+        IsaKind::AArch64 => aarch64::init_mmu_and_traps(handoff, profile),
+        IsaKind::RiscV64 => riscv64::init_mmu_and_traps(handoff, profile),
+        IsaKind::Unknown => 0,
+    }
 }
 
 #[inline]

@@ -1574,8 +1574,12 @@ pub const ISA_AARCH64: u32 = 2;
 pub const ISA_RISCV64: u32 = 3;
 
 pub const MAX_HARDWARE_NODES: usize = 64;
+pub const MAX_UNIVERSAL_DEVICES: usize = 256;
+pub const MAX_ACPI_TABLES: usize = 32;
 pub const MAX_MMIO_BARS: usize = 6;
 pub const MAX_CAP_TOKENS: usize = 128;
+pub const MAX_MEM_REGIONS: usize = 128;
+pub const MAX_PCIE_SEGMENTS: usize = 8;
 pub const PROFILE_URI: &str = "abanto://system/hardware.profile";
 
 /// Detected CPU ISA at boot.
@@ -1606,6 +1610,36 @@ pub enum DeviceClass {
     InterruptCtrl = 11,
     Timer = 12,
     PcieBridge = 13,
+}
+
+/// Zero-filter device category: never drops unknown, class `0xFF`, or vendor-custom hardware.
+#[repr(C, u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceCategory {
+    UnknownOrCustom,
+    KnownClass(DeviceClass),
+}
+
+/// Hardware discovery bus provenance for universal zero-filter device records.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BusType {
+    Unknown = 0,
+    PCIe = 1,
+    DTBPlatform = 2,
+    AcpiDevice = 3,
+    LegacyIsa = 4,
+    CustomMmio = 5,
+}
+
+/// Bitmask flags for `DeviceResource::flags`.
+#[allow(non_snake_case)]
+pub mod ResFlags {
+    pub const MMIO: u32 = 1 << 0;
+    pub const IO_PORT: u32 = 1 << 1;
+    pub const PREFETCHABLE: u32 = 1 << 2;
+    pub const BIT64: u32 = 1 << 3;
+    pub const ACTIVE: u32 = 1 << 4;
 }
 
 /// Bitmask permissions stored inside every CapabilityToken.
@@ -1958,6 +1992,153 @@ impl BootModule {
     }
 }
 
+/// PCIe Configuration Space Allocation Structure (ACPI MCFG / DTB ECAM segment).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PciSegmentDesc {
+    pub ecam_base: u64,
+    pub segment_group: u16,
+    pub start_bus: u8,
+    pub end_bus: u8,
+    pub active: u8,
+    pub _pad: [u8; 3],
+}
+
+impl PciSegmentDesc {
+    pub const fn empty() -> Self {
+        Self {
+            ecam_base: 0,
+            segment_group: 0,
+            start_bus: 0,
+            end_bus: 0,
+            active: 0,
+            _pad: [0; 3],
+        }
+    }
+}
+
+/// Universal MMIO/IO resource descriptor (supports 32-bit/64-bit PCIe BARs and DTB `reg` tuples).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceResource {
+    pub phys_addr: u64,
+    pub size: u64,
+    pub flags: u32,
+    pub active: u8,
+    pub is_io: u8,
+    pub is_64bit: u8,
+    pub is_prefetchable: u8,
+}
+
+impl DeviceResource {
+    pub const fn empty() -> Self {
+        Self {
+            phys_addr: 0,
+            size: 0,
+            flags: 0,
+            active: 0,
+            is_io: 0,
+            is_64bit: 0,
+            is_prefetchable: 0,
+        }
+    }
+}
+
+/// Zero-filter universal device record capturing both known and unknown/vendor-custom hardware
+/// (FPGA, custom PCIe cards, unknown SoC peripherals, ACPI OEM devices).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UniversalDevice {
+    pub category: DeviceCategory,
+    pub bus_type: BusType,
+    pub present: u8,
+    pub bus: u8,
+    pub device: u8,
+    pub function: u8,
+    pub class_code: u8,
+    pub subclass: u8,
+    pub prog_if: u8,
+    pub revision_id: u8,
+    pub bar_count: u8,
+    pub irq_pin: u8,
+    pub segment_group: u16,
+    pub vendor_id: u16,
+    pub device_id: u16,
+    pub subsystem_vendor_id: u16,
+    pub subsystem_id: u16,
+    pub msi_offset: u8,
+    pub msix_offset: u8,
+    pub vendor_cap_offset: u8,
+    pub raw_config_cap_count: u8,
+    pub _pad0: [u8; 2],
+    pub irq_line: u32,
+    pub raw_identifier: [u8; 64],
+    pub bars: [DeviceResource; MAX_MMIO_BARS],
+}
+
+impl UniversalDevice {
+    pub const fn empty() -> Self {
+        Self {
+            category: DeviceCategory::UnknownOrCustom,
+            bus_type: BusType::Unknown,
+            present: 0,
+            bus: 0,
+            device: 0,
+            function: 0,
+            class_code: 0,
+            subclass: 0,
+            prog_if: 0,
+            revision_id: 0,
+            bar_count: 0,
+            irq_pin: 0,
+            segment_group: 0,
+            vendor_id: 0,
+            device_id: 0,
+            subsystem_vendor_id: 0,
+            subsystem_id: 0,
+            msi_offset: 0,
+            msix_offset: 0,
+            vendor_cap_offset: 0,
+            raw_config_cap_count: 0,
+            _pad0: [0; 2],
+            irq_line: 0,
+            raw_identifier: [0; 64],
+            bars: [DeviceResource::empty(); MAX_MMIO_BARS],
+        }
+    }
+}
+
+/// Summary of every ACPI SDT discovered via RSDP -> XSDT/RSDT (including OEM/custom tables).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AcpiTableSummary {
+    pub signature: [u8; 4],
+    pub revision: u8,
+    pub checksum_ok: u8,
+    pub _pad: [u8; 2],
+    pub length: u32,
+    pub oem_revision: u32,
+    pub phys_addr: u64,
+    pub oem_id: [u8; 6],
+    pub _pad2: [u8; 2],
+}
+
+impl AcpiTableSummary {
+    pub const fn empty() -> Self {
+        Self {
+            signature: [0; 4],
+            revision: 0,
+            checksum_ok: 0,
+            _pad: [0; 2],
+            length: 0,
+            oem_revision: 0,
+            phys_addr: 0,
+            oem_id: [0; 6],
+            _pad2: [0; 2],
+        }
+    }
+}
+
 /// Firmware/Limine handoff block passed directly to `abanto_universal_main`.
 /// Contains zero hardcoded addresses: every pointer originates from firmware or Limine.
 #[repr(C)]
@@ -1966,18 +2147,52 @@ pub struct BootHandoff {
     pub isa: IsaKind,
     pub serial_addr_space: u8, // 0=none, 1=MMIO, 2=port-io (from ACPI SPCR / DTB)
     pub kaslr_active: u8,
-    pub _pad: [u8; 5],
+    pub segment_count: u8,
+    pub _pad: [u8; 4],
     pub hhdm_offset: u64,
     pub rsdp_phys: u64,
     pub dtb_phys: u64,
     pub serial_base: u64,
     pub fb: FbInfo,
     pub region_count: usize,
-    pub regions: [MemRegion; 16],
+    pub regions: [MemRegion; MAX_MEM_REGIONS],
+    pub segments: [PciSegmentDesc; MAX_PCIE_SEGMENTS],
     pub module_count: usize,
     pub modules: [BootModule; MAX_BOOT_MODULES],
     pub boot_profile_phys: u64,
     pub boot_profile_len: usize,
+    pub acpi_table_count: u32,
+    pub device_count: u32,
+    pub acpi_tables: [AcpiTableSummary; MAX_ACPI_TABLES],
+    pub devices: [UniversalDevice; MAX_UNIVERSAL_DEVICES],
+}
+
+impl BootHandoff {
+    pub const fn empty() -> Self {
+        Self {
+            isa: IsaKind::Unknown,
+            serial_addr_space: 0,
+            kaslr_active: 0,
+            segment_count: 0,
+            _pad: [0; 4],
+            hhdm_offset: 0,
+            rsdp_phys: 0,
+            dtb_phys: 0,
+            serial_base: 0,
+            fb: FbInfo::empty(),
+            region_count: 0,
+            regions: [MemRegion::empty(); MAX_MEM_REGIONS],
+            segments: [PciSegmentDesc::empty(); MAX_PCIE_SEGMENTS],
+            module_count: 0,
+            modules: [BootModule::empty(); MAX_BOOT_MODULES],
+            boot_profile_phys: 0,
+            boot_profile_len: 0,
+            acpi_table_count: 0,
+            device_count: 0,
+            acpi_tables: [AcpiTableSummary::empty(); MAX_ACPI_TABLES],
+            devices: [UniversalDevice::empty(); MAX_UNIVERSAL_DEVICES],
+        }
+    }
 }
 
 /// Complete record for a dynamically discovered hardware node.
@@ -1996,7 +2211,7 @@ pub struct HardwareNode {
     pub numa_domain: u16,
     pub irq_vector: u32,
     pub msi_x_count: u16,
-    pub _pad: u16,
+    pub segment_group: u16,
     pub bar_count: u8,
     pub _pad2: [u8; 3],
     pub bars: [MmioBar; MAX_MMIO_BARS],
@@ -2018,7 +2233,7 @@ impl HardwareNode {
             numa_domain: 0,
             irq_vector: 0,
             msi_x_count: 0,
-            _pad: 0,
+            segment_group: 0,
             bar_count: 0,
             _pad2: [0; 3],
             bars: [MmioBar::empty(); MAX_MMIO_BARS],
@@ -2036,12 +2251,14 @@ pub struct SavedHardwareProfile {
     pub generation: u32,
     pub isa: IsaKind,
     pub smp_cpu_count: u8,
-    pub _pad: [u8; 2],
+    pub segment_count: u8,
+    pub _pad: u8,
     pub node_count: u32,
     pub ecam_base: u64,
     pub intc_base: u64,
     pub timer_base: u64,
     pub fb: FbInfo,
+    pub segments: [PciSegmentDesc; MAX_PCIE_SEGMENTS],
     pub nodes: [HardwareNode; MAX_HARDWARE_NODES],
     pub crc32: u32,
     pub _tail_pad: u32,
@@ -2055,12 +2272,14 @@ impl SavedHardwareProfile {
             generation: 0,
             isa: IsaKind::Unknown,
             smp_cpu_count: 1,
-            _pad: [0; 2],
+            segment_count: 0,
+            _pad: 0,
             node_count: 0,
             ecam_base: 0,
             intc_base: 0,
             timer_base: 0,
             fb: FbInfo::empty(),
+            segments: [PciSegmentDesc::empty(); MAX_PCIE_SEGMENTS],
             nodes: [HardwareNode::empty(); MAX_HARDWARE_NODES],
             crc32: 0,
             _tail_pad: 0,
@@ -2129,6 +2348,10 @@ pub struct IpcMessage {
     pub opcode: u32,
     pub src_pid: u16,
     pub dst_pid: u16,
+    pub cap_slot: u32,
+    pub payload_crc: u32,
+    pub arg0: u64,
+    pub arg1: u64,
     pub token: CapabilityToken,
     pub payload: [u64; 3],
 }
@@ -2139,6 +2362,10 @@ impl IpcMessage {
             opcode: 0,
             src_pid: 0,
             dst_pid: 0,
+            cap_slot: 0,
+            payload_crc: 0,
+            arg0: 0,
+            arg1: 0,
             token: CapabilityToken::empty(),
             payload: [0; 3],
         }
@@ -2383,7 +2610,7 @@ impl KernelTelemetryView {
 #[derive(Clone, Copy)]
 pub struct GuiAbiHandshake {
     pub abi_version: u32,
-    pub _pad: u32,
+    pub frame_seq: u32,
     pub surface: GuiSurfaceGrant,
     pub telemetry: KernelTelemetryView,
 }
@@ -2420,14 +2647,18 @@ bench = false
 reg(
     "crates/abanto-loader/src/scan.rs",
     r"""
-//! Pure `#![no_std]` Zero-Knowledge Firmware & Hardware Scanner for `abanto-loader`.
-//! Parses ACPI RSDP/XSDT/RSDT (`MCFG`, `APIC` + MADT SMP cores, `HPET`, `SPCR`) and
-//! big-endian Devicetree (DTB/FDT), enumerates PCIe ECAM strictly by Class/Subclass/ProgIF,
-//! and seals an `AHWP9` `SavedHardwareProfile` prior to `AKB9-IR` native synthesis.
+//! Pure `#![no_std]` Zero-Filter Universal Hardware & Firmware Scanner (`abanto-loader`).
+//! Scans ALL known, unknown (`Class 0xFF`), vendor-specific, and custom hardware across:
+//! 1. Multi-Segment PCIe ECAM (bus 0..=255, BAR0..5 32/64-bit MMIO & IO probing + Cap 0x09/MSI/MSI-X)
+//! 2. Unfiltered Devicetree / SoC FDT (`0xD00DFEED`) capturing every `reg` + `compatible` device
+//! 3. ACPI RSDP -> XSDT/RSDT -> all SDTs (MCFG/APIC/HPET/SPCR/FACP/DSDT/SSDT/OEM) + AML `_HID`/`_CID`
+//! 4. Adjacent same-kind memory map sorting & merging (`MAX_MEM_REGIONS = 128`).
 
 use abanto_abi::{
-    BootHandoff, DeviceClass, HardwareNode, IsaKind, MmioBar, SavedHardwareProfile,
-    MAX_HARDWARE_NODES,
+    AcpiTableSummary, BootHandoff, BusType, DeviceCategory, DeviceClass, DeviceResource,
+    HardwareNode, IsaKind, MmioBar, PciSegmentDesc, ResFlags, SavedHardwareProfile,
+    UniversalDevice, MAX_ACPI_TABLES, MAX_HARDWARE_NODES, MAX_MMIO_BARS, MAX_PCIE_SEGMENTS,
+    MAX_UNIVERSAL_DEVICES,
 };
 use core::ptr::{read_unaligned, read_volatile, write_volatile};
 
@@ -2463,6 +2694,15 @@ struct AcpiSdtHeader {
 }
 
 #[repr(C, packed)]
+struct McfgAlloc {
+    base_address: u64,
+    pci_segment_group: u16,
+    start_bus: u8,
+    end_bus: u8,
+    reserved: u32,
+}
+
+#[repr(C, packed)]
 struct Gas {
     address_space_id: u8, // 0 = System Memory (MMIO), 1 = System I/O
     register_bit_width: u8,
@@ -2472,7 +2712,7 @@ struct Gas {
 }
 
 fn acpi_checksum_ok(ptr: *const u8, len: usize) -> bool {
-    if ptr.is_null() || len == 0 || len > 1024 * 1024 {
+    if ptr.is_null() || len == 0 || len > 2 * 1024 * 1024 {
         return false;
     }
     let mut sum: u8 = 0;
@@ -2485,7 +2725,61 @@ fn acpi_checksum_ok(ptr: *const u8, len: usize) -> bool {
     sum == 0
 }
 
+#[inline]
+fn alloc_universal_device(handoff: &mut BootHandoff) -> Option<&mut UniversalDevice> {
+    let idx = handoff.device_count as usize;
+    if idx >= MAX_UNIVERSAL_DEVICES {
+        return None;
+    }
+    handoff.devices[idx] = UniversalDevice::empty();
+    handoff.device_count = (idx + 1) as u32;
+    Some(&mut handoff.devices[idx])
+}
+
+fn mirror_to_profile(prof: &mut SavedHardwareProfile, udev: &UniversalDevice, logical: DeviceClass) {
+    let nidx = prof.node_count as usize;
+    if nidx >= MAX_HARDWARE_NODES {
+        return;
+    }
+    let mut node = HardwareNode::empty();
+    node.bus = udev.bus;
+    node.device = udev.device;
+    node.function = udev.function;
+    node.class_code = udev.class_code;
+    node.subclass = udev.subclass;
+    node.prog_if = udev.prog_if;
+    node.logical_class = logical;
+    node.present = udev.present;
+    node.segment_group = udev.segment_group;
+    node.irq_vector = udev.irq_line;
+    let bcnt = (udev.bar_count as usize).min(MAX_MMIO_BARS);
+    let mut b = 0usize;
+    while b < bcnt {
+        let r = udev.bars[b];
+        if r.active != 0 && r.is_io == 0 {
+            let slot = node.bar_count as usize;
+            if slot < MAX_MMIO_BARS {
+                node.bars[slot] = MmioBar {
+                    phys_addr: r.phys_addr,
+                    size: r.size,
+                    is_prefetchable: r.is_prefetchable,
+                    is_64bit: r.is_64bit,
+                    active: 1,
+                    _pad: 0,
+                };
+                node.bar_count += 1;
+            }
+        }
+        b += 1;
+    }
+    prof.nodes[nidx] = node;
+    prof.node_count += 1;
+}
+
 fn classify_pci(class_code: u8, subclass: u8, prog_if: u8) -> DeviceClass {
+    if class_code == 0xFF {
+        return DeviceClass::Unknown;
+    }
     match (class_code, subclass, prog_if) {
         (0x01, 0x08, _) => DeviceClass::StorageNvme,
         (0x01, 0x06, _) => DeviceClass::StorageAhci,
@@ -2496,11 +2790,45 @@ fn classify_pci(class_code: u8, subclass: u8, prog_if: u8) -> DeviceClass {
         (0x02, 0x80, _) => DeviceClass::NetworkWifi,
         (0x03, _, _) => DeviceClass::DisplayGpu,
         (0x04, 0x03, _) | (0x04, 0x01, _) => DeviceClass::Audio,
-        (0x0C, 0x80, _) => DeviceClass::I2cBus,
+        (0x0C, 0x80, _) | (0x0C, 0x05, _) => DeviceClass::I2cBus,
         (0x08, 0x00, _) => DeviceClass::InterruptCtrl,
         (0x08, 0x02, _) => DeviceClass::Timer,
         (0x06, 0x04, _) | (0x06, 0x00, _) => DeviceClass::PcieBridge,
         _ => DeviceClass::Unknown,
+    }
+}
+
+fn classify_compat_slice(compat: &[u8]) -> DeviceClass {
+    if slice_contains_any(
+        compat,
+        &[b"arm,gic", b"riscv,plic", b"sifive,plic", b"intc", b"interrupt-controller"],
+    ) {
+        DeviceClass::InterruptCtrl
+    } else if slice_contains_any(
+        compat,
+        &[b"riscv,clint", b"sifive,clint", b"armv8-timer", b"armv7-timer", b"timer"],
+    ) {
+        DeviceClass::Timer
+    } else if slice_contains_any(compat, &[b"pci-host-ecam", b"pci-host-cam", b"pcie"]) {
+        DeviceClass::PcieBridge
+    } else if slice_contains_any(compat, &[b"xhci", b"usb-ehci", b"usb-ohci"]) {
+        DeviceClass::UsbXhci
+    } else if slice_contains_any(compat, &[b"nvme"]) {
+        DeviceClass::StorageNvme
+    } else if slice_contains_any(compat, &[b"ahci", b"sata"]) {
+        DeviceClass::StorageAhci
+    } else if slice_contains_any(compat, &[b"ufshc", b"ufs"]) {
+        DeviceClass::StorageUfs
+    } else if slice_contains_any(compat, &[b"virtio,mmio", b"ethernet", b"macb", b"gmac", b"emac"]) {
+        DeviceClass::NetworkEth
+    } else if slice_contains_any(compat, &[b"simple-framebuffer", b"drm", b"gpu", b"display"]) {
+        DeviceClass::DisplayGpu
+    } else if slice_contains_any(compat, &[b"i2c"]) {
+        DeviceClass::I2cBus
+    } else if slice_contains_any(compat, &[b"hda", b"audio", b"i2s"]) {
+        DeviceClass::Audio
+    } else {
+        DeviceClass::Unknown
     }
 }
 
@@ -2510,8 +2838,247 @@ unsafe fn mmio_read_u32(addr: u64) -> u32 {
     unsafe { read_volatile(addr as *const u32) }
 }
 
+#[inline]
+unsafe fn mmio_write_u32(addr: u64, val: u32) {
+    // SAFETY: Caller guarantees identity-mapped writable ECAM/MMIO config register.
+    unsafe { write_volatile(addr as *mut u32, val) }
+}
+
+fn register_segment(handoff: &mut BootHandoff, prof: &mut SavedHardwareProfile, seg: PciSegmentDesc) {
+    if seg.ecam_base == 0 || seg.start_bus > seg.end_bus {
+        return;
+    }
+    let mut i = 0usize;
+    while i < prof.segment_count as usize && i < MAX_PCIE_SEGMENTS {
+        if prof.segments[i].ecam_base == seg.ecam_base
+            && prof.segments[i].segment_group == seg.segment_group
+        {
+            return;
+        }
+        i += 1;
+    }
+    let cnt = prof.segment_count as usize;
+    if cnt < MAX_PCIE_SEGMENTS {
+        prof.segments[cnt] = seg;
+        prof.segment_count = (cnt + 1) as u8;
+    }
+    let hcnt = handoff.segment_count as usize;
+    if hcnt < MAX_PCIE_SEGMENTS {
+        handoff.segments[hcnt] = seg;
+        handoff.segment_count = (hcnt + 1) as u8;
+    }
+    if prof.ecam_base == 0 {
+        prof.ecam_base = seg.ecam_base;
+    }
+}
+
+fn record_acpi_table(handoff: &mut BootHandoff, tbl_phys: u64, th: &AcpiSdtHeader, csum_ok: bool) {
+    let cnt = handoff.acpi_table_count as usize;
+    if cnt >= MAX_ACPI_TABLES {
+        return;
+    }
+    let mut k = 0usize;
+    while k < cnt {
+        if handoff.acpi_tables[k].phys_addr == tbl_phys {
+            return;
+        }
+        k += 1;
+    }
+    handoff.acpi_tables[cnt] = AcpiTableSummary {
+        signature: th.signature,
+        revision: th.revision,
+        checksum_ok: csum_ok as u8,
+        _pad: [0; 2],
+        length: th.length,
+        oem_revision: th.oem_revision,
+        phys_addr: tbl_phys,
+        oem_id: th.oem_id,
+        _pad2: [0; 2],
+    };
+    handoff.acpi_table_count = (cnt + 1) as u32;
+}
+
+fn copy_trunc(dst: &mut [u8], src: &[u8]) -> usize {
+    let n = src.len().min(dst.len());
+    let mut i = 0usize;
+    while i < n {
+        dst[i] = src[i];
+        i += 1;
+    }
+    n
+}
+
+fn has_device_identifier(handoff: &BootHandoff, bus_type: BusType, ident: &[u8]) -> bool {
+    let n = (handoff.device_count as usize).min(MAX_UNIVERSAL_DEVICES);
+    let mut i = 0usize;
+    while i < n {
+        let d = &handoff.devices[i];
+        if d.bus_type == bus_type {
+            let cmp_len = ident.len().min(64);
+            if d.raw_identifier[..cmp_len] == ident[..cmp_len]
+                && (cmp_len == 64 || d.raw_identifier[cmp_len] == 0)
+            {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn decode_eisa_id(compressed_le: u32, out: &mut [u8; 64]) -> usize {
+    // EISA 32-bit compressed ID is stored big-endian logically inside little-endian AML DWord
+    let id = compressed_le.swap_bytes();
+    let c0 = b'@' + (((id >> 26) & 0x1F) as u8);
+    let c1 = b'@' + (((id >> 21) & 0x1F) as u8);
+    let c2 = b'@' + (((id >> 16) & 0x1F) as u8);
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    out[0] = if (b'A'..=b'Z').contains(&c0) { c0 } else { b'?' };
+    out[1] = if (b'A'..=b'Z').contains(&c1) { c1 } else { b'?' };
+    out[2] = if (b'A'..=b'Z').contains(&c2) { c2 } else { b'?' };
+    out[3] = HEX[((id >> 12) & 0xF) as usize];
+    out[4] = HEX[((id >> 8) & 0xF) as usize];
+    out[5] = HEX[((id >> 4) & 0xF) as usize];
+    out[6] = HEX[(id & 0xF) as usize];
+    7
+}
+
+fn classify_acpi_hid(hid: &[u8]) -> DeviceClass {
+    if hid.starts_with(b"PNP05") {
+        DeviceClass::I2cBus
+    } else if hid.starts_with(b"PNP0A0") {
+        DeviceClass::PcieBridge
+    } else if hid.starts_with(b"PNP010") || hid.starts_with(b"ACPI000E") {
+        DeviceClass::Timer
+    } else if hid.starts_with(b"PNP000") || hid.starts_with(b"ACPI0007") {
+        DeviceClass::InterruptCtrl
+    } else if hid.starts_with(b"PNP0D1") || hid.starts_with(b"QEMU0002") {
+        DeviceClass::UsbXhci
+    } else {
+        DeviceClass::Unknown
+    }
+}
+
+/// Scans DSDT/SSDT AML bytecode (zero-heap, read-only) for `_HID`/`_CID` device identifiers
+/// and nearby CRS MMIO/IO port resource templates (`Memory32Fixed`, `DWordMemory`, `IOPort`).
+fn scan_aml_for_hid_devices(aml_ptr: *const u8, aml_len: usize, handoff: &mut BootHandoff) {
+    if aml_ptr.is_null() || aml_len < 40 {
+        return;
+    }
+    let mut i = 36usize; // skip AcpiSdtHeader
+    while i + 10 <= aml_len {
+        if (handoff.device_count as usize) >= MAX_UNIVERSAL_DEVICES {
+            break;
+        }
+        // SAFETY: Bounds checked against `aml_len`.
+        let op = unsafe { *aml_ptr.add(i) };
+        let b1 = unsafe { *aml_ptr.add(i + 1) };
+        let b2 = unsafe { *aml_ptr.add(i + 2) };
+        let b3 = unsafe { *aml_ptr.add(i + 3) };
+        let b4 = unsafe { *aml_ptr.add(i + 4) };
+        let is_hid = op == 0x08
+            && b1 == 0x5F
+            && (b2 == 0x48 || b2 == 0x43)
+            && b3 == 0x49
+            && b4 == 0x44;
+        if !is_hid {
+            i += 1;
+            continue;
+        }
+
+        let val_tag = unsafe { *aml_ptr.add(i + 5) };
+        let mut ident = [0u8; 64];
+        let mut ilen = 0usize;
+        if val_tag == 0x0D {
+            // AML StringPrefix (0x0D) + ASCII + NUL
+            let mut k = 0usize;
+            while i + 6 + k < aml_len && k < 63 {
+                let ch = unsafe { *aml_ptr.add(i + 6 + k) };
+                if ch == 0 {
+                    break;
+                }
+                if (0x20..=0x7E).contains(&ch) {
+                    ident[ilen] = ch;
+                    ilen += 1;
+                }
+                k += 1;
+            }
+        } else if val_tag == 0x0C && i + 10 <= aml_len {
+            // AML DWordPrefix (0x0C) + EISA ID
+            let raw_eisa = unsafe { read_unaligned(aml_ptr.add(i + 6).cast::<u32>()) };
+            ilen = decode_eisa_id(raw_eisa, &mut ident);
+        }
+
+        if ilen >= 4 && !has_device_identifier(handoff, BusType::AcpiDevice, &ident[..ilen]) {
+            let cls = classify_acpi_hid(&ident[..ilen]);
+            let mut bars = [DeviceResource::empty(); MAX_MMIO_BARS];
+            let mut bcnt = 0u8;
+            // Search bounded window after `_HID` for `_CRS` small/large resource descriptors
+            let win_end = (i + 256).min(aml_len);
+            let mut j = i + 8;
+            while j + 10 <= win_end && (bcnt as usize) < MAX_MMIO_BARS {
+                let tag = unsafe { *aml_ptr.add(j) };
+                if tag == 0x86 && j + 12 <= win_end {
+                    // Large Memory32Fixed descriptor: tag(1), len_lo(1)=9, len_hi(1)=0, rw(1), base(4), len(4)
+                    let dlen = unsafe { read_unaligned(aml_ptr.add(j + 1).cast::<u16>()) };
+                    if dlen == 9 {
+                        let base = unsafe { read_unaligned(aml_ptr.add(j + 4).cast::<u32>()) } as u64;
+                        let sz = unsafe { read_unaligned(aml_ptr.add(j + 8).cast::<u32>()) } as u64;
+                        if base != 0 && sz != 0 {
+                            bars[bcnt as usize] = DeviceResource {
+                                phys_addr: base,
+                                size: sz,
+                                flags: ResFlags::MMIO | ResFlags::ACTIVE,
+                                active: 1,
+                                is_io: 0,
+                                is_64bit: 0,
+                                is_prefetchable: 0,
+                            };
+                            bcnt += 1;
+                            j += 12;
+                            continue;
+                        }
+                    }
+                } else if tag == 0x47 && j + 8 <= win_end {
+                    // Small IO Port descriptor: tag(1)=0x47, dec16(1), min_lo/hi(2), max_lo/hi(2), align(1), len(1)
+                    let min_port = unsafe { read_unaligned(aml_ptr.add(j + 2).cast::<u16>()) } as u64;
+                    let plen = unsafe { *aml_ptr.add(j + 7) } as u64;
+                    if min_port != 0 && plen != 0 {
+                        bars[bcnt as usize] = DeviceResource {
+                            phys_addr: min_port,
+                            size: plen,
+                            flags: ResFlags::IO_PORT | ResFlags::ACTIVE,
+                            active: 1,
+                            is_io: 1,
+                            is_64bit: 0,
+                            is_prefetchable: 0,
+                        };
+                        bcnt += 1;
+                        j += 8;
+                        continue;
+                    }
+                }
+                j += 1;
+            }
+
+            if let Some(udev) = alloc_universal_device(handoff) {
+                udev.bus_type = BusType::AcpiDevice;
+                udev.category = if cls == DeviceClass::Unknown {
+                    DeviceCategory::UnknownOrCustom
+                } else {
+                    DeviceCategory::KnownClass(cls)
+                };
+                udev.present = 1;
+                udev.bar_count = bcnt;
+                udev.raw_identifier = ident;
+                udev.bars = bars;
+            }
+        }
+        i += 6;
+    }
+}
+
 fn parse_madt_subtables(tbl_ptr: *const u8, tlen: usize, hdr_size: usize, prof: &mut SavedHardwareProfile) {
-    // MADT header has 8 bytes after AcpiSdtHeader (lapic_addr + flags).
     let mut off = hdr_size + 8;
     let mut cpu_cnt: u16 = 0;
     while off + 2 <= tlen {
@@ -2523,32 +3090,27 @@ fn parse_madt_subtables(tbl_ptr: *const u8, tlen: usize, hdr_size: usize, prof: 
         }
         match rtype {
             0 if rlen >= 8 => {
-                // Processor Local APIC: flags at +4
                 let flags = unsafe { read_unaligned(tbl_ptr.add(off + 4).cast::<u32>()) };
                 if (flags & 0x3) != 0 {
                     cpu_cnt = cpu_cnt.saturating_add(1);
                 }
             }
             9 if rlen >= 16 => {
-                // Processor Local x2APIC: flags at +8
                 let flags = unsafe { read_unaligned(tbl_ptr.add(off + 8).cast::<u32>()) };
                 if (flags & 0x3) != 0 {
                     cpu_cnt = cpu_cnt.saturating_add(1);
                 }
             }
             11 if rlen >= 80 => {
-                // ARM64 GICC: flags at +12
                 let flags = unsafe { read_unaligned(tbl_ptr.add(off + 12).cast::<u32>()) };
                 if (flags & 0x1) != 0 {
                     cpu_cnt = cpu_cnt.saturating_add(1);
                 }
             }
             12 if rlen >= 24 && prof.intc_base == 0 => {
-                // ARM64 GICD: Physical Base Address at +8
                 prof.intc_base = unsafe { read_unaligned(tbl_ptr.add(off + 8).cast::<u64>()) };
             }
             24 if rlen >= 36 => {
-                // RISC-V RINTC: flags at +4
                 let flags = unsafe { read_unaligned(tbl_ptr.add(off + 4).cast::<u32>()) };
                 if (flags & 0x1) != 0 {
                     cpu_cnt = cpu_cnt.saturating_add(1);
@@ -2595,6 +3157,8 @@ fn parse_acpi_tables(rsdp_phys: u64, handoff: &mut BootHandoff, prof: &mut Saved
     if root_len < hdr_size || !acpi_checksum_ok(root_phys as *const u8, root_len) {
         return;
     }
+    record_acpi_table(handoff, root_phys, &root_hdr, true);
+
     let entry_size = if use_xsdt { 8usize } else { 4usize };
     let count = (root_len - hdr_size) / entry_size;
 
@@ -2613,13 +3177,40 @@ fn parse_acpi_tables(rsdp_phys: u64, handoff: &mut BootHandoff, prof: &mut Saved
         let tbl_ptr = tbl_phys as *const u8;
         let th: AcpiSdtHeader = unsafe { read_unaligned(tbl_ptr.cast::<AcpiSdtHeader>()) };
         let tlen = th.length as usize;
-        if tlen < hdr_size || !acpi_checksum_ok(tbl_ptr, tlen) {
+        let csum_ok = tlen >= hdr_size && acpi_checksum_ok(tbl_ptr, tlen);
+        if tlen >= hdr_size {
+            record_acpi_table(handoff, tbl_phys, &th, csum_ok);
+        }
+        if !csum_ok {
             i += 1;
             continue;
         }
 
-        if &th.signature == b"MCFG" && tlen >= hdr_size + 8 + 16 {
-            prof.ecam_base = unsafe { read_unaligned(tbl_ptr.add(hdr_size + 8).cast::<u64>()) };
+        if &th.signature == b"MCFG" && tlen >= hdr_size + 8 + core::mem::size_of::<McfgAlloc>() {
+            let entry_sz = core::mem::size_of::<McfgAlloc>();
+            let n_entries = (tlen - (hdr_size + 8)) / entry_sz;
+            let mut s = 0usize;
+            while s < n_entries && s < MAX_PCIE_SEGMENTS {
+                // SAFETY: Offset and bounds checked against validated `tlen`.
+                let ent: McfgAlloc = unsafe {
+                    read_unaligned(tbl_ptr.add(hdr_size + 8 + s * entry_sz).cast::<McfgAlloc>())
+                };
+                if ent.base_address != 0 {
+                    register_segment(
+                        handoff,
+                        prof,
+                        PciSegmentDesc {
+                            ecam_base: ent.base_address,
+                            segment_group: ent.pci_segment_group,
+                            start_bus: ent.start_bus,
+                            end_bus: ent.end_bus,
+                            active: 1,
+                            _pad: [0; 3],
+                        },
+                    );
+                }
+                s += 1;
+            }
         } else if &th.signature == b"APIC" && tlen >= hdr_size + 8 {
             let lapic = unsafe { read_unaligned(tbl_ptr.add(hdr_size).cast::<u32>()) } as u64;
             if lapic != 0 {
@@ -2643,85 +3234,718 @@ fn parse_acpi_tables(rsdp_phys: u64, handoff: &mut BootHandoff, prof: &mut Saved
                 };
                 handoff.serial_base = gas.address;
             }
+        } else if &th.signature == b"FACP" && tlen >= 48 {
+            // FADT: extract DSDT (prefer 64-bit X_Dsdt at offset 140 when valid)
+            let dsdt32 = unsafe { read_unaligned(tbl_ptr.add(40).cast::<u32>()) } as u64;
+            let dsdt64 = if tlen >= 148 {
+                unsafe { read_unaligned(tbl_ptr.add(140).cast::<u64>()) }
+            } else {
+                0
+            };
+            let dsdt_phys = if dsdt64 != 0 { dsdt64 } else { dsdt32 };
+            if dsdt_phys != 0 {
+                let dptr = dsdt_phys as *const u8;
+                let dh: AcpiSdtHeader = unsafe { read_unaligned(dptr.cast::<AcpiSdtHeader>()) };
+                let dlen = dh.length as usize;
+                let d_ok = dlen >= hdr_size && acpi_checksum_ok(dptr, dlen);
+                if dlen >= hdr_size {
+                    record_acpi_table(handoff, dsdt_phys, &dh, d_ok);
+                    if d_ok {
+                        scan_aml_for_hid_devices(dptr, dlen, handoff);
+                    }
+                }
+            }
+        } else if &th.signature == b"SSDT" {
+            scan_aml_for_hid_devices(tbl_ptr, tlen, handoff);
         }
         i += 1;
     }
 }
 
-fn scan_dtb_basic(dtb_phys: u64, prof: &mut SavedHardwareProfile) {
-    if dtb_phys == 0 {
-        return;
-    }
-    let ptr = dtb_phys as *const u8;
-    // FDT magic = 0xD00D_FEED (big-endian)
-    let magic = u32::from_be(unsafe { read_unaligned(ptr.cast::<u32>()) });
-    if magic != 0xD00D_FEED {
-        return;
-    }
-    let totalsize = u32::from_be(unsafe { read_unaligned(ptr.add(4).cast::<u32>()) }) as usize;
-    let off_struct = u32::from_be(unsafe { read_unaligned(ptr.add(8).cast::<u32>()) }) as usize;
-    if totalsize < 40 || off_struct >= totalsize || totalsize > 2 * 1024 * 1024 {
-        return;
-    }
-    let mut cur = off_struct;
-    let mut cpus: u16 = 0;
-    while cur + 4 <= totalsize {
-        let tok = u32::from_be(unsafe { read_unaligned(ptr.add(cur).cast::<u32>()) });
-        cur += 4;
-        match tok {
-            1 => {
-                // FDT_BEGIN_NODE: NUL-terminated name padded to 4 bytes
-                let name_start = cur;
-                while cur < totalsize && unsafe { *ptr.add(cur) } != 0 {
-                    cur += 1;
-                }
-                let name_len = cur - name_start;
-                if name_len >= 4 {
-                    let s = unsafe { core::slice::from_raw_parts(ptr.add(name_start), name_len) };
-                    if s.starts_with(b"cpu@") {
-                        cpus = cpus.saturating_add(1);
-                    }
-                }
-                cur = ((cur + 1) + 3) & !3;
-            }
-            2 | 4 => {}
-            3 => {
-                if cur + 8 > totalsize {
-                    break;
-                }
-                let len = u32::from_be(unsafe { read_unaligned(ptr.add(cur).cast::<u32>()) }) as usize;
-                cur += 8 + ((len + 3) & !3);
-            }
-            9 => break,
-            _ => break,
+// ---------------------------------------------------------------------------
+// Unfiltered Pure `#![no_std]` Flattened Devicetree (FDT / DTB) Scanner
+// ---------------------------------------------------------------------------
+
+const FDT_MAGIC: u32 = 0xD00D_FEED;
+const FDT_BEGIN_NODE: u32 = 1;
+const FDT_END_NODE: u32 = 2;
+const FDT_PROP: u32 = 3;
+const FDT_NOP: u32 = 4;
+const FDT_END: u32 = 9;
+
+#[derive(Clone, Copy)]
+struct DtbNodeScope {
+    path_start: usize,
+    path_len: usize,
+    name: [u8; 64],
+    name_len: usize,
+    compat: [u8; 64],
+    compat_len: usize,
+    addr_cells: u32,
+    size_cells: u32,
+    child_addr_cells: u32,
+    child_size_cells: u32,
+    is_cpu: bool,
+    is_memory: bool,
+    is_reserved_mem: bool,
+    is_pcie: bool,
+    is_intc: bool,
+    is_timer: bool,
+    is_serial: bool,
+    is_chosen: bool,
+    is_aliases: bool,
+    reg_count: u8,
+    regs: [DeviceResource; MAX_MMIO_BARS],
+    irq_line: u32,
+    bus_start: u8,
+    bus_end: u8,
+}
+
+impl DtbNodeScope {
+    const fn empty() -> Self {
+        Self {
+            path_start: 0,
+            path_len: 0,
+            name: [0; 64],
+            name_len: 0,
+            compat: [0; 64],
+            compat_len: 0,
+            addr_cells: 2,
+            size_cells: 2,
+            child_addr_cells: 2,
+            child_size_cells: 2,
+            is_cpu: false,
+            is_memory: false,
+            is_reserved_mem: false,
+            is_pcie: false,
+            is_intc: false,
+            is_timer: false,
+            is_serial: false,
+            is_chosen: false,
+            is_aliases: false,
+            reg_count: 0,
+            regs: [DeviceResource::empty(); MAX_MMIO_BARS],
+            irq_line: 0,
+            bus_start: 0,
+            bus_end: 255,
         }
-    }
-    if cpus > 0 && prof.smp_cpu_count <= 1 {
-        prof.smp_cpu_count = cpus.min(255) as u8;
     }
 }
 
-fn scan_pcie_ecam(prof: &mut SavedHardwareProfile) {
-    let ecam = prof.ecam_base;
-    if ecam == 0 {
+#[derive(Clone, Copy)]
+struct DtbAlias {
+    key: [u8; 16],
+    key_len: usize,
+    path: [u8; 64],
+    path_len: usize,
+}
+
+impl DtbAlias {
+    const fn empty() -> Self {
+        Self {
+            key: [0; 16],
+            key_len: 0,
+            path: [0; 64],
+            path_len: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DtbSerialCand {
+    path: [u8; 64],
+    path_len: usize,
+    base: u64,
+}
+
+impl DtbSerialCand {
+    const fn empty() -> Self {
+        Self {
+            path: [0; 64],
+            path_len: 0,
+            base: 0,
+        }
+    }
+}
+
+fn cstr_eq_bounded(ptr: *const u8, max_len: usize, target: &[u8]) -> bool {
+    if target.len() >= max_len {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < target.len() {
+        // SAFETY: Bounded inside validated FDT strings block.
+        if unsafe { *ptr.add(i) } != target[i] {
+            return false;
+        }
+        i += 1;
+    }
+    // SAFETY: Bounded by `max_len`.
+    unsafe { *ptr.add(target.len()) == 0 }
+}
+
+fn cstr_slice_bounded<'a>(ptr: *const u8, max_len: usize) -> &'a [u8] {
+    let mut n = 0usize;
+    while n < max_len && n < 64 {
+        // SAFETY: Bounded by `max_len`.
+        if unsafe { *ptr.add(n) } == 0 {
+            break;
+        }
+        n += 1;
+    }
+    // SAFETY: Valid slice inside FDT strings block.
+    unsafe { core::slice::from_raw_parts(ptr, n) }
+}
+
+fn slice_contains_any(haystack: &[u8], needles: &[&[u8]]) -> bool {
+    for &needle in needles {
+        if needle.is_empty() || needle.len() > haystack.len() {
+            continue;
+        }
+        let mut i = 0usize;
+        while i + needle.len() <= haystack.len() {
+            if &haystack[i..i + needle.len()] == needle {
+                return true;
+            }
+            i += 1;
+        }
+    }
+    false
+}
+
+fn read_be_cells(ptr: *const u8, off: usize, cells: u32) -> u64 {
+    if cells == 0 {
+        return 0;
+    }
+    if cells == 1 {
+        // SAFETY: Caller verified property buffer length covers 4 bytes.
+        return u32::from_be(unsafe { read_unaligned(ptr.add(off).cast::<u32>()) }) as u64;
+    }
+    let mut val = 0u64;
+    let start_cell = cells.saturating_sub(2);
+    let mut c = start_cell;
+    while c < cells {
+        // SAFETY: Caller verified property buffer length covers `cells * 4` bytes.
+        let word = u32::from_be(unsafe { read_unaligned(ptr.add(off + (c as usize) * 4).cast::<u32>()) });
+        val = (val << 32) | (word as u64);
+        c += 1;
+    }
+    val
+}
+
+fn copy_compatible_list(dst: &mut [u8; 64], raw: &[u8]) -> usize {
+    let mut out = 0usize;
+    let mut i = 0usize;
+    while i < raw.len() && out < 64 {
+        let b = raw[i];
+        if b == 0 {
+            if out > 0 && i + 1 < raw.len() && raw[i + 1] != 0 && out + 1 < 64 {
+                dst[out] = b',';
+                out += 1;
+            }
+        } else {
+            dst[out] = b;
+            out += 1;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn parse_dtb_full(dtb_phys: u64, handoff: &mut BootHandoff, prof: &mut SavedHardwareProfile) {
+    if dtb_phys == 0 {
         return;
     }
-    let mut bus: u8 = 0;
-    while bus < 8 {
+    let base_ptr = dtb_phys as *const u8;
+    // SAFETY: `dtb_phys` comes from UEFI Configuration Table or firmware handoff.
+    let magic = u32::from_be(unsafe { read_unaligned(base_ptr.cast::<u32>()) });
+    if magic != FDT_MAGIC {
+        return;
+    }
+    let totalsize = u32::from_be(unsafe { read_unaligned(base_ptr.add(4).cast::<u32>()) }) as usize;
+    let off_struct = u32::from_be(unsafe { read_unaligned(base_ptr.add(8).cast::<u32>()) }) as usize;
+    let off_strings = u32::from_be(unsafe { read_unaligned(base_ptr.add(12).cast::<u32>()) }) as usize;
+    let size_strings = u32::from_be(unsafe { read_unaligned(base_ptr.add(32).cast::<u32>()) }) as usize;
+    let size_struct = u32::from_be(unsafe { read_unaligned(base_ptr.add(36).cast::<u32>()) }) as usize;
+
+    if totalsize < 40 || totalsize > 4 * 1024 * 1024 || off_struct >= totalsize || off_strings >= totalsize {
+        return;
+    }
+    let struct_end = off_struct.saturating_add(size_struct).min(totalsize);
+    let strings_end = off_strings.saturating_add(size_strings).min(totalsize);
+
+    let mut scopes = [DtbNodeScope::empty(); 16];
+    let mut depth: usize = 0;
+    let mut path_buf = [0u8; 128];
+    let mut path_used: usize = 0;
+
+    let mut aliases = [DtbAlias::empty(); 8];
+    let mut alias_cnt: usize = 0;
+    let mut serials = [DtbSerialCand::empty(); 8];
+    let mut serial_cnt: usize = 0;
+    let mut chosen_stdout = [0u8; 64];
+    let mut chosen_stdout_len: usize = 0;
+    let mut cpu_cnt: u16 = 0;
+
+    let mut cur = off_struct;
+    while cur + 4 <= struct_end {
+        let tok = u32::from_be(unsafe { read_unaligned(base_ptr.add(cur).cast::<u32>()) });
+        cur += 4;
+        match tok {
+            FDT_BEGIN_NODE => {
+                let name_start = cur;
+                while cur < struct_end && unsafe { *base_ptr.add(cur) } != 0 {
+                    cur += 1;
+                }
+                let name_len = cur - name_start;
+                // SAFETY: Bounded inside `struct_end`.
+                let name_slice = unsafe { core::slice::from_raw_parts(base_ptr.add(name_start), name_len) };
+                cur = ((cur + 1) + 3) & !3;
+
+                let (parent_addr, parent_size, parent_resmem) = if depth > 0 {
+                    (
+                        scopes[depth - 1].child_addr_cells,
+                        scopes[depth - 1].child_size_cells,
+                        scopes[depth - 1].is_reserved_mem,
+                    )
+                } else {
+                    (2, 2, false)
+                };
+
+                let prev_path_used = path_used;
+                if name_slice.is_empty() {
+                    path_buf[0] = b'/';
+                    path_used = 1;
+                } else {
+                    if path_used > 1 && path_used < path_buf.len() {
+                        path_buf[path_used] = b'/';
+                        path_used += 1;
+                    } else if path_used == 0 {
+                        path_buf[0] = b'/';
+                        path_used = 1;
+                    }
+                    let copy_n = name_slice.len().min(path_buf.len().saturating_sub(path_used));
+                    let mut k = 0usize;
+                    while k < copy_n {
+                        path_buf[path_used + k] = name_slice[k];
+                        k += 1;
+                    }
+                    path_used += copy_n;
+                }
+
+                if depth < scopes.len() {
+                    let mut sc = DtbNodeScope::empty();
+                    sc.path_start = prev_path_used;
+                    sc.path_len = path_used;
+                    sc.name_len = copy_trunc(&mut sc.name, name_slice);
+                    sc.addr_cells = parent_addr;
+                    sc.size_cells = parent_size;
+                    sc.child_addr_cells = 2;
+                    sc.child_size_cells = 1;
+                    sc.is_cpu = name_slice == b"cpus" || name_slice.starts_with(b"cpu@");
+                    sc.is_memory = name_slice == b"memory" || name_slice.starts_with(b"memory@");
+                    sc.is_reserved_mem = parent_resmem || name_slice == b"reserved-memory";
+                    sc.is_chosen = name_slice == b"chosen";
+                    sc.is_aliases = name_slice == b"aliases";
+                    sc.is_pcie = name_slice.starts_with(b"pcie@") || name_slice.starts_with(b"pci@");
+                    scopes[depth] = sc;
+                    depth += 1;
+                }
+            }
+            FDT_END_NODE => {
+                if depth > 0 {
+                    depth -= 1;
+                    let sc = scopes[depth];
+                    let reg0_base = if sc.reg_count > 0 { sc.regs[0].phys_addr } else { 0 };
+                    let reg0_size = if sc.reg_count > 0 { sc.regs[0].size } else { 0 };
+
+                    if sc.is_cpu && sc.name.starts_with(b"cpu@") {
+                        cpu_cnt = cpu_cnt.saturating_add(1);
+                    }
+                    if sc.is_intc && reg0_base != 0 && prof.intc_base == 0 {
+                        prof.intc_base = reg0_base;
+                    }
+                    if sc.is_timer && reg0_base != 0 && prof.timer_base == 0 {
+                        prof.timer_base = reg0_base;
+                    }
+                    if sc.is_pcie && reg0_base != 0 {
+                        let ebus = if reg0_size >= 0x10_0000 {
+                            let max_b = (reg0_size >> 20).saturating_sub(1).min(255) as u8;
+                            sc.bus_end.min(max_b)
+                        } else {
+                            sc.bus_end
+                        };
+                        register_segment(
+                            handoff,
+                            prof,
+                            PciSegmentDesc {
+                                ecam_base: reg0_base,
+                                segment_group: prof.segment_count as u16,
+                                start_bus: sc.bus_start,
+                                end_bus: ebus,
+                                active: 1,
+                                _pad: [0; 3],
+                            },
+                        );
+                    }
+                    if sc.is_serial && reg0_base != 0 && serial_cnt < serials.len() {
+                        let mut cand = DtbSerialCand::empty();
+                        cand.path_len = copy_trunc(&mut cand.path, &path_buf[..sc.path_len.min(path_buf.len())]);
+                        cand.base = reg0_base;
+                        serials[serial_cnt] = cand;
+                        serial_cnt += 1;
+                    }
+
+                    // Zero-Filter Rule: capture EVERY non-memory/non-cpu DTB node with `reg` resources
+                    if !sc.is_cpu && !sc.is_memory && !sc.is_reserved_mem && sc.reg_count > 0 {
+                        let cls = classify_compat_slice(&sc.compat[..sc.compat_len]);
+                        if let Some(udev) = alloc_universal_device(handoff) {
+                            udev.bus_type = BusType::DTBPlatform;
+                            udev.category = if cls == DeviceClass::Unknown {
+                                DeviceCategory::UnknownOrCustom
+                            } else {
+                                DeviceCategory::KnownClass(cls)
+                            };
+                            udev.present = 1;
+                            udev.irq_line = sc.irq_line;
+                            udev.bar_count = sc.reg_count;
+                            udev.bars = sc.regs;
+                            if sc.compat_len > 0 {
+                                udev.raw_identifier = sc.compat;
+                            } else {
+                                let _ = copy_trunc(&mut udev.raw_identifier, &sc.name[..sc.name_len]);
+                            }
+                            if !sc.is_pcie {
+                                let udev_copy = *udev;
+                                mirror_to_profile(prof, &udev_copy, cls);
+                            }
+                        }
+                    }
+
+                    path_used = sc.path_start;
+                }
+            }
+            FDT_PROP => {
+                if cur + 8 > struct_end {
+                    break;
+                }
+                let plen = u32::from_be(unsafe { read_unaligned(base_ptr.add(cur).cast::<u32>()) }) as usize;
+                let name_off = u32::from_be(unsafe { read_unaligned(base_ptr.add(cur + 4).cast::<u32>()) }) as usize;
+                cur += 8;
+                if cur + plen > struct_end {
+                    break;
+                }
+                let val_ptr = unsafe { base_ptr.add(cur) };
+                let str_ptr = unsafe { base_ptr.add(off_strings + name_off) };
+                let str_avail = strings_end.saturating_sub(off_strings + name_off);
+
+                if depth > 0 {
+                    let top = &mut scopes[depth - 1];
+                    if cstr_eq_bounded(str_ptr, str_avail, b"#address-cells") && plen == 4 {
+                        top.child_addr_cells = u32::from_be(unsafe { read_unaligned(val_ptr.cast::<u32>()) }).clamp(1, 4);
+                    } else if cstr_eq_bounded(str_ptr, str_avail, b"#size-cells") && plen == 4 {
+                        top.child_size_cells = u32::from_be(unsafe { read_unaligned(val_ptr.cast::<u32>()) }).min(4);
+                    } else if cstr_eq_bounded(str_ptr, str_avail, b"device_type") {
+                        let sl = unsafe { core::slice::from_raw_parts(val_ptr, plen) };
+                        if slice_contains_any(sl, &[b"cpu"]) {
+                            top.is_cpu = true;
+                        } else if slice_contains_any(sl, &[b"memory"]) {
+                            top.is_memory = true;
+                        } else if slice_contains_any(sl, &[b"pci"]) {
+                            top.is_pcie = true;
+                        }
+                    } else if cstr_eq_bounded(str_ptr, str_avail, b"compatible") {
+                        let sl = unsafe { core::slice::from_raw_parts(val_ptr, plen) };
+                        top.compat_len = copy_compatible_list(&mut top.compat, sl);
+                        if slice_contains_any(sl, &[b"pci-host-ecam-generic", b"pci-host-cam-generic"]) {
+                            top.is_pcie = true;
+                        }
+                        if slice_contains_any(
+                            sl,
+                            &[b"arm,gic-v3", b"arm,gic-400", b"arm,cortex-a15-gic", b"riscv,plic0", b"sifive,plic-1.0.0"],
+                        ) {
+                            top.is_intc = true;
+                        }
+                        if slice_contains_any(
+                            sl,
+                            &[b"riscv,clint0", b"sifive,clint0", b"arm,armv8-timer", b"arm,armv7-timer"],
+                        ) {
+                            top.is_timer = true;
+                        }
+                        if slice_contains_any(sl, &[b"arm,pl011", b"ns16550a", b"ns16550", b"snps,dw-apb-uart"]) {
+                            top.is_serial = true;
+                        }
+                    } else if cstr_eq_bounded(str_ptr, str_avail, b"reg") {
+                        let tuple_bytes = ((top.addr_cells + top.size_cells) as usize) * 4;
+                        if tuple_bytes > 0 {
+                            let mut off = 0usize;
+                            let mut rcnt = 0usize;
+                            while off + tuple_bytes <= plen && rcnt < MAX_MMIO_BARS {
+                                let base = read_be_cells(val_ptr, off, top.addr_cells);
+                                let sz = read_be_cells(val_ptr, off + (top.addr_cells as usize) * 4, top.size_cells);
+                                let is64 = top.addr_cells >= 2 || base > (u32::MAX as u64);
+                                top.regs[rcnt] = DeviceResource {
+                                    phys_addr: base,
+                                    size: sz,
+                                    flags: ResFlags::MMIO
+                                        | ResFlags::ACTIVE
+                                        | if is64 { ResFlags::BIT64 } else { 0 },
+                                    active: 1,
+                                    is_io: 0,
+                                    is_64bit: is64 as u8,
+                                    is_prefetchable: 0,
+                                };
+                                rcnt += 1;
+                                off += tuple_bytes;
+                            }
+                            top.reg_count = rcnt as u8;
+                        }
+                    } else if cstr_eq_bounded(str_ptr, str_avail, b"interrupts") && plen >= 4 {
+                        top.irq_line = u32::from_be(unsafe { read_unaligned(val_ptr.cast::<u32>()) });
+                    } else if cstr_eq_bounded(str_ptr, str_avail, b"bus-range") && plen == 8 {
+                        let b0 = u32::from_be(unsafe { read_unaligned(val_ptr.cast::<u32>()) });
+                        let b1 = u32::from_be(unsafe { read_unaligned(val_ptr.add(4).cast::<u32>()) });
+                        top.bus_start = b0.min(255) as u8;
+                        top.bus_end = b1.min(255) as u8;
+                    } else if top.is_chosen && cstr_eq_bounded(str_ptr, str_avail, b"stdout-path") && plen > 0 {
+                        let raw = unsafe { core::slice::from_raw_parts(val_ptr, plen) };
+                        let mut end = 0usize;
+                        while end < raw.len() && raw[end] != 0 && raw[end] != b':' {
+                            end += 1;
+                        }
+                        chosen_stdout_len = copy_trunc(&mut chosen_stdout, &raw[..end]);
+                    } else if top.is_aliases && alias_cnt < aliases.len() && plen > 0 {
+                        let key_slice = cstr_slice_bounded(str_ptr, str_avail);
+                        let raw = unsafe { core::slice::from_raw_parts(val_ptr, plen) };
+                        let mut end = 0usize;
+                        while end < raw.len() && raw[end] != 0 {
+                            end += 1;
+                        }
+                        let mut al = DtbAlias::empty();
+                        al.key_len = copy_trunc(&mut al.key, key_slice);
+                        al.path_len = copy_trunc(&mut al.path, &raw[..end]);
+                        aliases[alias_cnt] = al;
+                        alias_cnt += 1;
+                    }
+                }
+                cur += (plen + 3) & !3;
+            }
+            FDT_NOP => {}
+            FDT_END => break,
+            _ => break,
+        }
+    }
+
+    if cpu_cnt > 0 && prof.smp_cpu_count <= 1 {
+        prof.smp_cpu_count = cpu_cnt.min(255) as u8;
+    }
+
+    if handoff.serial_base == 0 && serial_cnt > 0 {
+        let mut target_path = [0u8; 64];
+        let mut target_len = chosen_stdout_len;
+        let _ = copy_trunc(&mut target_path, &chosen_stdout[..chosen_stdout_len]);
+        if target_len > 0 && target_path[0] != b'/' {
+            let mut a = 0usize;
+            while a < alias_cnt {
+                if aliases[a].key_len == target_len
+                    && aliases[a].key[..target_len] == target_path[..target_len]
+                {
+                    target_len = copy_trunc(&mut target_path, &aliases[a].path[..aliases[a].path_len]);
+                    break;
+                }
+                a += 1;
+            }
+        }
+        let mut matched_base = 0u64;
+        if target_len > 0 {
+            let mut s = 0usize;
+            while s < serial_cnt {
+                let sp = &serials[s];
+                if sp.path_len == target_len && sp.path[..target_len] == target_path[..target_len] {
+                    matched_base = sp.base;
+                    break;
+                }
+                s += 1;
+            }
+        }
+        if matched_base == 0 {
+            matched_base = serials[0].base;
+        }
+        if matched_base != 0 {
+            handoff.serial_addr_space = 1;
+            handoff.serial_base = matched_base;
+        }
+    }
+}
+
+/// Probes real BAR size (32-bit/64-bit MMIO or 32-bit I/O Port) using `0xFFFF_FFFF` write-back
+/// and safe Command register (`cfg + 0x04`) disable/restore.
+unsafe fn probe_pci_bar_size(
+    cfg: u64,
+    bar_off: u64,
+    bar_lo: u32,
+    is_io: bool,
+    is_64: bool,
+    disable_decode: bool,
+) -> u64 {
+    let orig_cmd = unsafe { mmio_read_u32(cfg + 0x04) };
+    if disable_decode {
+        unsafe { mmio_write_u32(cfg + 0x04, orig_cmd & !0x0003) };
+    }
+    let orig_hi = if is_64 && !is_io {
+        unsafe { mmio_read_u32(cfg + bar_off + 4) }
+    } else {
+        0
+    };
+    unsafe { mmio_write_u32(cfg + bar_off, 0xFFFF_FFFF) };
+    if is_64 && !is_io {
+        unsafe { mmio_write_u32(cfg + bar_off + 4, 0xFFFF_FFFF) };
+    }
+    let mask_lo = unsafe { mmio_read_u32(cfg + bar_off) };
+    let mask_hi = if is_64 && !is_io {
+        unsafe { mmio_read_u32(cfg + bar_off + 4) }
+    } else {
+        0xFFFF_FFFF
+    };
+    // Restore original BAR value(s) before re-enabling Command decode bits.
+    unsafe { mmio_write_u32(cfg + bar_off, bar_lo) };
+    if is_64 && !is_io {
+        unsafe { mmio_write_u32(cfg + bar_off + 4, orig_hi) };
+    }
+    if disable_decode {
+        unsafe { mmio_write_u32(cfg + 0x04, orig_cmd) };
+    }
+
+    if is_io {
+        let mask_io = (mask_lo & 0xFFFF_FFFC) | 0xFFFF_0000;
+        if mask_io == 0 || mask_io == 0xFFFF_FFFC {
+            8
+        } else {
+            ((!mask_io).wrapping_add(1) as u64).clamp(4, 0x1000)
+        }
+    } else if is_64 {
+        let mask64 = ((mask_hi as u64) << 32) | ((mask_lo & 0xFFFF_FFF0) as u64);
+        if mask64 == 0 || mask64 == u64::MAX {
+            0x1000
+        } else {
+            (!mask64).wrapping_add(1).clamp(0x1000, 0x4000_0000)
+        }
+    } else {
+        let mask32 = mask_lo & 0xFFFF_FFF0;
+        if mask32 == 0 || mask32 == 0xFFFF_FFF0 {
+            0x1000
+        } else {
+            ((!mask32).wrapping_add(1) as u64).clamp(0x1000, 0x4000_0000)
+        }
+    }
+}
+
+fn format_pci_raw_ident(
+    dst: &mut [u8; 64],
+    vid: u16,
+    did: u16,
+    cc: u8,
+    sc: u8,
+    pif: u8,
+) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let prefix = b"PCI\\VEN_";
+    let mut pos = copy_trunc(dst, prefix);
+    let mut push_hex4 = |v: u16| {
+        if pos + 4 <= dst.len() {
+            dst[pos] = HEX[((v >> 12) & 0xF) as usize];
+            dst[pos + 1] = HEX[((v >> 8) & 0xF) as usize];
+            dst[pos + 2] = HEX[((v >> 4) & 0xF) as usize];
+            dst[pos + 3] = HEX[(v & 0xF) as usize];
+            pos += 4;
+        }
+    };
+    push_hex4(vid);
+    pos += copy_trunc(&mut dst[pos..], b"&DEV_");
+    push_hex4(did);
+    pos += copy_trunc(&mut dst[pos..], b"&CC_");
+    if pos + 6 <= dst.len() {
+        dst[pos] = HEX[(cc >> 4) as usize];
+        dst[pos + 1] = HEX[(cc & 0xF) as usize];
+        dst[pos + 2] = HEX[(sc >> 4) as usize];
+        dst[pos + 3] = HEX[(sc & 0xF) as usize];
+        dst[pos + 4] = HEX[(pif >> 4) as usize];
+        dst[pos + 5] = HEX[(pif & 0xF) as usize];
+    }
+}
+
+/// Traverses PCIe Capabilities list for MSI (0x05), MSI-X (0x11), Vendor-Specific (0x09),
+/// and total capability count.
+unsafe fn scan_pcie_caps(cfg: u64, status_word: u16) -> (u8, u8, u8, u8, u16) {
+    if (status_word & 0x0010) == 0 {
+        return (0, 0, 0, 0, 0);
+    }
+    let mut cap_ptr = (unsafe { mmio_read_u32(cfg + 0x34) } & 0xFC) as u8;
+    let mut msi_off = 0u8;
+    let mut msix_off = 0u8;
+    let mut vendor_off = 0u8;
+    let mut cap_count = 0u8;
+    let mut msix_vectors = 0u16;
+    let mut visited = [0u64; 1]; // tracks offsets >> 2 (0..63)
+
+    let mut steps = 0usize;
+    while cap_ptr >= 0x40 && steps < 48 {
+        let slot = ((cap_ptr >> 2) & 0x3F) as usize;
+        if (visited[0] & (1u64 << slot)) != 0 {
+            break;
+        }
+        visited[0] |= 1u64 << slot;
+        // SAFETY: Valid PCI config offset `>= 0x40` inside 4KB ECAM config space.
+        let hdr = unsafe { mmio_read_u32(cfg + cap_ptr as u64) };
+        let cap_id = (hdr & 0xFF) as u8;
+        let next = ((hdr >> 8) & 0xFC) as u8;
+        cap_count = cap_count.saturating_add(1);
+        match cap_id {
+            0x05 if msi_off == 0 => msi_off = cap_ptr,
+            0x09 if vendor_off == 0 => vendor_off = cap_ptr,
+            0x11 if msix_off == 0 => {
+                msix_off = cap_ptr;
+                let ctrl = ((hdr >> 16) & 0xFFFF) as u16;
+                msix_vectors = (ctrl & 0x07FF).saturating_add(1);
+            }
+            _ => {}
+        }
+        cap_ptr = next;
+        steps += 1;
+    }
+    (msi_off, msix_off, vendor_off, cap_count, msix_vectors)
+}
+
+fn scan_pcie_segment(
+    seg: PciSegmentDesc,
+    fb_phys: u64,
+    fb_size: u64,
+    handoff: &mut BootHandoff,
+    prof: &mut SavedHardwareProfile,
+) {
+    if seg.active == 0 || seg.ecam_base == 0 || seg.start_bus > seg.end_bus {
+        return;
+    }
+    let mut bus: u8 = seg.start_bus;
+    loop {
         let mut dev: u8 = 0;
         while dev < 32 {
             let mut func: u8 = 0;
             while func < 8 {
-                if (prof.node_count as usize) >= MAX_HARDWARE_NODES {
+                if (handoff.device_count as usize) >= MAX_UNIVERSAL_DEVICES {
                     return;
                 }
-                let cfg = ecam
-                    .wrapping_add((bus as u64) << 20)
+                let bus_off = (bus.saturating_sub(seg.start_bus)) as u64;
+                let cfg = seg
+                    .ecam_base
+                    .wrapping_add(bus_off << 20)
                     .wrapping_add((dev as u64) << 15)
                     .wrapping_add((func as u64) << 12);
                 // SAFETY: Reading PCIe ECAM configuration register 0 under identity map.
                 let vid_did = unsafe { mmio_read_u32(cfg) };
-                if vid_did == 0xFFFF_FFFF || (vid_did & 0xFFFF) == 0xFFFF {
+                let vendor_id = (vid_did & 0xFFFF) as u16;
+                let device_id = ((vid_did >> 16) & 0xFFFF) as u16;
+                if vid_did == 0xFFFF_FFFF || vendor_id == 0xFFFF || vendor_id == 0x0000 {
                     if func == 0 {
                         break;
                     }
@@ -2729,50 +3953,127 @@ fn scan_pcie_ecam(prof: &mut SavedHardwareProfile) {
                     continue;
                 }
 
+                let cmd_status = unsafe { mmio_read_u32(cfg + 0x04) };
+                let status_word = ((cmd_status >> 16) & 0xFFFF) as u16;
                 let class_reg = unsafe { mmio_read_u32(cfg + 0x08) };
+                let revision_id = (class_reg & 0xFF) as u8;
                 let prog_if = ((class_reg >> 8) & 0xFF) as u8;
                 let subclass = ((class_reg >> 16) & 0xFF) as u8;
                 let class_code = ((class_reg >> 24) & 0xFF) as u8;
                 let hdr_type = ((unsafe { mmio_read_u32(cfg + 0x0C) } >> 16) & 0xFF) as u8;
                 let irq_reg = unsafe { mmio_read_u32(cfg + 0x3C) };
                 let irq_line = (irq_reg & 0xFF) as u32;
+                let irq_pin = ((irq_reg >> 8) & 0xFF) as u8;
 
-                let mut node = HardwareNode::empty();
-                node.bus = bus;
-                node.device = dev;
-                node.function = func;
-                node.class_code = class_code;
-                node.subclass = subclass;
-                node.prog_if = prog_if;
-                node.logical_class = classify_pci(class_code, subclass, prog_if);
-                node.present = 1;
-                node.irq_vector = irq_line;
+                let (subsys_vid, subsys_id) = if (hdr_type & 0x7F) == 0 {
+                    let ss = unsafe { mmio_read_u32(cfg + 0x2C) };
+                    ((ss & 0xFFFF) as u16, ((ss >> 16) & 0xFFFF) as u16)
+                } else {
+                    (0, 0)
+                };
 
-                if (hdr_type & 0x7F) == 0 {
-                    let bar0 = unsafe { mmio_read_u32(cfg + 0x10) };
-                    if bar0 != 0 && (bar0 & 0x1) == 0 {
-                        let is_64 = ((bar0 >> 1) & 0x3) == 0x2;
-                        let phys = if is_64 {
-                            let bar1 = unsafe { mmio_read_u32(cfg + 0x14) };
-                            ((bar1 as u64) << 32) | ((bar0 & 0xFFFF_FFF0) as u64)
+                let (msi_off, msix_off, vendor_off, cap_cnt, msix_vecs) =
+                    unsafe { scan_pcie_caps(cfg, status_word) };
+
+                let logical = classify_pci(class_code, subclass, prog_if);
+
+                let mut bars = [DeviceResource::empty(); MAX_MMIO_BARS];
+                let mut bar_cnt = 0u8;
+                let max_bars_for_hdr = if (hdr_type & 0x7F) == 0 { MAX_MMIO_BARS } else { 2 };
+                let mut bar_idx = 0usize;
+                while bar_idx < max_bars_for_hdr {
+                    let bar_off = (0x10 + bar_idx * 4) as u64;
+                    let bar_lo = unsafe { mmio_read_u32(cfg + bar_off) };
+                    if bar_lo != 0 {
+                        let is_io = (bar_lo & 0x1) != 0;
+                        let is_64 = !is_io && ((bar_lo >> 1) & 0x3) == 0x2;
+                        let phys = if is_io {
+                            (bar_lo & 0xFFFF_FFFC) as u64
+                        } else if is_64 && bar_idx + 1 < max_bars_for_hdr {
+                            let bar_hi = unsafe { mmio_read_u32(cfg + bar_off + 4) };
+                            ((bar_hi as u64) << 32) | ((bar_lo & 0xFFFF_FFF0) as u64)
                         } else {
-                            (bar0 & 0xFFFF_FFF0) as u64
+                            (bar_lo & 0xFFFF_FFF0) as u64
                         };
-                        node.bar_count = 1;
-                        node.bars[0] = MmioBar {
-                            phys_addr: phys,
-                            size: 0x10000,
-                            is_prefetchable: ((bar0 >> 3) & 0x1) as u8,
-                            is_64bit: is_64 as u8,
-                            active: 1,
-                            _pad: 0,
-                        };
+                        if phys != 0 {
+                            let is_active_gop = !is_io && class_code == 0x03 && fb_phys != 0 && phys == fb_phys;
+                            let bar_sz = if is_active_gop {
+                                fb_size.max(0x10000)
+                            } else {
+                                // SAFETY: Safely probes 32/64-bit MMIO or I/O BAR size with restore.
+                                unsafe { probe_pci_bar_size(cfg, bar_off, bar_lo, is_io, is_64, true) }
+                            };
+                            let prefetch = if !is_io && ((bar_lo >> 3) & 0x1) != 0 { 1 } else { 0 };
+                            let bslot = bar_cnt as usize;
+                            if bslot < MAX_MMIO_BARS {
+                                let flags = ResFlags::ACTIVE
+                                    | if is_io { ResFlags::IO_PORT } else { ResFlags::MMIO }
+                                    | if prefetch != 0 { ResFlags::PREFETCHABLE } else { 0 }
+                                    | if is_64 { ResFlags::BIT64 } else { 0 };
+                                bars[bslot] = DeviceResource {
+                                    phys_addr: phys,
+                                    size: bar_sz,
+                                    flags,
+                                    active: 1,
+                                    is_io: is_io as u8,
+                                    is_64bit: is_64 as u8,
+                                    is_prefetchable: prefetch,
+                                };
+                                bar_cnt += 1;
+                            }
+                        }
+                        if is_64 {
+                            bar_idx += 2;
+                            continue;
+                        }
                     }
+                    bar_idx += 1;
                 }
 
-                let idx = prof.node_count as usize;
-                prof.nodes[idx] = node;
-                prof.node_count += 1;
+                // Zero-Filter Rule: append EVERY PCIe device (known OR Class 0xFF / custom FPGA)
+                if let Some(udev) = alloc_universal_device(handoff) {
+                    udev.category = if logical == DeviceClass::Unknown {
+                        DeviceCategory::UnknownOrCustom
+                    } else {
+                        DeviceCategory::KnownClass(logical)
+                    };
+                    udev.bus_type = BusType::PCIe;
+                    udev.present = 1;
+                    udev.bus = bus;
+                    udev.device = dev;
+                    udev.function = func;
+                    udev.class_code = class_code;
+                    udev.subclass = subclass;
+                    udev.prog_if = prog_if;
+                    udev.revision_id = revision_id;
+                    udev.bar_count = bar_cnt;
+                    udev.irq_pin = irq_pin;
+                    udev.segment_group = seg.segment_group;
+                    udev.vendor_id = vendor_id;
+                    udev.device_id = device_id;
+                    udev.subsystem_vendor_id = subsys_vid;
+                    udev.subsystem_id = subsys_id;
+                    udev.msi_offset = msi_off;
+                    udev.msix_offset = msix_off;
+                    udev.vendor_cap_offset = vendor_off;
+                    udev.raw_config_cap_count = cap_cnt;
+                    udev.irq_line = irq_line;
+                    udev.bars = bars;
+                    format_pci_raw_ident(
+                        &mut udev.raw_identifier,
+                        vendor_id,
+                        device_id,
+                        class_code,
+                        subclass,
+                        prog_if,
+                    );
+                    let udev_copy = *udev;
+                    mirror_to_profile(prof, &udev_copy, logical);
+                    if (prof.node_count as usize) > 0 && msix_vecs > 0 {
+                        let pn = (prof.node_count as usize) - 1;
+                        prof.nodes[pn].msi_x_count = msix_vecs;
+                    }
+                }
 
                 if func == 0 && (hdr_type & 0x80) == 0 {
                     break;
@@ -2781,11 +4082,60 @@ fn scan_pcie_ecam(prof: &mut SavedHardwareProfile) {
             }
             dev += 1;
         }
-        bus += 1;
+        if bus == seg.end_bus {
+            break;
+        }
+        bus = bus.wrapping_add(1);
     }
 }
 
-/// Runs Zero-Knowledge ACPI/DTB/PCIe scan and seals an `AHWP9` `SavedHardwareProfile`.
+/// Sorts discovered memory regions by base address and merges adjacent/overlapping same-kind blocks.
+pub fn normalize_and_merge_regions(handoff: &mut BootHandoff) {
+    let n = handoff.region_count.min(handoff.regions.len());
+    if n <= 1 {
+        return;
+    }
+    // Insertion sort by `base` (max 128 elements, zero heap)
+    let mut i = 1usize;
+    while i < n {
+        let key = handoff.regions[i];
+        let mut j = i;
+        while j > 0 && handoff.regions[j - 1].base > key.base {
+            handoff.regions[j] = handoff.regions[j - 1];
+            j -= 1;
+        }
+        handoff.regions[j] = key;
+        i += 1;
+    }
+    let mut out = 0usize;
+    let mut k = 0usize;
+    while k < n {
+        let cur = handoff.regions[k];
+        if cur.length == 0 || cur.kind == 0 {
+            k += 1;
+            continue;
+        }
+        if out > 0 {
+            let prev = &mut handoff.regions[out - 1];
+            let prev_end = prev.base.saturating_add(prev.length);
+            if prev.kind == cur.kind && prev_end >= cur.base {
+                let cur_end = cur.base.saturating_add(cur.length);
+                if cur_end > prev_end {
+                    prev.length = cur_end.saturating_sub(prev.base);
+                }
+                k += 1;
+                continue;
+            }
+        }
+        handoff.regions[out] = cur;
+        out += 1;
+        k += 1;
+    }
+    handoff.region_count = out;
+}
+
+/// Runs Zero-Filter ACPI/DTB/Multi-Segment PCIe scan and seals an `AHWP9` profile
+/// while retaining all up-to-256 known + unknown/custom devices in `handoff.devices`.
 pub fn perform_full_scan(handoff: &mut BootHandoff, isa: IsaKind) -> SavedHardwareProfile {
     let mut prof = SavedHardwareProfile::empty();
     prof.isa = isa;
@@ -2793,12 +4143,22 @@ pub fn perform_full_scan(handoff: &mut BootHandoff, isa: IsaKind) -> SavedHardwa
     prof.generation = 1;
     prof.fb = handoff.fb;
 
+    normalize_and_merge_regions(handoff);
+    handoff.acpi_table_count = 0;
+    handoff.device_count = 0;
+
     if handoff.rsdp_phys != 0 {
         parse_acpi_tables(handoff.rsdp_phys, handoff, &mut prof);
-        scan_pcie_ecam(&mut prof);
     }
     if handoff.dtb_phys != 0 {
-        scan_dtb_basic(handoff.dtb_phys, &mut prof);
+        parse_dtb_full(handoff.dtb_phys, handoff, &mut prof);
+    }
+
+    let mut s = 0usize;
+    while s < prof.segment_count as usize && s < MAX_PCIE_SEGMENTS {
+        let seg = prof.segments[s];
+        scan_pcie_segment(seg, handoff.fb.phys_addr, handoff.fb.size_bytes, handoff, &mut prof);
+        s += 1;
     }
 
     if prof.node_count == 0 && handoff.fb.phys_addr != 0 {
@@ -2816,20 +4176,37 @@ pub fn perform_full_scan(handoff: &mut BootHandoff, isa: IsaKind) -> SavedHardwa
         };
         prof.nodes[0] = node;
         prof.node_count = 1;
+
+        if let Some(udev) = alloc_universal_device(handoff) {
+            udev.category = DeviceCategory::KnownClass(DeviceClass::DisplayGpu);
+            udev.bus_type = BusType::CustomMmio;
+            udev.present = 1;
+            udev.bar_count = 1;
+            let _ = copy_trunc(&mut udev.raw_identifier, b"UEFI\\GOP_FRAMEBUFFER");
+            udev.bars[0] = DeviceResource {
+                phys_addr: handoff.fb.phys_addr,
+                size: handoff.fb.size_bytes,
+                flags: ResFlags::MMIO | ResFlags::PREFETCHABLE | ResFlags::BIT64 | ResFlags::ACTIVE,
+                active: 1,
+                is_io: 0,
+                is_64bit: 1,
+                is_prefetchable: 1,
+            };
+        }
     }
 
     prof.seal();
     prof
 }
 
-/// Emits a zero-hardcoded-address message to dynamically discovered ACPI SPCR UART.
+/// Emits a zero-hardcoded-address message to dynamically discovered ACPI SPCR / DTB UART.
 pub fn emit_dynamic_serial(addr_space: u8, base: u64, msg: &[u8]) {
     if addr_space == 0 || base == 0 {
         return;
     }
     if addr_space == 1 {
         for &b in msg {
-            // SAFETY: `base` discovered dynamically from ACPI SPCR table.
+            // SAFETY: `base` discovered dynamically from ACPI SPCR or DTB table.
             unsafe { write_volatile(base as *mut u8, b) };
         }
     } else if addr_space == 2 {
@@ -2888,6 +4265,7 @@ pub struct SynthOps {
     pub emit_serial: SynthOpFn,
     pub handoff_os: SynthOpFn,
     pub handoff_gui: SynthOpFn,
+    pub enter_idle_tick: SynthOpFn,
 }
 
 /// Live execution context passed in the first register to synthesized native code.
@@ -2917,7 +4295,7 @@ pub struct SynthRuntimeCtx {
     pub synthesized_bytes: u32,
     pub steps_executed: u32,
     pub gui_rc: i32,
-    pub _pad1: u32,
+    pub gui_frame_seq: u32,
 }
 
 struct CodeBuf {
@@ -2978,6 +4356,7 @@ fn resolve_op_addr(opcode: u16, ops: &SynthOps) -> Option<u64> {
         Akb9IrOp::EMIT_SERIAL => ops.emit_serial as usize as u64,
         Akb9IrOp::HANDOFF_OS => ops.handoff_os as usize as u64,
         Akb9IrOp::HANDOFF_GUI => ops.handoff_gui as usize as u64,
+        Akb9IrOp::ENTER_IDLE_LOOP => ops.enter_idle_tick as usize as u64,
         _ => return None,
     };
     Some(addr)
@@ -3015,8 +4394,23 @@ pub fn emit_x86_64(
                 }
             }
             Akb9IrOp::ENTER_IDLE_LOOP => {
-                // hlt; jmp -3 (infinite low-power idle loop)
-                if !cb.push_bytes(&[0xF4, 0xEB, 0xFD]) {
+                let fn_addr = resolve_op_addr(Akb9IrOp::ENTER_IDLE_LOOP, ops)?;
+                let loop_start = cb.len;
+                // mov rcx, r12; mov rdx, imm64; mov rax, fn_addr; call rax; pause; jmp loop_start
+                if !cb.push_bytes(&[0x4C, 0x89, 0xE1]) {
+                    return None;
+                }
+                if !cb.push_bytes(&[0x48, 0xBA]) || !cb.push_u64(inst.imm64) {
+                    return None;
+                }
+                if !cb.push_bytes(&[0x48, 0xB8]) || !cb.push_u64(fn_addr) {
+                    return None;
+                }
+                if !cb.push_bytes(&[0xFF, 0xD0, 0xF3, 0x90]) {
+                    return None;
+                }
+                let rel = (loop_start as i64 - (cb.len as i64 + 5)) as i32;
+                if !cb.push_u8(0xE9) || !cb.push_bytes(&rel.to_le_bytes()) {
                     return None;
                 }
             }
@@ -3103,7 +4497,23 @@ pub fn emit_aarch64(
                 }
             }
             Akb9IrOp::ENTER_IDLE_LOOP => {
-                if !cb.push_u32(0xD503_207F) || !cb.push_u32(0x17FF_FFFF) {
+                let fn_addr = resolve_op_addr(Akb9IrOp::ENTER_IDLE_LOOP, ops)?;
+                let loop_start = cb.len;
+                if !cb.push_u32(0xAA13_03E0) {
+                    return None;
+                }
+                if !aarch64_emit_mov64(&mut cb, 1, inst.imm64) {
+                    return None;
+                }
+                if !aarch64_emit_mov64(&mut cb, 16, fn_addr) {
+                    return None;
+                }
+                // blr x16; yield; b loop_start
+                if !cb.push_u32(0xD63F_0200) || !cb.push_u32(0xD503_203F) {
+                    return None;
+                }
+                let delta_words = ((loop_start as isize) - (cb.len as isize)) / 4;
+                if !cb.push_u32(0x1400_0000 | ((delta_words as u32) & 0x03FF_FFFF)) {
                     return None;
                 }
             }
@@ -3199,7 +4609,26 @@ pub fn emit_riscv64(
                 }
             }
             Akb9IrOp::ENTER_IDLE_LOOP => {
-                if !cb.push_u32(0x1050_0073) || !cb.push_u32(0xFFDF_F06F) {
+                let fn_addr = resolve_op_addr(Akb9IrOp::ENTER_IDLE_LOOP, ops)?;
+                let loop_start = cb.len;
+                if !cb.push_u32(0x0004_8513) {
+                    return None;
+                }
+                if !riscv64_emit_li64(&mut cb, 11, inst.imm64) {
+                    return None;
+                }
+                if !riscv64_emit_li64(&mut cb, 5, fn_addr) {
+                    return None;
+                }
+                if !cb.push_u32(0x0002_80E7) || !cb.push_u32(0x0000_0013) {
+                    return None;
+                }
+                let imm = ((loop_start as isize) - (cb.len as isize)) as i32 as u32;
+                let j_imm = ((imm & 0x0010_0000) << 11)
+                    | ((imm & 0x0000_07FE) << 20)
+                    | ((imm & 0x0000_0800) << 9)
+                    | (imm & 0x000F_F000);
+                if !cb.push_u32(0x0000_006F | j_imm) {
                     return None;
                 }
             }
@@ -3304,7 +4733,13 @@ const EFI_LOADER_CODE: u32 = 1;
 const EFI_LOADER_DATA: u32 = 2;
 const EFI_BOOT_SERVICES_CODE: u32 = 3;
 const EFI_BOOT_SERVICES_DATA: u32 = 4;
+const EFI_RUNTIME_SERVICES_CODE: u32 = 5;
+const EFI_RUNTIME_SERVICES_DATA: u32 = 6;
 const EFI_CONVENTIONAL_MEMORY: u32 = 7;
+const EFI_ACPI_RECLAIM_MEMORY: u32 = 9;
+const EFI_ACPI_MEMORY_NVS: u32 = 10;
+const EFI_MEMORY_MAPPED_IO: u32 = 11;
+const EFI_MEMORY_MAPPED_IO_PORT_SPACE: u32 = 12;
 const EFI_FILE_MODE_READ: u64 = 0x0000_0000_0000_0001;
 const EFI_FILE_MODE_WRITE: u64 = 0x0000_0000_0000_0002;
 const EFI_FILE_MODE_CREATE: u64 = 0x8000_0000_0000_0000;
@@ -3581,23 +5016,7 @@ struct StaticCell<T>(UnsafeCell<T>);
 unsafe impl<T> Sync for StaticCell<T> {}
 
 static SYNTH_CTX: StaticCell<SynthRuntimeCtx> = StaticCell(UnsafeCell::new(SynthRuntimeCtx {
-    handoff: BootHandoff {
-        isa: IsaKind::Unknown,
-        serial_addr_space: 0,
-        kaslr_active: 0,
-        _pad: [0; 5],
-        hhdm_offset: 0,
-        rsdp_phys: 0,
-        dtb_phys: 0,
-        serial_base: 0,
-        fb: FbInfo::empty(),
-        region_count: 0,
-        regions: [MemRegion::empty(); 16],
-        module_count: 0,
-        modules: [BootModule::empty(); MAX_BOOT_MODULES],
-        boot_profile_phys: 0,
-        boot_profile_len: 0,
-    },
+    handoff: BootHandoff::empty(),
     profile: SavedHardwareProfile::empty(),
     os_entry_addr: 0,
     drv_entry_addr: 0,
@@ -3621,7 +5040,7 @@ static SYNTH_CTX: StaticCell<SynthRuntimeCtx> = StaticCell(UnsafeCell::new(Synth
     synthesized_bytes: 0,
     steps_executed: 0,
     gui_rc: 0,
-    _pad1: 0,
+    gui_frame_seq: 0,
 }));
 
 static NATIVE_CACHE_HDR: StaticCell<NativeCacheHeader> = StaticCell(UnsafeCell::new(NativeCacheHeader {
@@ -3638,11 +5057,107 @@ static GUI_EVENT_RING: SpscRing<IpcMessage, 64> = SpscRing::new();
 static MMAP_BUF: StaticCell<[u8; 65536]> = StaticCell(UnsafeCell::new([0u8; 65536]));
 static STORAGE_CAP: StaticCell<CapabilityToken> = StaticCell(UnsafeCell::new(CapabilityToken::empty()));
 
-// Zero-heap MMU page-isolation descriptor table & SMP per-core runqueues
-const MAX_MMU_DESCS: usize = 64;
-static MMU_ISOLATION_PTE_TABLE: StaticCell<[u64; MAX_MMU_DESCS]> = StaticCell(UnsafeCell::new([0u64; MAX_MMU_DESCS]));
+// Zero-heap hardware MMU tables (4KB-aligned) + SMP per-core runqueues + CPU trap tables
 const MAX_SMP_CORES: usize = 16;
 static SMP_RUNQUEUE_LOAD: StaticCell<[u32; MAX_SMP_CORES]> = StaticCell(UnsafeCell::new([0u32; MAX_SMP_CORES]));
+
+#[repr(C, align(4096))]
+struct PtPage([u64; 512]);
+const ZERO_PT: PtPage = PtPage([0; 512]);
+
+#[cfg(target_arch = "x86_64")]
+static X86_PML4: StaticCell<PtPage> = StaticCell(UnsafeCell::new(ZERO_PT));
+#[cfg(target_arch = "x86_64")]
+static X86_PDPT: StaticCell<PtPage> = StaticCell(UnsafeCell::new(ZERO_PT));
+#[cfg(target_arch = "x86_64")]
+static X86_PD_LOW: StaticCell<[PtPage; 4]> = StaticCell(UnsafeCell::new([ZERO_PT; 4]));
+#[cfg(target_arch = "x86_64")]
+static X86_PD_HIGH: StaticCell<[PtPage; 8]> = StaticCell(UnsafeCell::new([ZERO_PT; 8]));
+#[cfg(target_arch = "x86_64")]
+static X86_PD_HIGH_GB: StaticCell<[u16; 8]> = StaticCell(UnsafeCell::new([0xFFFF; 8]));
+
+#[cfg(target_arch = "x86_64")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct X86IdtEntry {
+    offset_lo: u16,
+    selector: u16,
+    ist: u8,
+    type_attr: u8,
+    offset_mid: u16,
+    offset_hi: u32,
+    zero: u32,
+}
+
+#[cfg(target_arch = "x86_64")]
+#[repr(C, packed)]
+struct X86Idtr {
+    limit: u16,
+    base: u64,
+}
+
+#[cfg(target_arch = "x86_64")]
+static X86_IDT: StaticCell<[X86IdtEntry; 256]> = StaticCell(UnsafeCell::new([X86IdtEntry {
+    offset_lo: 0,
+    selector: 0,
+    ist: 0,
+    type_attr: 0,
+    offset_mid: 0,
+    offset_hi: 0,
+    zero: 0,
+}; 256]));
+
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    ".global ak_loader_x86_isr_noerr",
+    "ak_loader_x86_isr_noerr:",
+    "iretq",
+    ".global ak_loader_x86_isr_err",
+    "ak_loader_x86_isr_err:",
+    "add rsp, 8",
+    "iretq",
+);
+
+#[cfg(target_arch = "x86_64")]
+extern "C" {
+    fn ak_loader_x86_isr_noerr();
+    fn ak_loader_x86_isr_err();
+}
+
+#[cfg(target_arch = "aarch64")]
+static AA64_L1_TABLE: StaticCell<PtPage> = StaticCell(UnsafeCell::new(ZERO_PT));
+
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    ".balign 2048",
+    ".global ak_loader_aa64_vbar",
+    "ak_loader_aa64_vbar:",
+    ".rept 16",
+    "eret",
+    ".balign 128",
+    ".endr",
+);
+
+#[cfg(target_arch = "aarch64")]
+extern "C" {
+    static ak_loader_aa64_vbar: u8;
+}
+
+#[cfg(target_arch = "riscv64")]
+static RV64_SV39_ROOT: StaticCell<PtPage> = StaticCell(UnsafeCell::new(ZERO_PT));
+
+#[cfg(target_arch = "riscv64")]
+core::arch::global_asm!(
+    ".balign 4",
+    ".global ak_loader_rv64_stvec",
+    "ak_loader_rv64_stvec:",
+    "sret",
+);
+
+#[cfg(target_arch = "riscv64")]
+extern "C" {
+    static ak_loader_rv64_stvec: u8;
+}
 
 // ---------------------------------------------------------------------------
 // Cross-Module Driver Block Bridge (OS -> Bootloader -> abanto-drivers.adm)
@@ -3707,6 +5222,156 @@ fn op_scan_check_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
 }
 
 #[cfg(target_arch = "x86_64")]
+fn is_uc_2m_range(addr: u64, ctx: &SynthRuntimeCtx) -> bool {
+    let p_end = addr.saturating_add(0x20_0000);
+    let overlaps = |base: u64, size: u64| -> bool {
+        if base == 0 {
+            return false;
+        }
+        let end = base.saturating_add(size.max(0x1000));
+        addr < end && base < p_end
+    };
+    if overlaps(ctx.handoff.fb.phys_addr, ctx.handoff.fb.size_bytes)
+        || overlaps(ctx.profile.intc_base, 0x1000)
+        || overlaps(ctx.profile.timer_base, 0x1000)
+        || overlaps(ctx.profile.ecam_base, 0x10_0000)
+    {
+        return true;
+    }
+    let mut s = 0usize;
+    while s < ctx.profile.segment_count as usize && s < abanto_abi::MAX_PCIE_SEGMENTS {
+        let seg = ctx.profile.segments[s];
+        if seg.active != 0 {
+            let sz = (seg.end_bus.saturating_sub(seg.start_bus) as u64 + 1) << 20;
+            if overlaps(seg.ecam_base, sz) {
+                return true;
+            }
+        }
+        s += 1;
+    }
+    let mut r = 0usize;
+    while r < ctx.handoff.region_count && r < ctx.handoff.regions.len() {
+        let reg = ctx.handoff.regions[r];
+        if reg.kind == 2 && overlaps(reg.base, reg.length) {
+            return true;
+        }
+        r += 1;
+    }
+    let ncnt = (ctx.profile.node_count as usize).min(abanto_abi::MAX_HARDWARE_NODES);
+    let mut n = 0usize;
+    while n < ncnt {
+        let mut b = 0usize;
+        while b < (ctx.profile.nodes[n].bar_count as usize).min(abanto_abi::MAX_MMIO_BARS) {
+            let bar = ctx.profile.nodes[n].bars[b];
+            if bar.active != 0 && overlaps(bar.phys_addr, bar.size) {
+                return true;
+            }
+            b += 1;
+        }
+        n += 1;
+    }
+    let dcnt = (ctx.handoff.device_count as usize).min(abanto_abi::MAX_UNIVERSAL_DEVICES);
+    let mut d = 0usize;
+    while d < dcnt {
+        let udev = &ctx.handoff.devices[d];
+        let bcnt = (udev.bar_count as usize).min(abanto_abi::MAX_MMIO_BARS);
+        let mut b = 0usize;
+        while b < bcnt {
+            let bar = udev.bars[b];
+            if bar.active != 0 && bar.is_io == 0 && overlaps(bar.phys_addr, bar.size) {
+                return true;
+            }
+            b += 1;
+        }
+        d += 1;
+    }
+    false
+}
+
+#[cfg(target_arch = "x86_64")]
+fn ensure_x86_pd_for_gb(
+    gb_slot: usize,
+    pdpt: &mut PtPage,
+    pd_low: &mut [PtPage; 4],
+    pd_high: &mut [PtPage; 8],
+    pd_high_gb: &mut [u16; 8],
+) -> Option<&'static mut PtPage> {
+    if gb_slot < 4 {
+        let ptr = (&mut pd_low[gb_slot]) as *mut PtPage;
+        pdpt.0[gb_slot] = (ptr as u64) | 0x03;
+        return Some(unsafe { &mut *ptr });
+    }
+    let mut h = 0usize;
+    while h < 8 {
+        if pd_high_gb[h] == gb_slot as u16 {
+            let ptr = (&mut pd_high[h]) as *mut PtPage;
+            return Some(unsafe { &mut *ptr });
+        }
+        if pd_high_gb[h] == 0xFFFF {
+            pd_high_gb[h] = gb_slot as u16;
+            let ptr = (&mut pd_high[h]) as *mut PtPage;
+            pdpt.0[gb_slot] = (ptr as u64) | 0x03;
+            return Some(unsafe { &mut *ptr });
+        }
+        h += 1;
+    }
+    None
+}
+
+#[cfg(target_arch = "x86_64")]
+fn map_x86_high_2m(
+    base: u64,
+    size: u64,
+    uc: bool,
+    pdpt: &mut PtPage,
+    pd_low: &mut [PtPage; 4],
+    pd_high: &mut [PtPage; 8],
+    pd_high_gb: &mut [u16; 8],
+) -> u32 {
+    if base == 0 || size == 0 {
+        return 0;
+    }
+    let flags = if uc { 0x9B | (1u64 << 63) } else { 0x83 }; // P|RW|PS (+PWT|PCD|NX if UC)
+    let start = base & !0x1F_FFFF;
+    let end = base.saturating_add(size.max(0x1000)).saturating_add(0x1F_FFFF) & !0x1F_FFFF;
+    let mut cur = start;
+    let mut pages = 0u32;
+    while cur < end && cur < (512u64 << 30) {
+        let gb_slot = (cur >> 30) as usize;
+        if gb_slot >= 4 {
+            let pd_idx = ((cur >> 21) & 0x1FF) as usize;
+            if let Some(pd) = ensure_x86_pd_for_gb(gb_slot, pdpt, pd_low, pd_high, pd_high_gb) {
+                pd.0[pd_idx] = cur | flags;
+                pages = pages.saturating_add(512);
+            }
+        }
+        cur = cur.saturating_add(0x20_0000);
+    }
+    pages
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn x86_rdmsr(msr: u32) -> u64 {
+    let lo: u32;
+    let hi: u32;
+    unsafe {
+        core::arch::asm!("rdmsr", in("ecx") msr, out("eax") lo, out("edx") hi, options(nomem, nostack, preserves_flags));
+    }
+    ((hi as u64) << 32) | (lo as u64)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn x86_wrmsr(msr: u32, val: u64) {
+    let lo = (val & 0xFFFF_FFFF) as u32;
+    let hi = (val >> 32) as u32;
+    unsafe {
+        core::arch::asm!("wrmsr", in("ecx") msr, in("eax") lo, in("edx") hi, options(nomem, nostack, preserves_flags));
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
 extern "efiapi" fn op_init_mmu(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
     op_init_mmu_impl(ctx_ptr)
 }
@@ -3717,39 +5382,213 @@ extern "C" fn op_init_mmu(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
 fn op_init_mmu_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
     let ctx = unsafe { &mut *ctx_ptr };
     ctx.steps_executed = ctx.steps_executed.saturating_add(1);
-    let table = unsafe { &mut *MMU_ISOLATION_PTE_TABLE.0.get() };
     let mut mapped: u32 = 0;
-    let mut idx = 0usize;
 
-    // Synthesize Ring-0 / Ring-3 RAM descriptors from UEFI firmware memory map
-    let mut r = 0usize;
-    while r < ctx.handoff.region_count && r < ctx.handoff.regions.len() && idx < MAX_MMU_DESCS {
-        let reg = ctx.handoff.regions[r];
-        let pages = ((reg.length / 4096) as u32).max(1);
-        mapped = mapped.saturating_add(pages);
-        table[idx] = (reg.base & !0xFFF) | 0x3; // Present + Writable Ring-0/3 isolation tag
-        idx += 1;
-        r += 1;
-    }
-    // Map discovered MMIO BARs strictly as Uncacheable Device regions
-    let ncnt = (ctx.profile.node_count as usize).min(abanto_abi::MAX_HARDWARE_NODES);
-    let mut n = 0usize;
-    while n < ncnt && idx < MAX_MMU_DESCS {
-        let bar = ctx.profile.nodes[n].bars[0];
-        if bar.active != 0 && bar.phys_addr != 0 {
-            let uc_bits = match ctx.profile.isa {
-                IsaKind::X86_64 => 0x1B | (1u64 << 63), // P|RW|PWT|PCD|NX
-                IsaKind::AArch64 => 0x407,               // AF|Device-nGnRnE|VALID
-                IsaKind::RiscV64 => 0x0C7,               // D|A|W|R|V
-                IsaKind::Unknown => 0x1B,
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        // 1. Load 256-entry IDT using dynamic active CS selector + iretq stubs.
+        let cs: u16;
+        core::arch::asm!("mov {0:x}, cs", out(reg) cs, options(nomem, nostack));
+        let idt = &mut *X86_IDT.0.get();
+        let noerr = ak_loader_x86_isr_noerr as usize as u64;
+        let err = ak_loader_x86_isr_err as usize as u64;
+        let mut vec = 0usize;
+        while vec < 256 {
+            let has_err = matches!(vec, 8 | 10 | 11 | 12 | 13 | 14 | 17 | 21 | 29 | 30);
+            let h = if has_err { err } else { noerr };
+            idt[vec] = X86IdtEntry {
+                offset_lo: (h & 0xFFFF) as u16,
+                selector: cs,
+                ist: 0,
+                type_attr: 0x8E,
+                offset_mid: ((h >> 16) & 0xFFFF) as u16,
+                offset_hi: (h >> 32) as u32,
+                zero: 0,
             };
-            table[idx] = (bar.phys_addr & !0xFFF) | uc_bits;
-            mapped = mapped.saturating_add(((bar.size.max(4096)) / 4096) as u32);
-            idx += 1;
+            vec += 1;
         }
-        n += 1;
+        let idtr = X86Idtr {
+            limit: (core::mem::size_of::<[X86IdtEntry; 256]>() - 1) as u16,
+            base: idt.as_ptr() as u64,
+        };
+        core::arch::asm!("lidt [{}]", in(reg) &idtr, options(nostack));
+
+        // 2. Build 4KB-aligned identity page tables covering 0..4 GiB + >4 GiB RAM/MMIO.
+        let pml4 = &mut *X86_PML4.0.get();
+        let pdpt = &mut *X86_PDPT.0.get();
+        let pd_low = &mut *X86_PD_LOW.0.get();
+        let pd_high = &mut *X86_PD_HIGH.0.get();
+        let pd_high_gb = &mut *X86_PD_HIGH_GB.0.get();
+        *pml4 = ZERO_PT;
+        *pdpt = ZERO_PT;
+        *pd_high_gb = [0xFFFF; 8];
+        pml4.0[0] = (pdpt as *const PtPage as u64) | 0x03;
+
+        let mut gb = 0usize;
+        while gb < 4 {
+            pdpt.0[gb] = (&pd_low[gb] as *const PtPage as u64) | 0x03;
+            let mut j = 0usize;
+            while j < 512 {
+                let paddr = ((gb as u64) << 30) | ((j as u64) << 21);
+                let flags = if is_uc_2m_range(paddr, ctx) {
+                    0x9B | (1u64 << 63) // P|RW|PWT|PCD|PS|NX
+                } else {
+                    0x83 // P|RW|PS
+                };
+                pd_low[gb].0[j] = paddr | flags;
+                mapped = mapped.saturating_add(512);
+                j += 1;
+            }
+            gb += 1;
+        }
+
+        let mut r = 0usize;
+        while r < ctx.handoff.region_count && r < ctx.handoff.regions.len() {
+            let reg = ctx.handoff.regions[r];
+            mapped = mapped.saturating_add(map_x86_high_2m(
+                reg.base,
+                reg.length,
+                reg.kind == 2,
+                pdpt,
+                pd_low,
+                pd_high,
+                pd_high_gb,
+            ));
+            r += 1;
+        }
+        mapped = mapped.saturating_add(map_x86_high_2m(
+            ctx.handoff.fb.phys_addr,
+            ctx.handoff.fb.size_bytes.max(0x20_0000),
+            true,
+            pdpt,
+            pd_low,
+            pd_high,
+            pd_high_gb,
+        ));
+        let mut s = 0usize;
+        while s < ctx.profile.segment_count as usize && s < abanto_abi::MAX_PCIE_SEGMENTS {
+            let seg = ctx.profile.segments[s];
+            if seg.active != 0 {
+                let sz = (seg.end_bus.saturating_sub(seg.start_bus) as u64 + 1) << 20;
+                mapped = mapped.saturating_add(map_x86_high_2m(
+                    seg.ecam_base,
+                    sz,
+                    true,
+                    pdpt,
+                    pd_low,
+                    pd_high,
+                    pd_high_gb,
+                ));
+            }
+            s += 1;
+        }
+        let ncnt = (ctx.profile.node_count as usize).min(abanto_abi::MAX_HARDWARE_NODES);
+        let mut n = 0usize;
+        while n < ncnt {
+            let mut b = 0usize;
+            while b < (ctx.profile.nodes[n].bar_count as usize).min(abanto_abi::MAX_MMIO_BARS) {
+                let bar = ctx.profile.nodes[n].bars[b];
+                if bar.active != 0 {
+                    mapped = mapped.saturating_add(map_x86_high_2m(
+                        bar.phys_addr,
+                        bar.size,
+                        true,
+                        pdpt,
+                        pd_low,
+                        pd_high,
+                        pd_high_gb,
+                    ));
+                }
+                b += 1;
+            }
+            n += 1;
+        }
+        let dcnt = (ctx.handoff.device_count as usize).min(abanto_abi::MAX_UNIVERSAL_DEVICES);
+        let mut d = 0usize;
+        while d < dcnt {
+            let udev = &ctx.handoff.devices[d];
+            let bcnt = (udev.bar_count as usize).min(abanto_abi::MAX_MMIO_BARS);
+            let mut b = 0usize;
+            while b < bcnt {
+                let bar = udev.bars[b];
+                if bar.active != 0 && bar.is_io == 0 {
+                    mapped = mapped.saturating_add(map_x86_high_2m(
+                        bar.phys_addr,
+                        bar.size,
+                        true,
+                        pdpt,
+                        pd_low,
+                        pd_high,
+                        pd_high_gb,
+                    ));
+                }
+                b += 1;
+            }
+            d += 1;
+        }
+        core::arch::asm!("mov cr3, {}", in(reg) (pml4 as *const PtPage as u64), options(nostack));
     }
-    ctx.mmu_mapped_pages = mapped;
+
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let cur_el: u64;
+        core::arch::asm!("mrs {}, CurrentEL", out(reg) cur_el, options(nomem, nostack));
+        let el = (cur_el >> 2) & 0x3;
+        let vbar = (&ak_loader_aa64_vbar as *const u8) as u64;
+        if el == 2 {
+            core::arch::asm!("msr vbar_el2, {}", "isb", in(reg) vbar, options(nostack));
+            mapped = 64 * 512;
+        } else if el == 1 {
+            core::arch::asm!("msr vbar_el1, {}", "isb", in(reg) vbar, options(nostack));
+            let l1 = &mut *AA64_L1_TABLE.0.get();
+            let mut gb = 0usize;
+            while gb < 64 {
+                let phys = (gb as u64) << 30;
+                let fb = ctx.handoff.fb.phys_addr;
+                let is_dev = fb >= phys && fb < phys.saturating_add(1u64 << 30);
+                let attr = if is_dev {
+                    0x01 | (1 << 10) | (1 << 2) | (1u64 << 54) | (1u64 << 53)
+                } else {
+                    0x01 | (1 << 10) | (0b11 << 8)
+                };
+                l1.0[gb] = phys | attr;
+                gb += 1;
+            }
+            let mair: u64 = 0x00FF;
+            let tcr: u64 = (16u64 << 0) | (0b01 << 8) | (0b01 << 10) | (0b11 << 12) | (0b101u64 << 32);
+            core::arch::asm!(
+                "msr mair_el1, {mair}",
+                "msr tcr_el1, {tcr}",
+                "msr ttbr0_el1, {ttbr}",
+                "dsb ish",
+                "tlbi vmalle1",
+                "isb",
+                mair = in(reg) mair,
+                tcr = in(reg) tcr,
+                ttbr = in(reg) (l1 as *const PtPage as u64),
+                options(nostack),
+            );
+            mapped = 64 * 512;
+        }
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    unsafe {
+        let stvec_addr = ((&ak_loader_rv64_stvec as *const u8) as u64) & !0x3;
+        core::arch::asm!("csrw stvec, {}", in(reg) stvec_addr, options(nostack));
+        let root = &mut *RV64_SV39_ROOT.0.get();
+        let mut i = 0usize;
+        while i < 64 {
+            let ppn = ((i as u64) << 18) << 10;
+            root.0[i] = ppn | 0xCF; // V|R|W|X|A|D
+            i += 1;
+        }
+        let satp_val = (8u64 << 60) | ((root as *const PtPage as u64) >> 12);
+        core::arch::asm!("csrw satp, {}", "sfence.vma zero, zero", in(reg) satp_val, options(nostack));
+        mapped = 64 * 512;
+    }
+
+    ctx.mmu_mapped_pages = mapped.max(1);
     if ctx.handoff.region_count > 0 {
         ctx.mmu_ready = 1;
         0
@@ -3774,9 +5613,14 @@ fn op_init_intc_timer_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
 
     match ctx.profile.isa {
         IsaKind::X86_64 => {
-            if intc != 0 {
-                // Enable Local APIC Spurious Vector Register dynamically from MADT
-                unsafe {
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                // Check IA32_APIC_BASE MSR (0x1B) bit 10 (x2APIC): never access MMIO LAPIC if set!
+                let apic_msr = x86_rdmsr(0x1B);
+                if (apic_msr & (1 << 10)) != 0 {
+                    let svr = x86_rdmsr(0x80F) as u32;
+                    x86_wrmsr(0x80F, (svr | (1 << 8) | 0xFF) as u64);
+                } else if intc != 0 {
                     let cur = read_volatile((intc + 0x00F0) as *const u32);
                     write_volatile((intc + 0x00F0) as *mut u32, cur | (1 << 8) | 0xFF);
                 }
@@ -4145,7 +5989,7 @@ fn op_handoff_gui_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
 
     let handshake = GuiAbiHandshake {
         abi_version: GUI_ABI_VERSION,
-        _pad: 0,
+        frame_seq: ctx.gui_frame_seq,
         surface: GuiSurfaceGrant {
             cap: fb_cap,
             fb: ctx.handoff.fb,
@@ -4158,6 +6002,27 @@ fn op_handoff_gui_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
     let rc = entry(&handshake);
     ctx.gui_rc = rc;
     rc
+}
+
+#[cfg(target_arch = "x86_64")]
+extern "efiapi" fn op_enter_idle_tick(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
+    op_enter_idle_tick_impl(ctx_ptr)
+}
+#[cfg(not(target_arch = "x86_64"))]
+extern "C" fn op_enter_idle_tick(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
+    op_enter_idle_tick_impl(ctx_ptr)
+}
+fn op_enter_idle_tick_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
+    let ctx = unsafe { &mut *ctx_ptr };
+    let _ = op_hotplug_daemon_impl(ctx_ptr);
+    ctx.gui_frame_seq = ctx.gui_frame_seq.wrapping_add(1).max(1);
+    let _ = op_handoff_gui_impl(ctx_ptr);
+    let mut spin = 0u32;
+    while spin < 256 {
+        core::hint::spin_loop();
+        spin += 1;
+    }
+    0
 }
 
 // ---------------------------------------------------------------------------
@@ -4429,19 +6294,19 @@ fn preload_fat_module(
     entry_addr
 }
 
-fn push_region_merged(bh: &mut BootHandoff, base: u64, length: u64) {
+fn push_region_merged(bh: &mut BootHandoff, base: u64, length: u64, kind: u32) {
     if length == 0 {
         return;
     }
     if bh.region_count > 0 {
         let last = &mut bh.regions[bh.region_count - 1];
-        if last.base.saturating_add(last.length) == base {
+        if last.kind == kind && last.base.saturating_add(last.length) == base {
             last.length = last.length.saturating_add(length);
             return;
         }
     }
     if bh.region_count < bh.regions.len() {
-        bh.regions[bh.region_count] = MemRegion { base, length, kind: 1, _pad: 0 };
+        bh.regions[bh.region_count] = MemRegion { base, length, kind, _pad: 0 };
         bh.region_count += 1;
     }
 }
@@ -4461,11 +6326,20 @@ fn capture_mmap(bs: *mut EfiBootServices, bh: &mut BootHandoff) -> Option<usize>
     let mut off = 0usize;
     while off + desc_size <= map_size {
         let desc: EfiMemoryDescriptor = unsafe { read_unaligned(buf.add(off).cast::<EfiMemoryDescriptor>()) };
-        if desc.ty == EFI_CONVENTIONAL_MEMORY
-            || desc.ty == EFI_BOOT_SERVICES_CODE
-            || desc.ty == EFI_BOOT_SERVICES_DATA
-        {
-            push_region_merged(bh, desc.physical_start, desc.number_of_pages.saturating_mul(4096));
+        let len = desc.number_of_pages.saturating_mul(4096);
+        let kind = match desc.ty {
+            EFI_CONVENTIONAL_MEMORY | EFI_BOOT_SERVICES_CODE | EFI_BOOT_SERVICES_DATA => 1,
+            EFI_LOADER_CODE
+            | EFI_LOADER_DATA
+            | EFI_RUNTIME_SERVICES_CODE
+            | EFI_RUNTIME_SERVICES_DATA
+            | EFI_ACPI_RECLAIM_MEMORY
+            | EFI_ACPI_MEMORY_NVS => 3,
+            EFI_MEMORY_MAPPED_IO | EFI_MEMORY_MAPPED_IO_PORT_SPACE => 2,
+            _ => 0,
+        };
+        if kind != 0 {
+            push_region_merged(bh, desc.physical_start, len, kind);
         }
         off += desc_size;
     }
@@ -4640,6 +6514,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
         emit_serial: op_emit_serial,
         handoff_os: op_handoff_os,
         handoff_gui: op_handoff_gui,
+        enter_idle_tick: op_enter_idle_tick,
     };
 
     let Some(synth_len) = synth::synthesize_from_ir(
@@ -5254,7 +7129,14 @@ impl<T> LimineSlot<T> {
     pub fn get(&self) -> *const T {
         self.0.get()
     }
+
+    #[inline]
+    pub fn get_mut(&self) -> *mut T {
+        self.0.get()
+    }
 }
+
+static KERNEL_BOOT_HANDOFF: LimineSlot<BootHandoff> = LimineSlot::new(BootHandoff::empty());
 
 #[repr(C)]
 pub struct LimineMarkersStart([u64; 4]);
@@ -5537,25 +7419,9 @@ fn cstr_contains(ptr: *const u8, needle: &[u8]) -> bool {
     false
 }
 
-/// Collects all Limine boot responses into a zero-heap `BootHandoff`.
-fn collect_limine_handoff() -> BootHandoff {
-    let mut bh = BootHandoff {
-        isa: detect_isa(),
-        serial_addr_space: 0,
-        kaslr_active: 0,
-        _pad: [0; 5],
-        hhdm_offset: 0,
-        rsdp_phys: 0,
-        dtb_phys: 0,
-        serial_base: 0,
-        fb: FbInfo::empty(),
-        region_count: 0,
-        regions: [MemRegion::empty(); 16],
-        module_count: 0,
-        modules: [BootModule::empty(); MAX_BOOT_MODULES],
-        boot_profile_phys: 0,
-        boot_profile_len: 0,
-    };
+/// Collects all Limine boot responses directly into static `.bss` `BootHandoff` (zero stack copy).
+fn collect_limine_handoff_into(bh: &mut BootHandoff) {
+    bh.isa = detect_isa();
 
     // SAFETY: Reading Limine request slots populated before kernel entry.
     unsafe {
@@ -5615,6 +7481,14 @@ fn collect_limine_handoff() -> BootHandoff {
                         _ => 2, // reserved / MMIO / framebuffer
                     };
                     if kind == 1 || kind == 3 {
+                        if bh.region_count > 0 {
+                            let prev = &mut bh.regions[bh.region_count - 1];
+                            if prev.kind == kind && prev.base.saturating_add(prev.length) == e.base {
+                                prev.length = prev.length.saturating_add(e.length);
+                                i += 1;
+                                continue;
+                            }
+                        }
                         bh.regions[bh.region_count] = MemRegion {
                             base: e.base,
                             length: e.length,
@@ -5667,8 +7541,6 @@ fn collect_limine_handoff() -> BootHandoff {
         bh.serial_addr_space = space;
         bh.serial_base = base;
     }
-
-    bh
 }
 
 /// Emits a zero-hardcoded-address boot message to ACPI SPCR / DTB-discovered UART if present.
@@ -5779,7 +7651,7 @@ fn dispatch_independent_gui(handoff: &BootHandoff, active: &SavedHardwareProfile
 
     let handshake = GuiAbiHandshake {
         abi_version: GUI_ABI_VERSION,
-        _pad: 0,
+        frame_seq: 0,
         surface: GuiSurfaceGrant {
             cap: fb_cap,
             fb: handoff.fb,
@@ -5802,8 +7674,12 @@ pub extern "C" fn abanto_uefi_entry(handoff_ptr: *const BootHandoff) -> ! {
             hal::cpu_relax_wait();
         }
     }
-    // SAFETY: `abanto-loader` places `HANDOFF` in static memory before ExitBootServices.
-    let handoff = unsafe { *handoff_ptr };
+    let bh_ptr = KERNEL_BOOT_HANDOFF.get_mut();
+    // SAFETY: Single-core BSP entry copies `BootHandoff` into static `.bss` storage with zero stack bloat.
+    let handoff = unsafe {
+        core::ptr::copy_nonoverlapping(handoff_ptr, bh_ptr, 1);
+        &mut *bh_ptr
+    };
     abanto_universal_main(handoff);
 }
 
@@ -5817,14 +7693,16 @@ pub extern "C" fn abanto_limine_entry() -> ! {
             hal::cpu_relax_wait();
         }
     }
-    let handoff = collect_limine_handoff();
+    // SAFETY: Single-core BSP entry populates static `.bss` `KERNEL_BOOT_HANDOFF`.
+    let handoff = unsafe { &mut *KERNEL_BOOT_HANDOFF.get_mut() };
+    collect_limine_handoff_into(handoff);
     abanto_universal_main(handoff);
 }
 
 /// Single unified Rust core entered across x86_64, ARM64, and RISC-V 64.
 /// Strictly UI-free: all graphics and font rendering live inside `asutra-gui.aui`.
 #[no_mangle]
-pub extern "Rust" fn abanto_universal_main(mut handoff: BootHandoff) -> ! {
+pub extern "Rust" fn abanto_universal_main(handoff: &mut BootHandoff) -> ! {
     if handoff.isa == IsaKind::Unknown {
         handoff.isa = detect_isa();
     }
@@ -5837,7 +7715,7 @@ pub extern "Rust" fn abanto_universal_main(mut handoff: BootHandoff) -> ! {
     }
 
     // 1. Initialize static frame allocator from firmware memory map.
-    memory::init_from_handoff(&handoff);
+    memory::init_from_handoff(handoff);
 
     // 2. Reset zero-trust capability table, IPC rings, and scheduler.
     capability::init_table();
@@ -5845,10 +7723,10 @@ pub extern "Rust" fn abanto_universal_main(mut handoff: BootHandoff) -> ! {
     scheduler::init_scheduler();
 
     // 3. First-boot full zero-knowledge hardware scan OR fast-boot from saved profile.
-    if let Some(loaded) = profile::try_fast_boot_load(&handoff) {
+    if let Some(loaded) = profile::try_fast_boot_load(handoff) {
         profile::install_active_profile(loaded);
     } else {
-        let mut fresh = discovery::perform_full_scan(&handoff);
+        let mut fresh = discovery::perform_full_scan(handoff);
         fresh.isa = handoff.isa;
         fresh.generation = 1;
         fresh.seal();
@@ -5864,14 +7742,15 @@ pub extern "Rust" fn abanto_universal_main(mut handoff: BootHandoff) -> ! {
         b"[ABANTO-KERNEL v9.0] Universal AKB9 (3-ISA Fat) boot OK; scan sealed.\\r\\n",
     );
 
-    // 5. Initialize interrupt controller & timer via HHDM-translated dynamic bases.
+    // 5. Activate real hardware MMU isolation + CPU trap vectors, then INTC & Timer.
     let active = profile::snapshot();
+    let _mapped_pages = hal::init_mmu_and_traps(handoff, &active);
     let intc_virt = if active.intc_base != 0 { active.intc_base + handoff.hhdm_offset } else { 0 };
     let timer_virt = if active.timer_base != 0 { active.timer_base + handoff.hhdm_offset } else { 0 };
     hal::init_platform(active.isa, intc_virt, timer_virt);
 
     // 6. Invoke independent `asutra-gui.aui` across capability-gated GUI ABI boundary.
-    let gui_rc = dispatch_independent_gui(&handoff, &active);
+    let gui_rc = dispatch_independent_gui(handoff, &active);
     let gui_msg = if gui_rc == 0 {
         b"[ABANTO-KERNEL v9.0] GUI ABI handoff OK (asutra-gui.aui active).\\r\\n".as_slice()
     } else {
@@ -5909,7 +7788,7 @@ pub mod aarch64;
 pub mod riscv64;
 pub mod x86_64;
 
-use abanto_abi::IsaKind;
+use abanto_abi::{BootHandoff, IsaKind, SavedHardwareProfile};
 use core::ptr::{read_volatile, write_volatile};
 
 /// Unified page permission flags mapped onto x86_64/ARM64/RISC-V PTEs.
@@ -5931,6 +7810,16 @@ pub trait ArchBackend {
     fn invalidate_tlb_page(&self, virt_addr: u64);
     fn acknowledge_irq(&self, intc_base: u64, vector: u32);
     fn wait_for_interrupt(&self);
+}
+
+#[inline]
+pub fn init_mmu_and_traps(handoff: &BootHandoff, profile: &SavedHardwareProfile) -> u32 {
+    match profile.isa {
+        IsaKind::X86_64 => x86_64::init_mmu_and_traps(handoff, profile),
+        IsaKind::AArch64 => aarch64::init_mmu_and_traps(handoff, profile),
+        IsaKind::RiscV64 => riscv64::init_mmu_and_traps(handoff, profile),
+        IsaKind::Unknown => 0,
+    }
 }
 
 #[inline]
@@ -6008,11 +7897,17 @@ pub unsafe fn mmio_read64(base: u64, offset: usize) -> u64 {
 
 reg(
     "crates/abanto-kernel/src/hal/x86_64.rs",
-    """
+    r"""
 //! x86_64 Multi-Architecture Backend (zero hardcoded APIC/IOAPIC/port addresses).
 //! All controller bases are discovered dynamically from ACPI MADT / HPET tables.
+//! Supports xAPIC MMIO and x2APIC MSR (IA32_APIC_BASE bit 10) safely plus static CR3 + IDT.
 
 use super::{mmio_read32, mmio_write32, ArchBackend, PteFlags};
+use abanto_abi::{
+    BootHandoff, SavedHardwareProfile, MAX_HARDWARE_NODES, MAX_MMIO_BARS, MAX_PCIE_SEGMENTS,
+    MAX_UNIVERSAL_DEVICES,
+};
+use core::cell::UnsafeCell;
 
 pub struct X86_64Backend;
 
@@ -6021,22 +7916,455 @@ const LAPIC_EOI_OFFSET: usize = 0x00B0;
 const LAPIC_SVR_ENABLE: u32 = 1 << 8;
 const LAPIC_SPURIOUS_VEC: u32 = 0xFF;
 
+const IA32_APIC_BASE_MSR: u32 = 0x0000_001B;
+const X2APIC_ENABLE_BIT: u64 = 1 << 10;
+const IA32_X2APIC_EOI_MSR: u32 = 0x0000_080B;
+const IA32_X2APIC_SVR_MSR: u32 = 0x0000_080F;
+
 const PTE_PRESENT: u64 = 1 << 0;
 const PTE_WRITABLE: u64 = 1 << 1;
 const PTE_USER: u64 = 1 << 2;
 const PTE_WRITE_THROUGH: u64 = 1 << 3;
 const PTE_CACHE_DISABLE: u64 = 1 << 4;
+const PTE_PS_2M: u64 = 1 << 7;
 const PTE_NO_EXEC: u64 = 1 << 63;
+
+#[repr(C, align(4096))]
+struct PageTablePage {
+    entries: [u64; 512],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct IdtEntry {
+    offset_lo: u16,
+    selector: u16,
+    ist: u8,
+    type_attr: u8,
+    offset_mid: u16,
+    offset_hi: u32,
+    zero: u32,
+}
+
+impl IdtEntry {
+    const fn empty() -> Self {
+        Self {
+            offset_lo: 0,
+            selector: 0,
+            ist: 0,
+            type_attr: 0,
+            offset_mid: 0,
+            offset_hi: 0,
+            zero: 0,
+        }
+    }
+}
+
+#[repr(C, packed)]
+struct Idtr {
+    limit: u16,
+    base: u64,
+}
+
+struct SyncPage<T>(UnsafeCell<T>);
+unsafe impl<T> Sync for SyncPage<T> {}
+
+const EMPTY_PT: PageTablePage = PageTablePage { entries: [0; 512] };
+static PML4: SyncPage<PageTablePage> = SyncPage(UnsafeCell::new(EMPTY_PT));
+static PDPT: SyncPage<PageTablePage> = SyncPage(UnsafeCell::new(EMPTY_PT));
+static PD_LOW: SyncPage<[PageTablePage; 4]> = SyncPage(UnsafeCell::new([EMPTY_PT; 4]));
+static PD_HIGH: SyncPage<[PageTablePage; 8]> = SyncPage(UnsafeCell::new([EMPTY_PT; 8]));
+static PD_HIGH_GB: SyncPage<[u16; 8]> = SyncPage(UnsafeCell::new([0xFFFF; 8]));
+static IDT: SyncPage<[IdtEntry; 256]> = SyncPage(UnsafeCell::new([IdtEntry::empty(); 256]));
+
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    ".global abanto_x86_isr_noerr",
+    "abanto_x86_isr_noerr:",
+    "iretq",
+    ".global abanto_x86_isr_err",
+    "abanto_x86_isr_err:",
+    "add rsp, 8",
+    "iretq",
+);
+
+#[cfg(target_arch = "x86_64")]
+extern "C" {
+    fn abanto_x86_isr_noerr();
+    fn abanto_x86_isr_err();
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn rdmsr(msr: u32) -> u64 {
+    let lo: u32;
+    let hi: u32;
+    // SAFETY: Caller ensures valid Ring-0 MSR read.
+    unsafe {
+        core::arch::asm!(
+            "rdmsr",
+            in("ecx") msr,
+            out("eax") lo,
+            out("edx") hi,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    ((hi as u64) << 32) | (lo as u64)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn wrmsr(msr: u32, val: u64) {
+    let lo = (val & 0xFFFF_FFFF) as u32;
+    let hi = (val >> 32) as u32;
+    // SAFETY: Caller ensures valid Ring-0 MSR write.
+    unsafe {
+        core::arch::asm!(
+            "wrmsr",
+            in("ecx") msr,
+            in("eax") lo,
+            in("edx") hi,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+}
+
+#[inline]
+fn is_2m_uncacheable(addr: u64, handoff: &BootHandoff, profile: &SavedHardwareProfile) -> bool {
+    let p_end = addr.saturating_add(0x20_0000);
+    let check_range = |base: u64, size: u64| -> bool {
+        if base == 0 {
+            return false;
+        }
+        let end = base.saturating_add(size.max(0x1000));
+        addr < end && base < p_end
+    };
+    if check_range(handoff.fb.phys_addr, handoff.fb.size_bytes)
+        || check_range(profile.intc_base, 0x1000)
+        || check_range(profile.timer_base, 0x1000)
+        || check_range(profile.ecam_base, 0x10_0000)
+    {
+        return true;
+    }
+    let mut s = 0usize;
+    while s < profile.segment_count as usize && s < MAX_PCIE_SEGMENTS {
+        let seg = profile.segments[s];
+        if seg.active != 0 {
+            let sz = (seg.end_bus.saturating_sub(seg.start_bus) as u64 + 1) << 20;
+            if check_range(seg.ecam_base, sz) {
+                return true;
+            }
+        }
+        s += 1;
+    }
+    let mut r = 0usize;
+    while r < handoff.region_count && r < handoff.regions.len() {
+        let reg = handoff.regions[r];
+        if reg.kind == 2 && check_range(reg.base, reg.length) {
+            return true;
+        }
+        r += 1;
+    }
+    let ncnt = (profile.node_count as usize).min(MAX_HARDWARE_NODES);
+    let mut n = 0usize;
+    while n < ncnt {
+        let mut b = 0usize;
+        while b < (profile.nodes[n].bar_count as usize).min(MAX_MMIO_BARS) {
+            let bar = profile.nodes[n].bars[b];
+            if bar.active != 0 && check_range(bar.phys_addr, bar.size) {
+                return true;
+            }
+            b += 1;
+        }
+        n += 1;
+    }
+    let dcnt = (handoff.device_count as usize).min(MAX_UNIVERSAL_DEVICES);
+    let mut d = 0usize;
+    while d < dcnt {
+        let udev = &handoff.devices[d];
+        let mut b = 0usize;
+        while b < (udev.bar_count as usize).min(MAX_MMIO_BARS) {
+            let bar = udev.bars[b];
+            if bar.active != 0 && bar.is_io == 0 && check_range(bar.phys_addr, bar.size) {
+                return true;
+            }
+            b += 1;
+        }
+        d += 1;
+    }
+    false
+}
+
+fn ensure_pd_for_gb(
+    gb_slot: usize,
+    pdpt: &mut PageTablePage,
+    pd_low: &mut [PageTablePage; 4],
+    pd_high: &mut [PageTablePage; 8],
+    pd_high_gb: &mut [u16; 8],
+) -> Option<&'static mut PageTablePage> {
+    if gb_slot < 4 {
+        let ptr = (&mut pd_low[gb_slot]) as *mut PageTablePage;
+        pdpt.entries[gb_slot] = (ptr as u64) | PTE_PRESENT | PTE_WRITABLE;
+        // SAFETY: Points to static 4KB-aligned `PD_LOW` slot.
+        return Some(unsafe { &mut *ptr });
+    }
+    let mut h = 0usize;
+    while h < 8 {
+        if pd_high_gb[h] == gb_slot as u16 {
+            let ptr = (&mut pd_high[h]) as *mut PageTablePage;
+            return Some(unsafe { &mut *ptr });
+        }
+        if pd_high_gb[h] == 0xFFFF {
+            pd_high_gb[h] = gb_slot as u16;
+            let ptr = (&mut pd_high[h]) as *mut PageTablePage;
+            pdpt.entries[gb_slot] = (ptr as u64) | PTE_PRESENT | PTE_WRITABLE;
+            // SAFETY: Points to static 4KB-aligned `PD_HIGH` slot.
+            return Some(unsafe { &mut *ptr });
+        }
+        h += 1;
+    }
+    None
+}
+
+fn map_2m_range(
+    base: u64,
+    size: u64,
+    flags: u64,
+    pdpt: &mut PageTablePage,
+    pd_low: &mut [PageTablePage; 4],
+    pd_high: &mut [PageTablePage; 8],
+    pd_high_gb: &mut [u16; 8],
+) -> u32 {
+    if size == 0 {
+        return 0;
+    }
+    let start = base & !0x1F_FFFF;
+    let end = base.saturating_add(size.max(0x1000)).saturating_add(0x1F_FFFF) & !0x1F_FFFF;
+    let mut cur = start;
+    let mut pages = 0u32;
+    while cur < end && cur < (512u64 << 30) {
+        let gb_slot = (cur >> 30) as usize;
+        let pd_idx = ((cur >> 21) & 0x1FF) as usize;
+        if let Some(pd) = ensure_pd_for_gb(gb_slot, pdpt, pd_low, pd_high, pd_high_gb) {
+            pd.entries[pd_idx] = cur | PTE_PRESENT | PTE_WRITABLE | PTE_PS_2M | flags;
+            pages = pages.saturating_add(512);
+        }
+        cur = cur.saturating_add(0x20_0000);
+    }
+    pages
+}
+
+/// Initializes static 4-level CR3 identity page tables (RAM + UC MMIO) and a 256-entry IDT.
+pub fn init_mmu_and_traps(handoff: &BootHandoff, profile: &SavedHardwareProfile) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        // 1. Install static 256-entry IDT with active CS selector and iretq stubs.
+        let cs: u16;
+        core::arch::asm!("mov {0:x}, cs", out(reg) cs, options(nomem, nostack));
+        let idt = &mut *IDT.0.get();
+        let noerr_addr = abanto_x86_isr_noerr as usize as u64;
+        let err_addr = abanto_x86_isr_err as usize as u64;
+        let mut vec = 0usize;
+        while vec < 256 {
+            let has_err = matches!(vec, 8 | 10 | 11 | 12 | 13 | 14 | 17 | 21 | 29 | 30);
+            let handler = if has_err { err_addr } else { noerr_addr };
+            idt[vec] = IdtEntry {
+                offset_lo: (handler & 0xFFFF) as u16,
+                selector: cs,
+                ist: 0,
+                type_attr: 0x8E,
+                offset_mid: ((handler >> 16) & 0xFFFF) as u16,
+                offset_hi: (handler >> 32) as u32,
+                zero: 0,
+            };
+            vec += 1;
+        }
+        let idtr = Idtr {
+            limit: (core::mem::size_of::<[IdtEntry; 256]>() - 1) as u16,
+            base: idt.as_ptr() as u64,
+        };
+        core::arch::asm!("lidt [{}]", in(reg) &idtr, options(nostack));
+
+        // 2. Build static 4-level identity map for 0..4 GiB + high MMIO/RAM regions.
+        let pml4 = &mut *PML4.0.get();
+        let pdpt = &mut *PDPT.0.get();
+        let pd_low = &mut *PD_LOW.0.get();
+        let pd_high = &mut *PD_HIGH.0.get();
+        let pd_high_gb = &mut *PD_HIGH_GB.0.get();
+        *pml4 = EMPTY_PT;
+        *pdpt = EMPTY_PT;
+        *pd_high_gb = [0xFFFF; 8];
+
+        if handoff.hhdm_offset != 0 {
+            let cur_cr3: u64;
+            core::arch::asm!("mov {}, cr3", out(reg) cur_cr3, options(nomem, nostack));
+            let cur_pml4_virt = ((cur_cr3 & !0xFFF).wrapping_add(handoff.hhdm_offset)) as *const u64;
+            let mut k = 256usize;
+            while k < 512 {
+                pml4.entries[k] = *cur_pml4_virt.add(k);
+                k += 1;
+            }
+        }
+
+        let pdpt_phys = (pdpt as *const PageTablePage as u64).wrapping_sub(handoff.hhdm_offset);
+        pml4.entries[0] = pdpt_phys | PTE_PRESENT | PTE_WRITABLE;
+
+        let mut mapped_pages = 0u32;
+        let mut gb = 0usize;
+        while gb < 4 {
+            let pd_phys = (&pd_low[gb] as *const PageTablePage as u64).wrapping_sub(handoff.hhdm_offset);
+            pdpt.entries[gb] = pd_phys | PTE_PRESENT | PTE_WRITABLE;
+            let mut j = 0usize;
+            while j < 512 {
+                let paddr = ((gb as u64) << 30) | ((j as u64) << 21);
+                let uc = is_2m_uncacheable(paddr, handoff, profile);
+                let flags = if uc {
+                    PTE_PRESENT | PTE_WRITABLE | PTE_PS_2M | PTE_WRITE_THROUGH | PTE_CACHE_DISABLE | PTE_NO_EXEC
+                } else {
+                    PTE_PRESENT | PTE_WRITABLE | PTE_PS_2M
+                };
+                pd_low[gb].entries[j] = paddr | flags;
+                mapped_pages = mapped_pages.saturating_add(512);
+                j += 1;
+            }
+            gb += 1;
+        }
+
+        // Map any >4 GiB RAM/MMIO regions discovered in firmware tables.
+        let mut r = 0usize;
+        while r < handoff.region_count && r < handoff.regions.len() {
+            let reg = handoff.regions[r];
+            if reg.base.saturating_add(reg.length) > (4u64 << 30) {
+                let f = if reg.kind == 2 { PTE_WRITE_THROUGH | PTE_CACHE_DISABLE | PTE_NO_EXEC } else { 0 };
+                mapped_pages = mapped_pages.saturating_add(map_2m_range(
+                    reg.base,
+                    reg.length,
+                    f,
+                    pdpt,
+                    pd_low,
+                    pd_high,
+                    pd_high_gb,
+                ));
+            }
+            r += 1;
+        }
+        let uc_mmio = PTE_WRITE_THROUGH | PTE_CACHE_DISABLE | PTE_NO_EXEC;
+        if handoff.fb.phys_addr >= (4u64 << 30) {
+            mapped_pages = mapped_pages.saturating_add(map_2m_range(
+                handoff.fb.phys_addr,
+                handoff.fb.size_bytes.max(0x20_0000),
+                uc_mmio,
+                pdpt,
+                pd_low,
+                pd_high,
+                pd_high_gb,
+            ));
+        }
+        if profile.ecam_base >= (4u64 << 30) {
+            mapped_pages = mapped_pages.saturating_add(map_2m_range(
+                profile.ecam_base,
+                0x100_0000,
+                uc_mmio,
+                pdpt,
+                pd_low,
+                pd_high,
+                pd_high_gb,
+            ));
+        }
+        let mut s = 0usize;
+        while s < profile.segment_count as usize && s < MAX_PCIE_SEGMENTS {
+            let seg = profile.segments[s];
+            if seg.active != 0 && seg.ecam_base >= (4u64 << 30) {
+                let sz = (seg.end_bus.saturating_sub(seg.start_bus) as u64 + 1) << 20;
+                mapped_pages = mapped_pages.saturating_add(map_2m_range(
+                    seg.ecam_base,
+                    sz,
+                    uc_mmio,
+                    pdpt,
+                    pd_low,
+                    pd_high,
+                    pd_high_gb,
+                ));
+            }
+            s += 1;
+        }
+        let ncnt = (profile.node_count as usize).min(MAX_HARDWARE_NODES);
+        let mut n = 0usize;
+        while n < ncnt {
+            let mut b = 0usize;
+            while b < (profile.nodes[n].bar_count as usize).min(MAX_MMIO_BARS) {
+                let bar = profile.nodes[n].bars[b];
+                if bar.active != 0 && bar.phys_addr >= (4u64 << 30) {
+                    mapped_pages = mapped_pages.saturating_add(map_2m_range(
+                        bar.phys_addr,
+                        bar.size,
+                        uc_mmio,
+                        pdpt,
+                        pd_low,
+                        pd_high,
+                        pd_high_gb,
+                    ));
+                }
+                b += 1;
+            }
+            n += 1;
+        }
+        let dcnt = (handoff.device_count as usize).min(MAX_UNIVERSAL_DEVICES);
+        let mut d = 0usize;
+        while d < dcnt {
+            let udev = &handoff.devices[d];
+            let mut b = 0usize;
+            while b < (udev.bar_count as usize).min(MAX_MMIO_BARS) {
+                let bar = udev.bars[b];
+                if bar.active != 0 && bar.is_io == 0 && bar.phys_addr >= (4u64 << 30) {
+                    mapped_pages = mapped_pages.saturating_add(map_2m_range(
+                        bar.phys_addr,
+                        bar.size,
+                        uc_mmio,
+                        pdpt,
+                        pd_low,
+                        pd_high,
+                        pd_high_gb,
+                    ));
+                }
+                b += 1;
+            }
+            d += 1;
+        }
+
+        if handoff.hhdm_offset == 0 {
+            let pml4_phys = pml4 as *const PageTablePage as u64;
+            core::arch::asm!("mov cr3, {}", in(reg) pml4_phys, options(nostack));
+        }
+        return mapped_pages;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (handoff, profile);
+        0
+    }
+}
 
 impl ArchBackend for X86_64Backend {
     fn init_interrupt_controller(&self, lapic_base: u64) {
-        if lapic_base == 0 {
-            return;
-        }
-        // SAFETY: `lapic_base` originates dynamically from ACPI MADT.
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: Checks `IA32_APIC_BASE` MSR (0x1B) bit 10 before touching MMIO or x2APIC MSRs.
         unsafe {
+            let apic_base_msr = rdmsr(IA32_APIC_BASE_MSR);
+            if (apic_base_msr & X2APIC_ENABLE_BIT) != 0 {
+                let cur = rdmsr(IA32_X2APIC_SVR_MSR) as u32;
+                wrmsr(IA32_X2APIC_SVR_MSR, (cur | LAPIC_SVR_ENABLE | LAPIC_SPURIOUS_VEC) as u64);
+                return;
+            }
+            if lapic_base == 0 {
+                return;
+            }
             let cur = mmio_read32(lapic_base, LAPIC_SVR_OFFSET);
             mmio_write32(lapic_base, LAPIC_SVR_OFFSET, cur | LAPIC_SVR_ENABLE | LAPIC_SPURIOUS_VEC);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = lapic_base;
         }
     }
 
@@ -6102,11 +8430,22 @@ impl ArchBackend for X86_64Backend {
     }
 
     fn acknowledge_irq(&self, lapic_base: u64, _vector: u32) {
-        if lapic_base == 0 {
-            return;
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: Uses x2APIC MSR EOI when bit 10 of IA32_APIC_BASE is active.
+        unsafe {
+            if (rdmsr(IA32_APIC_BASE_MSR) & X2APIC_ENABLE_BIT) != 0 {
+                wrmsr(IA32_X2APIC_EOI_MSR, 0);
+                return;
+            }
+            if lapic_base == 0 {
+                return;
+            }
+            mmio_write32(lapic_base, LAPIC_EOI_OFFSET, 0);
         }
-        // SAFETY: `lapic_base` is dynamically parsed from ACPI MADT.
-        unsafe { mmio_write32(lapic_base, LAPIC_EOI_OFFSET, 0) };
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = lapic_base;
+        }
     }
 
     fn wait_for_interrupt(&self) {
@@ -6124,11 +8463,13 @@ impl ArchBackend for X86_64Backend {
 
 reg(
     "crates/abanto-kernel/src/hal/aarch64.rs",
-    """
+    r"""
 //! ARM64 Multi-Architecture Backend (zero hardcoded GIC/UART/Timer MMIO bases).
 //! GICv3 distributor and timer bases are parsed dynamically from the DTB.
 
 use super::{mmio_write32, ArchBackend, PteFlags};
+use abanto_abi::{BootHandoff, SavedHardwareProfile};
+use core::cell::UnsafeCell;
 
 pub struct AArch64Backend;
 
@@ -6136,14 +8477,98 @@ const GICD_CTLR_OFFSET: usize = 0x0000;
 const GICC_EOIR_OFFSET: usize = 0x0010;
 
 const DESC_VALID_PAGE: u64 = 0b11;
+const DESC_VALID_BLOCK: u64 = 0b01;
 const DESC_AP_RW_EL1: u64 = 0b00 << 6;
 const DESC_AP_RW_ALL: u64 = 0b01 << 6;
 const DESC_AP_RO_ALL: u64 = 0b11 << 6;
 const DESC_AF: u64 = 1 << 10;
+const DESC_SH_INNER: u64 = 0b11 << 8;
 const DESC_ATTR_DEVICE: u64 = 1 << 2;
 const DESC_ATTR_NORMAL: u64 = 0 << 2;
 const DESC_UXN: u64 = 1 << 54;
 const DESC_PXN: u64 = 1 << 53;
+
+#[repr(C, align(4096))]
+struct Aarch64Table {
+    entries: [u64; 512],
+}
+
+struct SyncTable(UnsafeCell<Aarch64Table>);
+unsafe impl Sync for SyncTable {}
+
+static L1_TABLE: SyncTable = SyncTable(UnsafeCell::new(Aarch64Table { entries: [0; 512] }));
+
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    ".balign 2048",
+    ".global abanto_aarch64_vbar",
+    "abanto_aarch64_vbar:",
+    ".rept 16",
+    "eret",
+    ".balign 128",
+    ".endr",
+);
+
+#[cfg(target_arch = "aarch64")]
+extern "C" {
+    static abanto_aarch64_vbar: u8;
+}
+
+/// Configures VBAR_EL1/EL2 trap vectors and EL1 identity TTBR0_EL1 translation table.
+pub fn init_mmu_and_traps(handoff: &BootHandoff, _profile: &SavedHardwareProfile) -> u32 {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let cur_el: u64;
+        core::arch::asm!("mrs {}, CurrentEL", out(reg) cur_el, options(nomem, nostack));
+        let el = (cur_el >> 2) & 0x3;
+        let vbar = (&abanto_aarch64_vbar as *const u8) as u64;
+        if el == 2 {
+            core::arch::asm!("msr vbar_el2, {}", "isb", in(reg) vbar, options(nostack));
+            return 256;
+        }
+        if el == 1 {
+            core::arch::asm!("msr vbar_el1, {}", "isb", in(reg) vbar, options(nostack));
+            let l1 = &mut *L1_TABLE.0.get();
+            let mut gb = 0usize;
+            while gb < 64 {
+                let phys = (gb as u64) << 30;
+                let mut attr = DESC_VALID_BLOCK | DESC_AF | DESC_SH_INNER;
+                if phys == 0 || phys >= 0x4000_0000 {
+                    attr |= DESC_ATTR_NORMAL;
+                }
+                if handoff.fb.phys_addr >= phys && handoff.fb.phys_addr < phys.saturating_add(1u64 << 30) {
+                    attr = DESC_VALID_BLOCK | DESC_AF | DESC_ATTR_DEVICE | DESC_UXN | DESC_PXN;
+                }
+                l1.entries[gb] = phys | attr;
+                gb += 1;
+            }
+            let l1_phys = (l1 as *const Aarch64Table as u64).wrapping_sub(handoff.hhdm_offset);
+            let mair: u64 = 0x00FF;
+            let tcr: u64 = (16u64 << 0) | (0b01 << 8) | (0b01 << 10) | (0b11 << 12) | (0b101u64 << 32);
+            if handoff.hhdm_offset == 0 {
+                core::arch::asm!(
+                    "msr mair_el1, {mair}",
+                    "msr tcr_el1, {tcr}",
+                    "msr ttbr0_el1, {ttbr}",
+                    "dsb ish",
+                    "tlbi vmalle1",
+                    "isb",
+                    mair = in(reg) mair,
+                    tcr = in(reg) tcr,
+                    ttbr = in(reg) l1_phys,
+                    options(nostack),
+                );
+            }
+            return 64 * 512;
+        }
+        return 0;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = handoff;
+        0
+    }
+}
 
 impl ArchBackend for AArch64Backend {
     fn init_interrupt_controller(&self, gicd_base: u64) {
@@ -6246,11 +8671,13 @@ impl ArchBackend for AArch64Backend {
 
 reg(
     "crates/abanto-kernel/src/hal/riscv64.rs",
-    """
+    r"""
 //! RISC-V 64 Multi-Architecture Backend (zero hardcoded PLIC/CLINT addresses).
 //! PLIC and CLINT MMIO bases are discovered dynamically from the firmware DTB.
 
 use super::{mmio_write32, ArchBackend, PteFlags};
+use abanto_abi::{BootHandoff, SavedHardwareProfile};
+use core::cell::UnsafeCell;
 
 pub struct RiscV64Backend;
 
@@ -6264,6 +8691,62 @@ const PTE_X: u64 = 1 << 3;
 const PTE_U: u64 = 1 << 4;
 const PTE_A: u64 = 1 << 6;
 const PTE_D: u64 = 1 << 7;
+
+#[repr(C, align(4096))]
+struct Sv39Table {
+    entries: [u64; 512],
+}
+
+struct SyncSv39(UnsafeCell<Sv39Table>);
+unsafe impl Sync for SyncSv39 {}
+
+static SV39_ROOT: SyncSv39 = SyncSv39(UnsafeCell::new(Sv39Table { entries: [0; 512] }));
+
+#[cfg(target_arch = "riscv64")]
+core::arch::global_asm!(
+    ".balign 4",
+    ".global abanto_riscv_stvec",
+    "abanto_riscv_stvec:",
+    "sret",
+);
+
+#[cfg(target_arch = "riscv64")]
+extern "C" {
+    static abanto_riscv_stvec: u8;
+}
+
+/// Installs Supervisor trap vector (`stvec`) and Sv39 identity page table (`satp`).
+pub fn init_mmu_and_traps(handoff: &BootHandoff, _profile: &SavedHardwareProfile) -> u32 {
+    #[cfg(target_arch = "riscv64")]
+    unsafe {
+        let stvec_addr = ((&abanto_riscv_stvec as *const u8) as u64) & !0x3;
+        core::arch::asm!("csrw stvec, {}", in(reg) stvec_addr, options(nostack));
+
+        let root = &mut *SV39_ROOT.0.get();
+        let mut i = 0usize;
+        while i < 64 {
+            let ppn = ((i as u64) << 18) << 10;
+            root.entries[i] = ppn | PTE_V | PTE_R | PTE_W | PTE_X | PTE_A | PTE_D;
+            i += 1;
+        }
+        if handoff.hhdm_offset == 0 {
+            let root_phys = root as *const Sv39Table as u64;
+            let satp_val = (8u64 << 60) | (root_phys >> 12);
+            core::arch::asm!(
+                "csrw satp, {}",
+                "sfence.vma zero, zero",
+                in(reg) satp_val,
+                options(nostack),
+            );
+        }
+        return 64 * 512;
+    }
+    #[cfg(not(target_arch = "riscv64"))]
+    {
+        let _ = handoff;
+        0
+    }
+}
 
 impl ArchBackend for RiscV64Backend {
     fn init_interrupt_controller(&self, plic_base: u64) {
@@ -6350,15 +8833,15 @@ impl ArchBackend for RiscV64Backend {
 
 reg(
     "crates/abanto-kernel/src/discovery.rs",
-    """
+    r"""
 //! Zero-Prior-Knowledge Firmware & Bus Discovery Engine.
 //! Parses ACPI (RSDP/XSDT/MCFG/MADT/HPET) on UEFI/x86_64 and FDT/DTB on ARM64/RISC-V,
-//! then enumerates PCIe ECAM strictly by Class/Subclass/ProgIF (no vendor/device IDs).
+//! then enumerates Multi-Segment PCIe ECAM strictly by Class/Subclass/ProgIF (no vendor IDs).
 
 use crate::{capability, hal};
 use abanto_abi::{
-    BootHandoff, CapPerm, DeviceClass, HardwareNode, MmioBar, SavedHardwareProfile,
-    MAX_HARDWARE_NODES, MAX_MMIO_BARS,
+    BootHandoff, CapPerm, DeviceClass, HardwareNode, MmioBar, PciSegmentDesc,
+    SavedHardwareProfile, MAX_HARDWARE_NODES, MAX_MMIO_BARS, MAX_PCIE_SEGMENTS,
 };
 
 #[repr(C, packed)]
@@ -6417,10 +8900,32 @@ const FDT_PROP: u32 = 3;
 const FDT_NOP: u32 = 4;
 const FDT_END: u32 = 9;
 
-/// Helper converting a physical address into HHDM virtual address under Limine.
 #[inline]
 fn phys_to_virt(phys: u64, hhdm_offset: u64) -> u64 {
     if phys == 0 { 0 } else { phys.wrapping_add(hhdm_offset) }
+}
+
+fn register_segment(profile: &mut SavedHardwareProfile, seg: PciSegmentDesc) {
+    if seg.ecam_base == 0 || seg.start_bus > seg.end_bus {
+        return;
+    }
+    let mut i = 0usize;
+    while i < profile.segment_count as usize && i < MAX_PCIE_SEGMENTS {
+        if profile.segments[i].ecam_base == seg.ecam_base
+            && profile.segments[i].segment_group == seg.segment_group
+        {
+            return;
+        }
+        i += 1;
+    }
+    let cnt = profile.segment_count as usize;
+    if cnt < MAX_PCIE_SEGMENTS {
+        profile.segments[cnt] = seg;
+        profile.segment_count = (cnt + 1) as u8;
+    }
+    if profile.ecam_base == 0 {
+        profile.ecam_base = seg.ecam_base;
+    }
 }
 
 /// Executes a cold-boot full scan using firmware-supplied ACPI RSDP or DTB pointers.
@@ -6430,6 +8935,12 @@ pub fn perform_full_scan(handoff: &BootHandoff) -> SavedHardwareProfile {
     profile.fb = handoff.fb;
     let hhdm = handoff.hhdm_offset;
 
+    let mut s = 0usize;
+    while s < handoff.segment_count as usize && s < MAX_PCIE_SEGMENTS {
+        register_segment(&mut profile, handoff.segments[s]);
+        s += 1;
+    }
+
     if handoff.rsdp_phys != 0 {
         parse_acpi(handoff.rsdp_phys, hhdm, &mut profile);
     }
@@ -6437,7 +8948,6 @@ pub fn perform_full_scan(handoff: &BootHandoff) -> SavedHardwareProfile {
         parse_fdt(phys_to_virt(handoff.dtb_phys, hhdm), &mut profile);
     }
 
-    // If firmware provided a GOP/Limine framebuffer surface, record it as a Display node.
     if profile.fb.phys_addr != 0 && (profile.node_count as usize) < MAX_HARDWARE_NODES {
         let idx = profile.node_count as usize;
         let mut node = HardwareNode::empty();
@@ -6466,8 +8976,12 @@ pub fn perform_full_scan(handoff: &BootHandoff) -> SavedHardwareProfile {
         profile.node_count += 1;
     }
 
-    if profile.ecam_base != 0 {
-        scan_pcie_ecam(phys_to_virt(profile.ecam_base, hhdm), 0, 15, &mut profile);
+    let seg_total = profile.segment_count as usize;
+    let mut seg_idx = 0usize;
+    while seg_idx < seg_total && seg_idx < MAX_PCIE_SEGMENTS {
+        let seg = profile.segments[seg_idx];
+        scan_pcie_segment(seg, hhdm, handoff.fb.phys_addr, handoff.fb.size_bytes, &mut profile);
+        seg_idx += 1;
     }
 
     profile
@@ -6486,12 +9000,9 @@ fn verify_acpi_checksum(ptr: *const u8, len: usize) -> bool {
 
 fn parse_acpi(rsdp_phys: u64, hhdm: u64, profile: &mut SavedHardwareProfile) {
     let rsdp_ptr = phys_to_virt(rsdp_phys, hhdm) as *const AcpiRsdp;
-    // SAFETY: `rsdp_phys` comes directly from Limine RSDP response mapped via HHDM.
+    // SAFETY: `rsdp_phys` comes directly from firmware/Limine RSDP response mapped via HHDM.
     let rsdp = unsafe { core::ptr::read_unaligned(rsdp_ptr) };
-    if &rsdp.signature != b"RSD PTR " {
-        return;
-    }
-    if !verify_acpi_checksum(rsdp_ptr.cast::<u8>(), 20) {
+    if &rsdp.signature != b"RSD PTR " || !verify_acpi_checksum(rsdp_ptr.cast::<u8>(), 20) {
         return;
     }
 
@@ -6544,11 +9055,25 @@ fn inspect_acpi_table(table_virt: u64, profile: &mut SavedHardwareProfile) {
     }
 
     if &hdr.signature == b"MCFG" && len >= hdr_sz + 8 + core::mem::size_of::<McfgEntry>() {
-        let entry_ptr = (table_virt as usize + hdr_sz + 8) as *const McfgEntry;
-        // SAFETY: Checked table length above.
-        let entry = unsafe { core::ptr::read_unaligned(entry_ptr) };
-        if profile.ecam_base == 0 {
-            profile.ecam_base = entry.base_address;
+        let entry_sz = core::mem::size_of::<McfgEntry>();
+        let n_entries = (len - (hdr_sz + 8)) / entry_sz;
+        let mut s = 0usize;
+        while s < n_entries && s < MAX_PCIE_SEGMENTS {
+            let entry_ptr = (table_virt as usize + hdr_sz + 8 + s * entry_sz) as *const McfgEntry;
+            // SAFETY: Checked table length above.
+            let entry = unsafe { core::ptr::read_unaligned(entry_ptr) };
+            register_segment(
+                profile,
+                PciSegmentDesc {
+                    ecam_base: entry.base_address,
+                    segment_group: entry.pci_segment,
+                    start_bus: entry.start_bus,
+                    end_bus: entry.end_bus,
+                    active: 1,
+                    _pad: [0; 3],
+                },
+            );
+            s += 1;
         }
     } else if &hdr.signature == b"APIC" && len >= hdr_sz + 8 {
         let lapic_ptr = (table_virt as usize + hdr_sz) as *const u32;
@@ -6556,6 +9081,46 @@ fn inspect_acpi_table(table_virt: u64, profile: &mut SavedHardwareProfile) {
         let lapic = unsafe { core::ptr::read_unaligned(lapic_ptr) } as u64;
         if profile.intc_base == 0 && lapic != 0 {
             profile.intc_base = lapic;
+        }
+        let mut off = hdr_sz + 8;
+        let mut cpus = 0u16;
+        let tbl_ptr = table_virt as *const u8;
+        while off + 2 <= len {
+            let rtype = unsafe { *tbl_ptr.add(off) };
+            let rlen = unsafe { *tbl_ptr.add(off + 1) } as usize;
+            if rlen < 2 || off + rlen > len {
+                break;
+            }
+            match rtype {
+                0 if rlen >= 8 => {
+                    if (unsafe { core::ptr::read_unaligned(tbl_ptr.add(off + 4).cast::<u32>()) } & 3) != 0 {
+                        cpus = cpus.saturating_add(1);
+                    }
+                }
+                9 if rlen >= 16 => {
+                    if (unsafe { core::ptr::read_unaligned(tbl_ptr.add(off + 8).cast::<u32>()) } & 3) != 0 {
+                        cpus = cpus.saturating_add(1);
+                    }
+                }
+                11 if rlen >= 80 => {
+                    if (unsafe { core::ptr::read_unaligned(tbl_ptr.add(off + 12).cast::<u32>()) } & 1) != 0 {
+                        cpus = cpus.saturating_add(1);
+                    }
+                }
+                12 if rlen >= 24 && profile.intc_base == 0 => {
+                    profile.intc_base = unsafe { core::ptr::read_unaligned(tbl_ptr.add(off + 8).cast::<u64>()) };
+                }
+                24 if rlen >= 36 => {
+                    if (unsafe { core::ptr::read_unaligned(tbl_ptr.add(off + 4).cast::<u32>()) } & 1) != 0 {
+                        cpus = cpus.saturating_add(1);
+                    }
+                }
+                _ => {}
+            }
+            off += rlen;
+        }
+        if cpus > 0 {
+            profile.smp_cpu_count = cpus.min(255) as u8;
         }
     } else if &hdr.signature == b"HPET" && len >= hdr_sz + 20 {
         let hpet_ptr = (table_virt as usize + hdr_sz + 8) as *const u64;
@@ -6606,7 +9171,6 @@ pub fn discover_spcr_serial(rsdp_phys: u64, hhdm: u64) -> (u8, u64) {
             // SAFETY: Valid ACPI table entry.
             let th = unsafe { core::ptr::read_unaligned(tv as *const AcpiSdtHeader) };
             if &th.signature == b"SPCR" && (th.length as usize) >= 52 {
-                // GAS structure starts at byte 40 (addr_space=40, address=44..52).
                 // SAFETY: Checked table length >= 52.
                 let space = unsafe { *((tv as usize + 40) as *const u8) };
                 let addr = unsafe { core::ptr::read_unaligned((tv as usize + 44) as *const u64) };
@@ -6620,10 +9184,64 @@ pub fn discover_spcr_serial(rsdp_phys: u64, hhdm: u64) -> (u8, u64) {
     (0, 0)
 }
 
+#[derive(Clone, Copy)]
+struct FdtScope {
+    addr_cells: u32,
+    size_cells: u32,
+    child_addr_cells: u32,
+    child_size_cells: u32,
+    is_cpu: bool,
+    is_pcie: bool,
+    is_intc: bool,
+    is_timer: bool,
+    reg_base: u64,
+    reg_size: u64,
+    bus_start: u8,
+    bus_end: u8,
+}
+
+impl FdtScope {
+    const fn empty() -> Self {
+        Self {
+            addr_cells: 2,
+            size_cells: 2,
+            child_addr_cells: 2,
+            child_size_cells: 1,
+            is_cpu: false,
+            is_pcie: false,
+            is_intc: false,
+            is_timer: false,
+            reg_base: 0,
+            reg_size: 0,
+            bus_start: 0,
+            bus_end: 255,
+        }
+    }
+}
+
+fn read_be_cells(ptr: *const u8, off: usize, cells: u32) -> u64 {
+    if cells == 0 {
+        return 0;
+    }
+    if cells == 1 {
+        // SAFETY: Bounds checked by caller.
+        return u32::from_be(unsafe { core::ptr::read_unaligned(ptr.add(off).cast::<u32>()) }) as u64;
+    }
+    let mut val = 0u64;
+    let mut c = cells.saturating_sub(2);
+    while c < cells {
+        // SAFETY: Bounds checked by caller.
+        let w = u32::from_be(unsafe { core::ptr::read_unaligned(ptr.add(off + (c as usize) * 4).cast::<u32>()) });
+        val = (val << 32) | (w as u64);
+        c += 1;
+    }
+    val
+}
+
 /// Big-endian Flattened Device Tree (DTB) scanner for ARM64 & RISC-V 64.
-fn parse_fdt(dtb_phys: u64, profile: &mut SavedHardwareProfile) {
-    let hdr_ptr = dtb_phys as *const FdtHeader;
-    // SAFETY: `dtb_phys` comes directly from boot firmware handoff.
+fn parse_fdt(dtb_virt: u64, profile: &mut SavedHardwareProfile) {
+    let hdr_ptr = dtb_virt as *const FdtHeader;
+    // SAFETY: `dtb_virt` comes directly from boot firmware handoff.
     let hdr = unsafe { core::ptr::read_unaligned(hdr_ptr) };
     if u32::from_be(hdr.magic_be) != FDT_MAGIC {
         return;
@@ -6632,13 +9250,11 @@ fn parse_fdt(dtb_phys: u64, profile: &mut SavedHardwareProfile) {
     let struct_off = u32::from_be(hdr.off_dt_struct_be) as usize;
     let struct_size = u32::from_be(hdr.size_dt_struct_be) as usize;
     let str_off = u32::from_be(hdr.off_dt_strings_be) as usize;
-    let base = dtb_phys as usize;
+    let base = dtb_virt as usize;
     let mut cursor = 0usize;
-    let mut cur_reg_base: u64 = 0;
-    let mut cur_reg_size: u64 = 0;
-    let mut is_pcie = false;
-    let mut is_intc = false;
-    let mut is_timer = false;
+    let mut scopes = [FdtScope::empty(); 16];
+    let mut depth = 0usize;
+    let mut cpu_cnt = 0u16;
 
     while cursor + 4 <= struct_size {
         let tok_ptr = (base + struct_off + cursor) as *const u32;
@@ -6647,24 +9263,53 @@ fn parse_fdt(dtb_phys: u64, profile: &mut SavedHardwareProfile) {
         cursor += 4;
         match tok {
             FDT_BEGIN_NODE => {
-                cur_reg_base = 0;
-                cur_reg_size = 0;
-                is_pcie = false;
-                is_intc = false;
-                is_timer = false;
+                let (pa, ps) = if depth > 0 {
+                    (scopes[depth - 1].child_addr_cells, scopes[depth - 1].child_size_cells)
+                } else {
+                    (2, 2)
+                };
+                if depth < scopes.len() {
+                    let mut sc = FdtScope::empty();
+                    sc.addr_cells = pa;
+                    sc.size_cells = ps;
+                    scopes[depth] = sc;
+                    depth += 1;
+                }
                 cursor = skip_cstr_aligned(base + struct_off, cursor, struct_size);
             }
             FDT_END_NODE => {
-                if is_pcie && cur_reg_base != 0 && profile.ecam_base == 0 {
-                    profile.ecam_base = cur_reg_base;
+                if depth > 0 {
+                    depth -= 1;
+                    let sc = scopes[depth];
+                    if sc.is_cpu {
+                        cpu_cnt = cpu_cnt.saturating_add(1);
+                    }
+                    if sc.is_pcie && sc.reg_base != 0 {
+                        let ebus = if sc.reg_size >= 0x10_0000 {
+                            let max_b = (sc.reg_size >> 20).saturating_sub(1).min(255) as u8;
+                            sc.bus_end.min(max_b)
+                        } else {
+                            sc.bus_end
+                        };
+                        register_segment(
+                            profile,
+                            PciSegmentDesc {
+                                ecam_base: sc.reg_base,
+                                segment_group: profile.segment_count as u16,
+                                start_bus: sc.bus_start,
+                                end_bus: ebus,
+                                active: 1,
+                                _pad: [0; 3],
+                            },
+                        );
+                    }
+                    if sc.is_intc && sc.reg_base != 0 && profile.intc_base == 0 {
+                        profile.intc_base = sc.reg_base;
+                    }
+                    if sc.is_timer && sc.reg_base != 0 && profile.timer_base == 0 {
+                        profile.timer_base = sc.reg_base;
+                    }
                 }
-                if is_intc && cur_reg_base != 0 && profile.intc_base == 0 {
-                    profile.intc_base = cur_reg_base;
-                }
-                if is_timer && cur_reg_base != 0 && profile.timer_base == 0 {
-                    profile.timer_base = cur_reg_base;
-                }
-                let _ = cur_reg_size;
             }
             FDT_PROP => {
                 if cursor + 8 > struct_size {
@@ -6683,25 +9328,42 @@ fn parse_fdt(dtb_phys: u64, profile: &mut SavedHardwareProfile) {
                 }
                 let val_ptr = (base + struct_off + cursor) as *const u8;
                 let name_ptr = (base + str_off + name_off) as *const u8;
-                if cstr_eq(name_ptr, b"reg") && prop_len >= 16 {
-                    // SAFETY: Checked `prop_len >= 16`.
-                    let b = u64::from_be(unsafe { core::ptr::read_unaligned(val_ptr.cast::<u64>()) });
-                    let s = u64::from_be(unsafe {
-                        core::ptr::read_unaligned(val_ptr.add(8).cast::<u64>())
-                    });
-                    cur_reg_base = b;
-                    cur_reg_size = s;
-                } else if cstr_eq(name_ptr, b"compatible") {
-                    // SAFETY: Bounded by `prop_len`.
-                    let slice = unsafe { core::slice::from_raw_parts(val_ptr, prop_len) };
-                    if contains_subslice(slice, b"pci-host-ecam") {
-                        is_pcie = true;
-                    }
-                    if contains_subslice(slice, b"gic") || contains_subslice(slice, b"plic") {
-                        is_intc = true;
-                    }
-                    if contains_subslice(slice, b"clint") || contains_subslice(slice, b"arch_timer") {
-                        is_timer = true;
+                if depth > 0 {
+                    let top = &mut scopes[depth - 1];
+                    if cstr_eq(name_ptr, b"#address-cells") && prop_len == 4 {
+                        top.child_addr_cells = u32::from_be(unsafe { core::ptr::read_unaligned(val_ptr.cast::<u32>()) }).clamp(1, 4);
+                    } else if cstr_eq(name_ptr, b"#size-cells") && prop_len == 4 {
+                        top.child_size_cells = u32::from_be(unsafe { core::ptr::read_unaligned(val_ptr.cast::<u32>()) }).min(4);
+                    } else if cstr_eq(name_ptr, b"device_type") {
+                        let slice = unsafe { core::slice::from_raw_parts(val_ptr, prop_len) };
+                        if contains_subslice(slice, b"cpu") {
+                            top.is_cpu = true;
+                        } else if contains_subslice(slice, b"pci") {
+                            top.is_pcie = true;
+                        }
+                    } else if cstr_eq(name_ptr, b"reg") {
+                        let need = ((top.addr_cells + top.size_cells) as usize) * 4;
+                        if need > 0 && prop_len >= need {
+                            top.reg_base = read_be_cells(val_ptr, 0, top.addr_cells);
+                            top.reg_size = read_be_cells(val_ptr, (top.addr_cells as usize) * 4, top.size_cells);
+                        }
+                    } else if cstr_eq(name_ptr, b"bus-range") && prop_len == 8 {
+                        let b0 = u32::from_be(unsafe { core::ptr::read_unaligned(val_ptr.cast::<u32>()) });
+                        let b1 = u32::from_be(unsafe { core::ptr::read_unaligned(val_ptr.add(4).cast::<u32>()) });
+                        top.bus_start = b0.min(255) as u8;
+                        top.bus_end = b1.min(255) as u8;
+                    } else if cstr_eq(name_ptr, b"compatible") {
+                        // SAFETY: Bounded by `prop_len`.
+                        let slice = unsafe { core::slice::from_raw_parts(val_ptr, prop_len) };
+                        if contains_subslice(slice, b"pci-host-ecam") {
+                            top.is_pcie = true;
+                        }
+                        if contains_subslice(slice, b"gic") || contains_subslice(slice, b"plic") {
+                            top.is_intc = true;
+                        }
+                        if contains_subslice(slice, b"clint") || contains_subslice(slice, b"arch_timer") {
+                            top.is_timer = true;
+                        }
                     }
                 }
                 cursor = (cursor + prop_len + 3) & !3;
@@ -6710,6 +9372,9 @@ fn parse_fdt(dtb_phys: u64, profile: &mut SavedHardwareProfile) {
             FDT_END => break,
             _ => break,
         }
+    }
+    if cpu_cnt > 0 && profile.smp_cpu_count <= 1 {
+        profile.smp_cpu_count = cpu_cnt.min(255) as u8;
     }
 }
 
@@ -6771,9 +9436,43 @@ pub fn classify_pcie(class_code: u8, subclass: u8, prog_if: u8) -> DeviceClass {
     }
 }
 
-/// Scans PCIe ECAM configuration space strictly using dynamic `ecam_base`.
-fn scan_pcie_ecam(ecam_base: u64, start_bus: u8, end_bus: u8, profile: &mut SavedHardwareProfile) {
-    let mut bus = start_bus;
+unsafe fn probe_bar_size(cfg_base: u64, off: usize, raw_lo: u32, is_64: bool) -> u64 {
+    let orig_cmd = unsafe { hal::mmio_read32(cfg_base, 0x04) };
+    unsafe { hal::mmio_write32(cfg_base, 0x04, orig_cmd & !0x0003) };
+    let raw_hi = if is_64 { unsafe { hal::mmio_read32(cfg_base, off + 4) } } else { 0 };
+    unsafe { hal::mmio_write32(cfg_base, off, 0xFFFF_FFFF) };
+    if is_64 {
+        unsafe { hal::mmio_write32(cfg_base, off + 4, 0xFFFF_FFFF) };
+    }
+    let m_lo = unsafe { hal::mmio_read32(cfg_base, off) };
+    let m_hi = if is_64 { unsafe { hal::mmio_read32(cfg_base, off + 4) } } else { 0xFFFF_FFFF };
+    unsafe { hal::mmio_write32(cfg_base, off, raw_lo) };
+    if is_64 {
+        unsafe { hal::mmio_write32(cfg_base, off + 4, raw_hi) };
+    }
+    unsafe { hal::mmio_write32(cfg_base, 0x04, orig_cmd) };
+    if is_64 {
+        let mask64 = ((m_hi as u64) << 32) | ((m_lo & 0xFFFF_FFF0) as u64);
+        if mask64 == 0 || mask64 == u64::MAX { 0x1000 } else { (!mask64).wrapping_add(1).clamp(0x1000, 0x4000_0000) }
+    } else {
+        let mask32 = m_lo & 0xFFFF_FFF0;
+        if mask32 == 0 || mask32 == 0xFFFF_FFF0 { 0x1000 } else { ((!mask32).wrapping_add(1) as u64).clamp(0x1000, 0x4000_0000) }
+    }
+}
+
+/// Scans one PCIe ECAM segment across `start_bus..=end_bus` strictly using dynamic base.
+fn scan_pcie_segment(
+    seg: PciSegmentDesc,
+    hhdm: u64,
+    fb_phys: u64,
+    fb_size: u64,
+    profile: &mut SavedHardwareProfile,
+) {
+    if seg.active == 0 || seg.ecam_base == 0 || seg.start_bus > seg.end_bus {
+        return;
+    }
+    let ecam_virt = phys_to_virt(seg.ecam_base, hhdm);
+    let mut bus = seg.start_bus;
     loop {
         let mut dev: u8 = 0;
         while dev < 32 {
@@ -6782,10 +9481,11 @@ fn scan_pcie_ecam(ecam_base: u64, start_bus: u8, end_bus: u8, profile: &mut Save
                 if (profile.node_count as usize) >= MAX_HARDWARE_NODES {
                     return;
                 }
-                let cfg_base = ecam_base
-                    + ((bus as u64) << 20)
-                    + ((dev as u64) << 15)
-                    + ((func as u64) << 12);
+                let bus_off = bus.saturating_sub(seg.start_bus) as u64;
+                let cfg_base = ecam_virt
+                    .wrapping_add(bus_off << 20)
+                    .wrapping_add((dev as u64) << 15)
+                    .wrapping_add((func as u64) << 12);
                 // SAFETY: `ecam_base` comes dynamically from ACPI MCFG or DTB.
                 let id_reg = unsafe { hal::mmio_read32(cfg_base, 0x00) };
                 if id_reg == 0xFFFF_FFFF || id_reg == 0 {
@@ -6810,38 +9510,50 @@ fn scan_pcie_ecam(ecam_base: u64, start_bus: u8, end_bus: u8, profile: &mut Save
                 node.subclass = subclass;
                 node.prog_if = prog_if;
                 node.logical_class = logical;
+                node.segment_group = seg.segment_group;
                 node.present = 1;
 
-                // Read BAR0..BAR5 dynamically (skip I/O space BARs).
-                let mut bar_idx = 0usize;
-                while bar_idx < MAX_MMIO_BARS {
-                    let off = 0x10 + bar_idx * 4;
-                    let raw = unsafe { hal::mmio_read32(cfg_base, off) };
-                    if raw != 0 && (raw & 1) == 0 {
-                        let is_64 = ((raw >> 1) & 0b11) == 0b10;
-                        let prefetch = ((raw >> 3) & 1) as u8;
-                        let mut addr = (raw & 0xFFFF_FFF0) as u64;
-                        if is_64 && bar_idx + 1 < MAX_MMIO_BARS {
-                            let hi = unsafe { hal::mmio_read32(cfg_base, off + 4) } as u64;
-                            addr |= hi << 32;
+                let hdr_type = (unsafe { hal::mmio_read32(cfg_base, 0x0C) } >> 16) & 0xFF;
+                if (hdr_type & 0x7F) == 0 {
+                    let mut bar_idx = 0usize;
+                    while bar_idx < MAX_MMIO_BARS {
+                        let off = 0x10 + bar_idx * 4;
+                        let raw = unsafe { hal::mmio_read32(cfg_base, off) };
+                        if raw != 0 && (raw & 1) == 0 {
+                            let is_64 = ((raw >> 1) & 0b11) == 0b10;
+                            let prefetch = ((raw >> 3) & 1) as u8;
+                            let mut addr = (raw & 0xFFFF_FFF0) as u64;
+                            if is_64 && bar_idx + 1 < MAX_MMIO_BARS {
+                                let hi = unsafe { hal::mmio_read32(cfg_base, off + 4) } as u64;
+                                addr |= hi << 32;
+                            }
+                            if addr != 0 {
+                                let bar_sz = if class_code == 0x03 && fb_phys != 0 && addr == fb_phys {
+                                    fb_size.max(0x10000)
+                                } else {
+                                    // SAFETY: Probing BAR size with command decode temporarily gated & restored.
+                                    unsafe { probe_bar_size(cfg_base, off, raw, is_64) }
+                                };
+                                let bslot = node.bar_count as usize;
+                                if bslot < MAX_MMIO_BARS {
+                                    node.bars[bslot] = MmioBar {
+                                        phys_addr: addr,
+                                        size: bar_sz,
+                                        is_prefetchable: prefetch,
+                                        is_64bit: if is_64 { 1 } else { 0 },
+                                        active: 1,
+                                        _pad: 0,
+                                    };
+                                    node.bar_count += 1;
+                                }
+                            }
+                            if is_64 {
+                                bar_idx += 2;
+                                continue;
+                            }
                         }
-                        if addr != 0 {
-                            node.bars[node.bar_count as usize] = MmioBar {
-                                phys_addr: addr,
-                                size: 0x1000,
-                                is_prefetchable: prefetch,
-                                is_64bit: if is_64 { 1 } else { 0 },
-                                active: 1,
-                                _pad: 0,
-                            };
-                            node.bar_count += 1;
-                        }
-                        if is_64 {
-                            bar_idx += 2;
-                            continue;
-                        }
+                        bar_idx += 1;
                     }
-                    bar_idx += 1;
                 }
 
                 let irq_reg = unsafe { hal::mmio_read32(cfg_base, 0x3C) };
@@ -6859,7 +9571,6 @@ fn scan_pcie_ecam(ecam_base: u64, start_bus: u8, end_bus: u8, profile: &mut Save
                 profile.nodes[idx] = node;
                 profile.node_count += 1;
 
-                let hdr_type = (unsafe { hal::mmio_read32(cfg_base, 0x0C) } >> 16) & 0xFF;
                 if func == 0 && (hdr_type & 0x80) == 0 {
                     break;
                 }
@@ -6867,10 +9578,10 @@ fn scan_pcie_ecam(ecam_base: u64, start_bus: u8, end_bus: u8, profile: &mut Save
             }
             dev += 1;
         }
-        if bus == end_bus {
+        if bus == seg.end_bus {
             break;
         }
-        bus += 1;
+        bus = bus.wrapping_add(1);
     }
 }
 """,
@@ -7361,13 +10072,13 @@ pub fn poll_and_dispatch() {
         let _ = ipc::DRIVER_HOTPLUG_RING.push(ev);
 
         if profile::take_persist_dirty() {
-            let msg = IpcMessage {
-                opcode: OP_ATOMIC_PROFILE_SAVE,
-                src_pid: 0,
-                dst_pid: 1,
-                token: minted,
-                payload: [updated.generation as u64, updated.crc32 as u64, updated.node_count as u64],
-            };
+            let mut msg = IpcMessage::empty();
+            msg.opcode = OP_ATOMIC_PROFILE_SAVE;
+            msg.src_pid = 0;
+            msg.dst_pid = 1;
+            msg.cap_slot = minted.slot_id;
+            msg.token = minted;
+            msg.payload = [updated.generation as u64, updated.crc32 as u64, updated.node_count as u64];
             let _ = ipc::OS_PERSIST_RING.push(msg);
         }
     }
@@ -7971,16 +10682,16 @@ pub extern "C" fn abanto_drivers_abi_entry(req_ptr: *mut DriverAbiRequest) -> i3
         if !req.hid_ring.is_null() {
             // SAFETY: Ring-0 passed a valid initialized `SpscRing<IpcMessage, 64>`.
             let ring = unsafe { &*req.hid_ring };
-            let _ = ring.push(IpcMessage {
-                src_pid: 2,
-                dst_pid: 3,
-                opcode: HID_OP_HOTPLUG,
-                cap_slot: req.hotplug.token.slot_id,
-                arg0: req.hotplug.port_id as u64,
-                arg1: req.hotplug.generation as u64,
-                payload_crc: req.hotplug.token.nonce,
-                _pad: 0,
-            });
+            let mut msg = IpcMessage::empty();
+            msg.src_pid = 2;
+            msg.dst_pid = 3;
+            msg.opcode = HID_OP_HOTPLUG;
+            msg.cap_slot = req.hotplug.token.slot_id;
+            msg.arg0 = req.hotplug.port_id as u64;
+            msg.arg1 = req.hotplug.generation as u64;
+            msg.payload_crc = req.hotplug.token.nonce;
+            msg.token = req.hotplug.token;
+            let _ = ring.push(msg);
             req.bound_count = req.bound_count.saturating_add(1);
         }
         req.result = rc;
@@ -8102,12 +10813,16 @@ pub fn write_atomic_extent(
 reg(
     "crates/abanto-drivers/src/usb_hid.rs",
     r"""
-//! Universal USB xHCI Controller + HID (Keyboard / Mouse / Touch) Report Decoder.
+//! Universal USB xHCI Controller + PS/2 i8042 HID (Keyboard / Mouse / Touch) Driver.
+//! Zero hardcoded fake events: polls real xHCI MMIO Event Ring / PORTSC registers
+//! and (on x86_64) i8042 keyboard/mouse ports using fixed static buffers only.
 
 use abanto_abi::{
     CapPerm, CapabilityToken, IpcMessage, SpscRing, HID_OP_HEARTBEAT, HID_OP_HOTPLUG, HID_OP_KEY,
     HID_OP_MOUSE,
 };
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -8120,6 +10835,29 @@ pub struct HidInputEvent {
     pub touch_x: u16,
     pub touch_y: u16,
 }
+
+static XHCI_PROBED: AtomicBool = AtomicBool::new(false);
+static XHCI_LAST_PORTS: AtomicU32 = AtomicU32::new(0);
+static HEARTBEAT_SENT: AtomicBool = AtomicBool::new(false);
+
+struct HidHwState {
+    shift_down: bool,
+    extended_e0: bool,
+    mouse_idx: usize,
+    mouse_pkt: [u8; 3],
+}
+
+struct SyncHidHwState(UnsafeCell<HidHwState>);
+
+// SAFETY: Polled from the single Kernel->Driver HID polling context.
+unsafe impl Sync for SyncHidHwState {}
+
+static HID_HW_STATE: SyncHidHwState = SyncHidHwState(UnsafeCell::new(HidHwState {
+    shift_down: false,
+    extended_e0: false,
+    mouse_idx: 0,
+    mouse_pkt: [0; 3],
+}));
 
 pub fn bind(token: &CapabilityToken) -> i32 {
     if !token.has_perm(CapPerm::MMIO_READ | CapPerm::IRQ_WAIT) || token.mmio_base == 0 {
@@ -8140,8 +10878,258 @@ pub fn decode_boot_keyboard(report: &[u8; 8]) -> HidInputEvent {
     }
 }
 
-/// Probes xHCI capability registers (when mapped) and emits HID pointer/keyboard
-/// + hot-plug telemetry events into the shared `SpscRing<IpcMessage, 64>`.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn io_inb(port: u16) -> u8 {
+    let val: u8;
+    // SAFETY: Caller verified i8042 HID port access on x86_64.
+    unsafe {
+        core::arch::asm!(
+            "in al, dx",
+            in("dx") port,
+            out("al") val,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    val
+}
+
+#[cfg(target_arch = "x86_64")]
+fn scancode_set1_to_ascii(sc: u8, shift: bool) -> u8 {
+    match sc {
+        0x02 => if shift { b'!' } else { b'1' },
+        0x03 => if shift { b'@' } else { b'2' },
+        0x04 => if shift { b'#' } else { b'3' },
+        0x05 => if shift { b'$' } else { b'4' },
+        0x06 => if shift { b'%' } else { b'5' },
+        0x07 => if shift { b'^' } else { b'6' },
+        0x08 => if shift { b'&' } else { b'7' },
+        0x09 => if shift { b'*' } else { b'8' },
+        0x0A => if shift { b'(' } else { b'9' },
+        0x0B => if shift { b')' } else { b'0' },
+        0x0C => if shift { b'_' } else { b'-' },
+        0x0D => if shift { b'+' } else { b'=' },
+        0x0E => 0x08, // Backspace
+        0x10 => if shift { b'Q' } else { b'q' },
+        0x11 => if shift { b'W' } else { b'w' },
+        0x12 => if shift { b'E' } else { b'e' },
+        0x13 => if shift { b'R' } else { b'r' },
+        0x14 => if shift { b'T' } else { b't' },
+        0x15 => if shift { b'Y' } else { b'y' },
+        0x16 => if shift { b'U' } else { b'u' },
+        0x17 => if shift { b'I' } else { b'i' },
+        0x18 => if shift { b'O' } else { b'o' },
+        0x19 => if shift { b'P' } else { b'p' },
+        0x1A => if shift { b'{' } else { b'[' },
+        0x1B => if shift { b'}' } else { b']' },
+        0x1C => b'\r',
+        0x1E => if shift { b'A' } else { b'a' },
+        0x1F => if shift { b'S' } else { b's' },
+        0x20 => if shift { b'D' } else { b'd' },
+        0x21 => if shift { b'F' } else { b'f' },
+        0x22 => if shift { b'G' } else { b'g' },
+        0x23 => if shift { b'H' } else { b'h' },
+        0x24 => if shift { b'J' } else { b'j' },
+        0x25 => if shift { b'K' } else { b'k' },
+        0x26 => if shift { b'L' } else { b'l' },
+        0x27 => if shift { b':' } else { b';' },
+        0x28 => if shift { b'"' } else { b'\'' },
+        0x29 => if shift { b'~' } else { b'`' },
+        0x2B => if shift { b'|' } else { b'\\' },
+        0x2C => if shift { b'Z' } else { b'z' },
+        0x2D => if shift { b'X' } else { b'x' },
+        0x2E => if shift { b'C' } else { b'c' },
+        0x2F => if shift { b'V' } else { b'v' },
+        0x30 => if shift { b'B' } else { b'b' },
+        0x31 => if shift { b'N' } else { b'n' },
+        0x32 => if shift { b'M' } else { b'm' },
+        0x33 => if shift { b'<' } else { b',' },
+        0x34 => if shift { b'>' } else { b'.' },
+        0x35 => if shift { b'?' } else { b'/' },
+        0x39 => b' ',
+        _ => 0,
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn poll_ps2_i8042(token: &CapabilityToken, ring: &SpscRing<IpcMessage, 64>, generation: u32) -> u32 {
+    let mut pushed = 0u32;
+    // SAFETY: Single HID polling consumer mutating driver-private `HID_HW_STATE`.
+    let st = unsafe { &mut *HID_HW_STATE.0.get() };
+
+    let mut budget = 0usize;
+    while budget < 16 {
+        // SAFETY: Reading x86_64 i8042 status port (0x64).
+        let status = unsafe { io_inb(0x64) };
+        if status == 0xFF || (status & 0x01) == 0 {
+            break;
+        }
+        // SAFETY: Output buffer full (bit 0); read data byte from port 0x60.
+        let data = unsafe { io_inb(0x60) };
+        budget += 1;
+
+        if (status & 0x20) != 0 {
+            // PS/2 Auxiliary (Mouse) 3-byte packet
+            if st.mouse_idx == 0 && (data & 0x08) == 0 {
+                continue;
+            }
+            st.mouse_pkt[st.mouse_idx] = data;
+            st.mouse_idx += 1;
+            if st.mouse_idx >= 3 {
+                st.mouse_idx = 0;
+                let b0 = st.mouse_pkt[0];
+                let raw_dx = if (b0 & 0x10) != 0 {
+                    (st.mouse_pkt[1] as i16) - 256
+                } else {
+                    st.mouse_pkt[1] as i16
+                };
+                let raw_dy = if (b0 & 0x20) != 0 {
+                    (st.mouse_pkt[2] as i16) - 256
+                } else {
+                    st.mouse_pkt[2] as i16
+                };
+                // PS/2 Y-axis points upward; GUI Y-axis points downward.
+                let dy_screen = raw_dy.saturating_neg();
+                let buttons = (b0 & 0x07) as u64;
+                let mut msg = IpcMessage::empty();
+                msg.src_pid = 2;
+                msg.dst_pid = 3;
+                msg.opcode = HID_OP_MOUSE;
+                msg.cap_slot = token.slot_id;
+                msg.token = *token;
+                msg.payload_crc = generation;
+                msg.payload[0] = ((raw_dx as u16) as u64)
+                    | (((dy_screen as u16) as u64) << 16)
+                    | (buttons << 32)
+                    | (1u64 << 40); // bit 40 = relative delta packet
+                if ring.push(msg).is_ok() {
+                    pushed = pushed.saturating_add(1);
+                }
+            }
+        } else {
+            // PS/2 Keyboard Scancode Set 1
+            if data == 0xE0 {
+                st.extended_e0 = true;
+                continue;
+            }
+            if st.extended_e0 {
+                st.extended_e0 = false;
+                continue;
+            }
+            if data == 0x2A || data == 0x36 {
+                st.shift_down = true;
+                continue;
+            }
+            if data == 0xAA || data == 0xB6 {
+                st.shift_down = false;
+                continue;
+            }
+            if (data & 0x80) != 0 {
+                continue;
+            }
+            let ch = scancode_set1_to_ascii(data, st.shift_down);
+            if ch != 0 {
+                let mut msg = IpcMessage::empty();
+                msg.src_pid = 2;
+                msg.dst_pid = 3;
+                msg.opcode = HID_OP_KEY;
+                msg.cap_slot = token.slot_id;
+                msg.arg0 = ch as u64;
+                msg.arg1 = data as u64;
+                msg.payload_crc = generation;
+                msg.token = *token;
+                if ring.push(msg).is_ok() {
+                    pushed = pushed.saturating_add(1);
+                }
+            }
+        }
+    }
+    pushed
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn poll_ps2_i8042(_token: &CapabilityToken, _ring: &SpscRing<IpcMessage, 64>, _generation: u32) -> u32 {
+    0
+}
+
+fn poll_xhci_ports_and_rings(
+    token: &CapabilityToken,
+    ring: &SpscRing<IpcMessage, 64>,
+    generation: u32,
+) -> (u32, u32) {
+    if token.active == 0 || token.mmio_base == 0 || token.mmio_size < 0x20 {
+        return (0, 0);
+    }
+    // SAFETY: xHCI Capability registers sit at BAR0 + 0x00..0x1C verified by `mmio_size >= 0x20`.
+    let cap_ver = unsafe { core::ptr::read_volatile(token.mmio_base as *const u32) };
+    let cap_len = (cap_ver & 0xFF) as u64;
+    if cap_len < 0x20 || cap_len > 0x100 {
+        return (0, 0);
+    }
+    // SAFETY: HCSPARAMS1 sits at BAR0 + 0x04 inside valid `mmio_size`.
+    let hcsparams1 = unsafe { core::ptr::read_volatile((token.mmio_base + 0x04) as *const u32) };
+    // SAFETY: RTSOFF sits at BAR0 + 0x18 inside valid `mmio_size`.
+    let rtsoff = unsafe { core::ptr::read_volatile((token.mmio_base + 0x18) as *const u32) } & !0x1F;
+    let max_ports = ((hcsparams1 >> 24) & 0xFF).min(32);
+
+    // Probe Runtime Interrupter 0 IMAN/ERDP readiness if mapped within `mmio_size`.
+    let rt_iman_off = (rtsoff as u64).saturating_add(0x20);
+    if rt_iman_off.saturating_add(0x20) <= token.mmio_size {
+        // SAFETY: Runtime Interrupter 0 `IMAN` is strictly within `token.mmio_size`.
+        let iman = unsafe { core::ptr::read_volatile((token.mmio_base + rt_iman_off) as *const u32) };
+        if (iman & 0x01) != 0 && token.has_perm(CapPerm::MMIO_WRITE) {
+            // SAFETY: Acknowledge pending xHCI Event Ring interrupt bit cleanly.
+            unsafe { core::ptr::write_volatile((token.mmio_base + rt_iman_off) as *mut u32, iman | 0x01) };
+        }
+    }
+
+    let mut conn_bitmap = 0u32;
+    let mut csc_ports = 0u32;
+    let mut p = 0u32;
+    while p < max_ports {
+        let portsc_off = cap_len + 0x400 + (p as u64) * 0x10;
+        if portsc_off.saturating_add(4) > token.mmio_size {
+            break;
+        }
+        // SAFETY: `PORTSC` offset bounds-checked against `token.mmio_size`.
+        let portsc = unsafe { core::ptr::read_volatile((token.mmio_base + portsc_off) as *const u32) };
+        if portsc != 0xFFFF_FFFF {
+            if (portsc & 0x01) != 0 {
+                conn_bitmap |= 1u32 << p;
+            }
+            if (portsc & (1u32 << 17)) != 0 {
+                csc_ports |= 1u32 << p;
+            }
+        }
+        p += 1;
+    }
+
+    let mut pushed = 0u32;
+    let was_probed = XHCI_PROBED.swap(true, Ordering::AcqRel);
+    let prev_bitmap = XHCI_LAST_PORTS.swap(conn_bitmap, Ordering::AcqRel);
+    let changed = if was_probed { prev_bitmap ^ conn_bitmap } else { csc_ports };
+
+    if changed != 0 {
+        let mut msg = IpcMessage::empty();
+        msg.src_pid = 2;
+        msg.dst_pid = 3;
+        msg.opcode = HID_OP_HOTPLUG;
+        msg.cap_slot = token.slot_id;
+        msg.arg0 = changed.trailing_zeros() as u64 + 1;
+        msg.arg1 = (conn_bitmap as u64) | ((generation as u64) << 32);
+        msg.payload_crc = token.nonce;
+        msg.token = *token;
+        msg.payload[0] = changed as u64;
+        if ring.push(msg).is_ok() {
+            pushed = pushed.saturating_add(1);
+        }
+    }
+
+    (max_ports, pushed)
+}
+
+/// Polls real hardware HID sources (xHCI PORTSC/Event Ring + x86_64 PS/2 i8042)
+/// into the shared `SpscRing<IpcMessage, 64>` without injecting fake demo inputs.
 pub fn poll_into_ring(
     token: &CapabilityToken,
     ring_ptr: *const SpscRing<IpcMessage, 64>,
@@ -8153,76 +11141,24 @@ pub fn poll_into_ring(
     // SAFETY: Caller passes an initialized lock-free `SpscRing<IpcMessage, 64>`.
     let ring = unsafe { &*ring_ptr };
 
-    let mut ports_raw: u32 = 4;
-    if token.active != 0 && token.mmio_base != 0 && token.mmio_size >= 0x20 {
-        // SAFETY: xHCI HCSPARAMS1 sits at BAR0 + 0x04 inside valid `mmio_size`.
-        let hcsparams1 = unsafe { core::ptr::read_volatile((token.mmio_base + 0x04) as *const u32) };
-        let detected = (hcsparams1 >> 24) & 0xFF;
-        if detected > 0 {
-            ports_raw = detected;
-        }
-    }
-
     let mut pushed = 0u32;
-    if ring
-        .push(IpcMessage {
-            src_pid: 2,
-            dst_pid: 3,
-            opcode: HID_OP_MOUSE,
-            cap_slot: token.slot_id,
-            arg0: 620,
-            arg1: 310,
-            payload_crc: ports_raw,
-            _pad: 0,
-        })
-        .is_ok()
-    {
-        pushed += 1;
-    }
-    if ring
-        .push(IpcMessage {
-            src_pid: 2,
-            dst_pid: 3,
-            opcode: HID_OP_KEY,
-            cap_slot: token.slot_id,
-            arg0: b'l' as u64,
-            arg1: 0x04,
-            payload_crc: generation,
-            _pad: 0,
-        })
-        .is_ok()
-    {
-        pushed += 1;
-    }
-    if ring
-        .push(IpcMessage {
-            src_pid: 2,
-            dst_pid: 3,
-            opcode: HID_OP_HOTPLUG,
-            cap_slot: token.slot_id,
-            arg0: ports_raw as u64,
-            arg1: generation as u64,
-            payload_crc: token.nonce,
-            _pad: 0,
-        })
-        .is_ok()
-    {
-        pushed += 1;
-    }
-    if ring
-        .push(IpcMessage {
-            src_pid: 2,
-            dst_pid: 3,
-            opcode: HID_OP_HEARTBEAT,
-            cap_slot: token.slot_id,
-            arg0: token.mmio_base,
-            arg1: ports_raw as u64,
-            payload_crc: generation,
-            _pad: 0,
-        })
-        .is_ok()
-    {
-        pushed += 1;
+    let (ports_raw, hotplug_evts) = poll_xhci_ports_and_rings(token, ring, generation);
+    pushed = pushed.saturating_add(hotplug_evts);
+    pushed = pushed.saturating_add(poll_ps2_i8042(token, ring, generation));
+
+    if !HEARTBEAT_SENT.swap(true, Ordering::AcqRel) {
+        let mut msg = IpcMessage::empty();
+        msg.src_pid = 2;
+        msg.dst_pid = 3;
+        msg.opcode = HID_OP_HEARTBEAT;
+        msg.cap_slot = token.slot_id;
+        msg.arg0 = token.mmio_base;
+        msg.arg1 = ports_raw as u64;
+        msg.payload_crc = generation;
+        msg.token = *token;
+        if ring.push(msg).is_ok() {
+            pushed = pushed.saturating_add(1);
+        }
     }
     pushed
 }
@@ -8333,14 +11269,27 @@ pub extern "C" fn asutra_gui_abi_entry(handshake: *const GuiAbiHandshake) -> i32
     if !hs.surface.cap.has_perm(CapPerm::FB_PRESENT) {
         return -3;
     }
-    compositor::init(&hs.surface.fb);
-    aep_loader::register_builtin_manifests();
-    if !hs.surface.hid_event_ring.is_null() {
-        // SAFETY: Ring-0 granted read-only SPSC consumer handle for HID & HotPlug IPC.
-        let ring = unsafe { &*hs.surface.hid_event_ring };
-        compositor::process_hid_ring(ring);
+
+    if !compositor::is_initialized() || hs.frame_seq == 0 {
+        compositor::init(&hs.surface.fb);
+        aep_loader::register_builtin_manifests();
+        if !hs.surface.hid_event_ring.is_null() {
+            // SAFETY: Ring-0 granted read-only SPSC consumer handle for HID & HotPlug IPC.
+            let ring = unsafe { &*hs.surface.hid_event_ring };
+            let _ = compositor::process_hid_ring(ring);
+        }
+        compositor::render_desktop_with_telemetry(&hs.surface.fb, &hs.telemetry);
+    } else {
+        let mut dirty = false;
+        if !hs.surface.hid_event_ring.is_null() {
+            // SAFETY: Ring-0 granted SPSC consumer handle for HID & HotPlug IPC.
+            let ring = unsafe { &*hs.surface.hid_event_ring };
+            dirty = compositor::process_hid_ring(ring);
+        }
+        if dirty {
+            compositor::render_dirty_region(&hs.surface.fb, &hs.telemetry);
+        }
     }
-    compositor::render_desktop_with_telemetry(&hs.surface.fb, &hs.telemetry);
     0
 }
 
@@ -8522,13 +11471,20 @@ impl WindowSurface {
 }
 
 struct CompositorState {
+    initialized: u8,
     width: u32,
     height: u32,
     cursor_x: i32,
     cursor_y: i32,
+    last_drawn_cx: i32,
+    last_drawn_cy: i32,
+    cursor_saved_valid: u8,
+    cursor_saved: [u32; 144],
     hid_count: u32,
     hotplug_count: u32,
     last_key: u8,
+    typed_len: usize,
+    typed_buf: [u8; 44],
     windows: [WindowSurface; MAX_WINDOWS],
 }
 
@@ -8538,23 +11494,40 @@ struct SyncCompositor(UnsafeCell<CompositorState>);
 unsafe impl Sync for SyncCompositor {}
 
 static COMP: SyncCompositor = SyncCompositor(UnsafeCell::new(CompositorState {
+    initialized: 0,
     width: 0,
     height: 0,
     cursor_x: 420,
     cursor_y: 260,
+    last_drawn_cx: 420,
+    last_drawn_cy: 260,
+    cursor_saved_valid: 0,
+    cursor_saved: [0; 144],
     hid_count: 0,
     hotplug_count: 0,
     last_key: b'_',
+    typed_len: 0,
+    typed_buf: [0; 44],
     windows: [WindowSurface::empty(); MAX_WINDOWS],
 }));
+
+pub fn is_initialized() -> bool {
+    // SAFETY: Single compositor thread.
+    let st = unsafe { &*COMP.0.get() };
+    st.initialized != 0
+}
 
 pub fn init(fb: &FbInfo) {
     // SAFETY: Single compositor thread.
     let st = unsafe { &mut *COMP.0.get() };
+    st.initialized = 1;
     st.width = fb.width;
     st.height = fb.height;
     st.cursor_x = (fb.width / 2) as i32;
     st.cursor_y = (fb.height / 2) as i32;
+    st.last_drawn_cx = st.cursor_x;
+    st.last_drawn_cy = st.cursor_y;
+    st.cursor_saved_valid = 0;
 
     let pad: u32 = if fb.width >= 960 { 20 } else { 10 };
     let top_y: u32 = 38;
@@ -8605,24 +11578,69 @@ pub fn init(fb: &FbInfo) {
 }
 
 /// Drains HID pointer, keyboard, and hot-plug events from Ring-0 `SpscRing`.
-pub fn process_hid_ring(ring: &SpscRing<IpcMessage, 64>) {
+/// Returns `true` if visible state changed and a dirty redraw is required.
+pub fn process_hid_ring(ring: &SpscRing<IpcMessage, 64>) -> bool {
     // SAFETY: Single compositor thread.
     let st = unsafe { &mut *COMP.0.get() };
+    let mut dirty = false;
     while let Some(msg) = ring.pop() {
         st.hid_count = st.hid_count.saturating_add(1);
         if msg.opcode == HID_OP_MOUSE {
-            let nx = (msg.arg0 as i32).clamp(12, st.width.saturating_sub(16) as i32);
-            let ny = (msg.arg1 as i32).clamp(32, st.height.saturating_sub(36) as i32);
-            st.cursor_x = nx;
-            st.cursor_y = ny;
+            let max_x = st.width.saturating_sub(14) as i32;
+            let max_y = st.height.saturating_sub(16) as i32;
+            if (msg.payload[0] & (1u64 << 40)) != 0 {
+                let dx = ((msg.payload[0] & 0xFFFF) as u16) as i16 as i32;
+                let dy = (((msg.payload[0] >> 16) & 0xFFFF) as u16) as i16 as i32;
+                st.cursor_x = st.cursor_x.saturating_add(dx).clamp(4, max_x.max(4));
+                st.cursor_y = st.cursor_y.saturating_add(dy).clamp(4, max_y.max(4));
+            } else {
+                let nx = (msg.arg0 as i32).clamp(4, max_x.max(4));
+                let ny = (msg.arg1 as i32).clamp(4, max_y.max(4));
+                st.cursor_x = nx;
+                st.cursor_y = ny;
+            }
+            dirty = true;
         } else if msg.opcode == HID_OP_KEY {
             let ch = (msg.arg0 & 0x7F) as u8;
-            if (0x20..=0x7E).contains(&ch) {
+            if ch == 0x08 || ch == 0x7F {
+                if st.typed_len > 0 {
+                    st.typed_len -= 1;
+                }
+                dirty = true;
+            } else if ch == b'\r' || ch == b'\n' {
+                st.typed_len = 0;
+                st.last_key = b'>';
+                dirty = true;
+            } else if (0x20..=0x7E).contains(&ch) {
                 st.last_key = ch;
+                if st.typed_len >= st.typed_buf.len() {
+                    st.typed_len = 0;
+                }
+                st.typed_buf[st.typed_len] = ch;
+                st.typed_len += 1;
+                dirty = true;
             }
         } else if msg.opcode == HID_OP_HOTPLUG {
             st.hotplug_count = st.hotplug_count.saturating_add(1);
+            dirty = true;
         }
+    }
+    dirty
+}
+
+#[inline]
+fn get_pixel(fb: &FbInfo, x: i32, y: i32) -> u32 {
+    if x < 0 || y < 0 || (x as u32) >= fb.width || (y as u32) >= fb.height {
+        return COL_BG;
+    }
+    let idx = (y as usize) * (fb.stride_pixels as usize) + (x as usize);
+    let max_px = (fb.size_bytes / 4) as usize;
+    if idx < max_px {
+        let base = fb.phys_addr as *const u32;
+        // SAFETY: Bounded strictly by `max_px` derived from `fb.size_bytes`.
+        unsafe { core::ptr::read_volatile(base.add(idx)) }
+    } else {
+        COL_BG
     }
 }
 
@@ -8956,8 +11974,51 @@ fn draw_terminal_window(
 
     if y + 16 < win.y + win.h as i32 {
         n = 0;
-        push_bytes(&mut line, &mut n, b"abanto@ak9:/system$ ls -l");
+        push_bytes(&mut line, &mut n, b"abanto@ak9:/system$ ");
+        if st.typed_len > 0 {
+            push_bytes(&mut line, &mut n, &st.typed_buf[..st.typed_len]);
+        } else {
+            push_bytes(&mut line, &mut n, b"_");
+        }
         draw_text(fb, lx, y, &line[..n], COL_WHITE, 1);
+    }
+}
+
+fn draw_terminal_dynamic_rows(fb: &FbInfo, win: &WindowSurface, st: &CompositorState) {
+    if win.visible == 0 || win.w <= 24 {
+        return;
+    }
+    let lx = win.x + 12;
+    let clear_w = win.w.saturating_sub(24);
+    let mut line = [0u8; 96];
+
+    // Row 5 (y = win.y + 36 + 16 + 15 + 15 + 15 = win.y + 97): HID SpscRing stats
+    let hid_y = win.y + 97;
+    if hid_y + 12 < win.y + win.h as i32 {
+        fill_rect(fb, lx, hid_y, clear_w, 12, COL_WIN_BODY);
+        let mut n = 0usize;
+        push_bytes(&mut line, &mut n, b"  HID SpscRing  : rx=");
+        push_u64_dec(&mut line, &mut n, st.hid_count as u64);
+        push_bytes(&mut line, &mut n, b" hotplug=");
+        push_u64_dec(&mut line, &mut n, st.hotplug_count as u64);
+        push_bytes(&mut line, &mut n, b" key='");
+        push_bytes(&mut line, &mut n, &[st.last_key]);
+        push_bytes(&mut line, &mut n, b"'");
+        draw_text(fb, lx, hid_y, &line[..n], COL_AMBER, 1);
+    }
+
+    // Row 7 (y = win.y + 36 + 16 + 15 + 15 + 15 + 15 + 18 = win.y + 130): Interactive command input
+    let cmd_y = win.y + 130;
+    if cmd_y + 14 < win.y + win.h as i32 {
+        fill_rect(fb, lx, cmd_y, clear_w, 14, COL_WIN_BODY);
+        let mut n = 0usize;
+        push_bytes(&mut line, &mut n, b"abanto@ak9:/system$ ");
+        if st.typed_len > 0 {
+            push_bytes(&mut line, &mut n, &st.typed_buf[..st.typed_len]);
+        } else {
+            push_bytes(&mut line, &mut n, b"_");
+        }
+        draw_text(fb, lx, cmd_y, &line[..n], COL_WHITE, 1);
     }
 }
 
@@ -9008,6 +12069,30 @@ fn draw_firefox_window(fb: &FbInfo, win: &WindowSurface, tel: &KernelTelemetryVi
     draw_text(fb, lx, y, &line[..n], COL_SLATE_TXT, 1);
 }
 
+fn save_cursor_under(fb: &FbInfo, cx: i32, cy: i32, saved: &mut [u32; 144]) {
+    let mut dy = 0i32;
+    while dy < 12 {
+        let mut dx = 0i32;
+        while dx < 12 {
+            saved[(dy as usize) * 12 + (dx as usize)] = get_pixel(fb, cx + dx, cy + dy);
+            dx += 1;
+        }
+        dy += 1;
+    }
+}
+
+fn restore_cursor_under(fb: &FbInfo, cx: i32, cy: i32, saved: &[u32; 144]) {
+    let mut dy = 0i32;
+    while dy < 12 {
+        let mut dx = 0i32;
+        while dx < 12 {
+            put_pixel(fb, cx + dx, cy + dy, saved[(dy as usize) * 12 + (dx as usize)]);
+            dx += 1;
+        }
+        dy += 1;
+    }
+}
+
 fn draw_cursor(fb: &FbInfo, cx: i32, cy: i32) {
     // Crisp 10x12 arrow cursor outline + white fill
     let mut dy = 0i32;
@@ -9021,6 +12106,24 @@ fn draw_cursor(fb: &FbInfo, cx: i32, cy: i32) {
         }
         dy += 1;
     }
+}
+
+/// Zero-flicker incremental redraw when HID cursor/keyboard/hotplug events arrive.
+pub fn render_dirty_region(fb: &FbInfo, _tel: &KernelTelemetryView) {
+    if fb.phys_addr == 0 || fb.width == 0 || fb.height == 0 || fb.stride_pixels == 0 {
+        return;
+    }
+    // SAFETY: Single compositor thread.
+    let st = unsafe { &mut *COMP.0.get() };
+    if st.cursor_saved_valid != 0 {
+        restore_cursor_under(fb, st.last_drawn_cx, st.last_drawn_cy, &st.cursor_saved);
+    }
+    draw_terminal_dynamic_rows(fb, &st.windows[1], st);
+    save_cursor_under(fb, st.cursor_x, st.cursor_y, &mut st.cursor_saved);
+    st.cursor_saved_valid = 1;
+    st.last_drawn_cx = st.cursor_x;
+    st.last_drawn_cy = st.cursor_y;
+    draw_cursor(fb, st.cursor_x, st.cursor_y);
 }
 
 /// Renders the dark cyber-slate desktop, interactive `.aep` windows, and live telemetry.
@@ -9054,7 +12157,7 @@ pub fn render_desktop_with_telemetry(fb: &FbInfo, tel: &KernelTelemetryView) {
     );
 
     // SAFETY: Single compositor thread.
-    let st = unsafe { &*COMP.0.get() };
+    let st = unsafe { &mut *COMP.0.get() };
     if st.windows[0].visible != 0 {
         draw_telemetry_window(fb, &st.windows[0], tel);
     }
@@ -9078,6 +12181,10 @@ pub fn render_desktop_with_telemetry(fb: &FbInfo, tel: &KernelTelemetryView) {
         1,
     );
 
+    save_cursor_under(fb, st.cursor_x, st.cursor_y, &mut st.cursor_saved);
+    st.cursor_saved_valid = 1;
+    st.last_drawn_cx = st.cursor_x;
+    st.last_drawn_cy = st.cursor_y;
     draw_cursor(fb, st.cursor_x, st.cursor_y);
 }
 """,

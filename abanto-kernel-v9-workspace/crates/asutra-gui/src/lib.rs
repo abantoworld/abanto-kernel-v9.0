@@ -29,14 +29,27 @@ pub extern "C" fn asutra_gui_abi_entry(handshake: *const GuiAbiHandshake) -> i32
     if !hs.surface.cap.has_perm(CapPerm::FB_PRESENT) {
         return -3;
     }
-    compositor::init(&hs.surface.fb);
-    aep_loader::register_builtin_manifests();
-    if !hs.surface.hid_event_ring.is_null() {
-        // SAFETY: Ring-0 granted read-only SPSC consumer handle for HID & HotPlug IPC.
-        let ring = unsafe { &*hs.surface.hid_event_ring };
-        compositor::process_hid_ring(ring);
+
+    if !compositor::is_initialized() || hs.frame_seq == 0 {
+        compositor::init(&hs.surface.fb);
+        aep_loader::register_builtin_manifests();
+        if !hs.surface.hid_event_ring.is_null() {
+            // SAFETY: Ring-0 granted read-only SPSC consumer handle for HID & HotPlug IPC.
+            let ring = unsafe { &*hs.surface.hid_event_ring };
+            let _ = compositor::process_hid_ring(ring);
+        }
+        compositor::render_desktop_with_telemetry(&hs.surface.fb, &hs.telemetry);
+    } else {
+        let mut dirty = false;
+        if !hs.surface.hid_event_ring.is_null() {
+            // SAFETY: Ring-0 granted SPSC consumer handle for HID & HotPlug IPC.
+            let ring = unsafe { &*hs.surface.hid_event_ring };
+            dirty = compositor::process_hid_ring(ring);
+        }
+        if dirty {
+            compositor::render_dirty_region(&hs.surface.fb, &hs.telemetry);
+        }
     }
-    compositor::render_desktop_with_telemetry(&hs.surface.fb, &hs.telemetry);
     0
 }
 

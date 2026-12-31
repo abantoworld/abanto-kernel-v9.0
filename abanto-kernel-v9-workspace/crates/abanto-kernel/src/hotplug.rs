@@ -85,13 +85,13 @@ pub fn poll_and_dispatch() {
         let _ = ipc::DRIVER_HOTPLUG_RING.push(ev);
 
         if profile::take_persist_dirty() {
-            let msg = IpcMessage {
-                opcode: OP_ATOMIC_PROFILE_SAVE,
-                src_pid: 0,
-                dst_pid: 1,
-                token: minted,
-                payload: [updated.generation as u64, updated.crc32 as u64, updated.node_count as u64],
-            };
+            let mut msg = IpcMessage::empty();
+            msg.opcode = OP_ATOMIC_PROFILE_SAVE;
+            msg.src_pid = 0;
+            msg.dst_pid = 1;
+            msg.cap_slot = minted.slot_id;
+            msg.token = minted;
+            msg.payload = [updated.generation as u64, updated.crc32 as u64, updated.node_count as u64];
             let _ = ipc::OS_PERSIST_RING.push(msg);
         }
     }

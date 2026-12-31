@@ -52,7 +52,14 @@ impl<T> LimineSlot<T> {
     pub fn get(&self) -> *const T {
         self.0.get()
     }
+
+    #[inline]
+    pub fn get_mut(&self) -> *mut T {
+        self.0.get()
+    }
 }
+
+static KERNEL_BOOT_HANDOFF: LimineSlot<BootHandoff> = LimineSlot::new(BootHandoff::empty());
 
 #[repr(C)]
 pub struct LimineMarkersStart([u64; 4]);
@@ -335,25 +342,9 @@ fn cstr_contains(ptr: *const u8, needle: &[u8]) -> bool {
     false
 }
 
-/// Collects all Limine boot responses into a zero-heap `BootHandoff`.
-fn collect_limine_handoff() -> BootHandoff {
-    let mut bh = BootHandoff {
-        isa: detect_isa(),
-        serial_addr_space: 0,
-        kaslr_active: 0,
-        _pad: [0; 5],
-        hhdm_offset: 0,
-        rsdp_phys: 0,
-        dtb_phys: 0,
-        serial_base: 0,
-        fb: FbInfo::empty(),
-        region_count: 0,
-        regions: [MemRegion::empty(); 16],
-        module_count: 0,
-        modules: [BootModule::empty(); MAX_BOOT_MODULES],
-        boot_profile_phys: 0,
-        boot_profile_len: 0,
-    };
+/// Collects all Limine boot responses directly into static `.bss` `BootHandoff` (zero stack copy).
+fn collect_limine_handoff_into(bh: &mut BootHandoff) {
+    bh.isa = detect_isa();
 
     // SAFETY: Reading Limine request slots populated before kernel entry.
     unsafe {
@@ -413,6 +404,14 @@ fn collect_limine_handoff() -> BootHandoff {
                         _ => 2, // reserved / MMIO / framebuffer
                     };
                     if kind == 1 || kind == 3 {
+                        if bh.region_count > 0 {
+                            let prev = &mut bh.regions[bh.region_count - 1];
+                            if prev.kind == kind && prev.base.saturating_add(prev.length) == e.base {
+                                prev.length = prev.length.saturating_add(e.length);
+                                i += 1;
+                                continue;
+                            }
+                        }
                         bh.regions[bh.region_count] = MemRegion {
                             base: e.base,
                             length: e.length,
@@ -465,8 +464,6 @@ fn collect_limine_handoff() -> BootHandoff {
         bh.serial_addr_space = space;
         bh.serial_base = base;
     }
-
-    bh
 }
 
 /// Emits a zero-hardcoded-address boot message to ACPI SPCR / DTB-discovered UART if present.
@@ -577,7 +574,7 @@ fn dispatch_independent_gui(handoff: &BootHandoff, active: &SavedHardwareProfile
 
     let handshake = GuiAbiHandshake {
         abi_version: GUI_ABI_VERSION,
-        _pad: 0,
+        frame_seq: 0,
         surface: GuiSurfaceGrant {
             cap: fb_cap,
             fb: handoff.fb,
@@ -600,8 +597,12 @@ pub extern "C" fn abanto_uefi_entry(handoff_ptr: *const BootHandoff) -> ! {
             hal::cpu_relax_wait();
         }
     }
-    // SAFETY: `abanto-loader` places `HANDOFF` in static memory before ExitBootServices.
-    let handoff = unsafe { *handoff_ptr };
+    let bh_ptr = KERNEL_BOOT_HANDOFF.get_mut();
+    // SAFETY: Single-core BSP entry copies `BootHandoff` into static `.bss` storage with zero stack bloat.
+    let handoff = unsafe {
+        core::ptr::copy_nonoverlapping(handoff_ptr, bh_ptr, 1);
+        &mut *bh_ptr
+    };
     abanto_universal_main(handoff);
 }
 
@@ -615,14 +616,16 @@ pub extern "C" fn abanto_limine_entry() -> ! {
             hal::cpu_relax_wait();
         }
     }
-    let handoff = collect_limine_handoff();
+    // SAFETY: Single-core BSP entry populates static `.bss` `KERNEL_BOOT_HANDOFF`.
+    let handoff = unsafe { &mut *KERNEL_BOOT_HANDOFF.get_mut() };
+    collect_limine_handoff_into(handoff);
     abanto_universal_main(handoff);
 }
 
 /// Single unified Rust core entered across x86_64, ARM64, and RISC-V 64.
 /// Strictly UI-free: all graphics and font rendering live inside `asutra-gui.aui`.
 #[no_mangle]
-pub extern "Rust" fn abanto_universal_main(mut handoff: BootHandoff) -> ! {
+pub extern "Rust" fn abanto_universal_main(handoff: &mut BootHandoff) -> ! {
     if handoff.isa == IsaKind::Unknown {
         handoff.isa = detect_isa();
     }
@@ -635,7 +638,7 @@ pub extern "Rust" fn abanto_universal_main(mut handoff: BootHandoff) -> ! {
     }
 
     // 1. Initialize static frame allocator from firmware memory map.
-    memory::init_from_handoff(&handoff);
+    memory::init_from_handoff(handoff);
 
     // 2. Reset zero-trust capability table, IPC rings, and scheduler.
     capability::init_table();
@@ -643,10 +646,10 @@ pub extern "Rust" fn abanto_universal_main(mut handoff: BootHandoff) -> ! {
     scheduler::init_scheduler();
 
     // 3. First-boot full zero-knowledge hardware scan OR fast-boot from saved profile.
-    if let Some(loaded) = profile::try_fast_boot_load(&handoff) {
+    if let Some(loaded) = profile::try_fast_boot_load(handoff) {
         profile::install_active_profile(loaded);
     } else {
-        let mut fresh = discovery::perform_full_scan(&handoff);
+        let mut fresh = discovery::perform_full_scan(handoff);
         fresh.isa = handoff.isa;
         fresh.generation = 1;
         fresh.seal();
@@ -662,14 +665,15 @@ pub extern "Rust" fn abanto_universal_main(mut handoff: BootHandoff) -> ! {
         b"[ABANTO-KERNEL v9.0] Universal AKB9 (3-ISA Fat) boot OK; scan sealed.\r\n",
     );
 
-    // 5. Initialize interrupt controller & timer via HHDM-translated dynamic bases.
+    // 5. Activate real hardware MMU isolation + CPU trap vectors, then INTC & Timer.
     let active = profile::snapshot();
+    let _mapped_pages = hal::init_mmu_and_traps(handoff, &active);
     let intc_virt = if active.intc_base != 0 { active.intc_base + handoff.hhdm_offset } else { 0 };
     let timer_virt = if active.timer_base != 0 { active.timer_base + handoff.hhdm_offset } else { 0 };
     hal::init_platform(active.isa, intc_virt, timer_virt);
 
     // 6. Invoke independent `asutra-gui.aui` across capability-gated GUI ABI boundary.
-    let gui_rc = dispatch_independent_gui(&handoff, &active);
+    let gui_rc = dispatch_independent_gui(handoff, &active);
     let gui_msg = if gui_rc == 0 {
         b"[ABANTO-KERNEL v9.0] GUI ABI handoff OK (asutra-gui.aui active).\r\n".as_slice()
     } else {

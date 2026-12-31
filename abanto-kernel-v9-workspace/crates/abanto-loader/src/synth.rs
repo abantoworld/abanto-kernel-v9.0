@@ -32,6 +32,7 @@ pub struct SynthOps {
     pub emit_serial: SynthOpFn,
     pub handoff_os: SynthOpFn,
     pub handoff_gui: SynthOpFn,
+    pub enter_idle_tick: SynthOpFn,
 }
 
 /// Live execution context passed in the first register to synthesized native code.
@@ -61,7 +62,7 @@ pub struct SynthRuntimeCtx {
     pub synthesized_bytes: u32,
     pub steps_executed: u32,
     pub gui_rc: i32,
-    pub _pad1: u32,
+    pub gui_frame_seq: u32,
 }
 
 struct CodeBuf {
@@ -122,6 +123,7 @@ fn resolve_op_addr(opcode: u16, ops: &SynthOps) -> Option<u64> {
         Akb9IrOp::EMIT_SERIAL => ops.emit_serial as usize as u64,
         Akb9IrOp::HANDOFF_OS => ops.handoff_os as usize as u64,
         Akb9IrOp::HANDOFF_GUI => ops.handoff_gui as usize as u64,
+        Akb9IrOp::ENTER_IDLE_LOOP => ops.enter_idle_tick as usize as u64,
         _ => return None,
     };
     Some(addr)
@@ -159,8 +161,23 @@ pub fn emit_x86_64(
                 }
             }
             Akb9IrOp::ENTER_IDLE_LOOP => {
-                // hlt; jmp -3 (infinite low-power idle loop)
-                if !cb.push_bytes(&[0xF4, 0xEB, 0xFD]) {
+                let fn_addr = resolve_op_addr(Akb9IrOp::ENTER_IDLE_LOOP, ops)?;
+                let loop_start = cb.len;
+                // mov rcx, r12; mov rdx, imm64; mov rax, fn_addr; call rax; pause; jmp loop_start
+                if !cb.push_bytes(&[0x4C, 0x89, 0xE1]) {
+                    return None;
+                }
+                if !cb.push_bytes(&[0x48, 0xBA]) || !cb.push_u64(inst.imm64) {
+                    return None;
+                }
+                if !cb.push_bytes(&[0x48, 0xB8]) || !cb.push_u64(fn_addr) {
+                    return None;
+                }
+                if !cb.push_bytes(&[0xFF, 0xD0, 0xF3, 0x90]) {
+                    return None;
+                }
+                let rel = (loop_start as i64 - (cb.len as i64 + 5)) as i32;
+                if !cb.push_u8(0xE9) || !cb.push_bytes(&rel.to_le_bytes()) {
                     return None;
                 }
             }
@@ -247,7 +264,23 @@ pub fn emit_aarch64(
                 }
             }
             Akb9IrOp::ENTER_IDLE_LOOP => {
-                if !cb.push_u32(0xD503_207F) || !cb.push_u32(0x17FF_FFFF) {
+                let fn_addr = resolve_op_addr(Akb9IrOp::ENTER_IDLE_LOOP, ops)?;
+                let loop_start = cb.len;
+                if !cb.push_u32(0xAA13_03E0) {
+                    return None;
+                }
+                if !aarch64_emit_mov64(&mut cb, 1, inst.imm64) {
+                    return None;
+                }
+                if !aarch64_emit_mov64(&mut cb, 16, fn_addr) {
+                    return None;
+                }
+                // blr x16; yield; b loop_start
+                if !cb.push_u32(0xD63F_0200) || !cb.push_u32(0xD503_203F) {
+                    return None;
+                }
+                let delta_words = ((loop_start as isize) - (cb.len as isize)) / 4;
+                if !cb.push_u32(0x1400_0000 | ((delta_words as u32) & 0x03FF_FFFF)) {
                     return None;
                 }
             }
@@ -343,7 +376,26 @@ pub fn emit_riscv64(
                 }
             }
             Akb9IrOp::ENTER_IDLE_LOOP => {
-                if !cb.push_u32(0x1050_0073) || !cb.push_u32(0xFFDF_F06F) {
+                let fn_addr = resolve_op_addr(Akb9IrOp::ENTER_IDLE_LOOP, ops)?;
+                let loop_start = cb.len;
+                if !cb.push_u32(0x0004_8513) {
+                    return None;
+                }
+                if !riscv64_emit_li64(&mut cb, 11, inst.imm64) {
+                    return None;
+                }
+                if !riscv64_emit_li64(&mut cb, 5, fn_addr) {
+                    return None;
+                }
+                if !cb.push_u32(0x0002_80E7) || !cb.push_u32(0x0000_0013) {
+                    return None;
+                }
+                let imm = ((loop_start as isize) - (cb.len as isize)) as i32 as u32;
+                let j_imm = ((imm & 0x0010_0000) << 11)
+                    | ((imm & 0x0000_07FE) << 20)
+                    | ((imm & 0x0000_0800) << 9)
+                    | (imm & 0x000F_F000);
+                if !cb.push_u32(0x0000_006F | j_imm) {
                     return None;
                 }
             }

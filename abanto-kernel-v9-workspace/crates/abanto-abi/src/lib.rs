@@ -21,8 +21,12 @@ pub const ISA_AARCH64: u32 = 2;
 pub const ISA_RISCV64: u32 = 3;
 
 pub const MAX_HARDWARE_NODES: usize = 64;
+pub const MAX_UNIVERSAL_DEVICES: usize = 256;
+pub const MAX_ACPI_TABLES: usize = 32;
 pub const MAX_MMIO_BARS: usize = 6;
 pub const MAX_CAP_TOKENS: usize = 128;
+pub const MAX_MEM_REGIONS: usize = 128;
+pub const MAX_PCIE_SEGMENTS: usize = 8;
 pub const PROFILE_URI: &str = "abanto://system/hardware.profile";
 
 /// Detected CPU ISA at boot.
@@ -53,6 +57,36 @@ pub enum DeviceClass {
     InterruptCtrl = 11,
     Timer = 12,
     PcieBridge = 13,
+}
+
+/// Zero-filter device category: never drops unknown, class `0xFF`, or vendor-custom hardware.
+#[repr(C, u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceCategory {
+    UnknownOrCustom,
+    KnownClass(DeviceClass),
+}
+
+/// Hardware discovery bus provenance for universal zero-filter device records.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BusType {
+    Unknown = 0,
+    PCIe = 1,
+    DTBPlatform = 2,
+    AcpiDevice = 3,
+    LegacyIsa = 4,
+    CustomMmio = 5,
+}
+
+/// Bitmask flags for `DeviceResource::flags`.
+#[allow(non_snake_case)]
+pub mod ResFlags {
+    pub const MMIO: u32 = 1 << 0;
+    pub const IO_PORT: u32 = 1 << 1;
+    pub const PREFETCHABLE: u32 = 1 << 2;
+    pub const BIT64: u32 = 1 << 3;
+    pub const ACTIVE: u32 = 1 << 4;
 }
 
 /// Bitmask permissions stored inside every CapabilityToken.
@@ -405,6 +439,153 @@ impl BootModule {
     }
 }
 
+/// PCIe Configuration Space Allocation Structure (ACPI MCFG / DTB ECAM segment).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PciSegmentDesc {
+    pub ecam_base: u64,
+    pub segment_group: u16,
+    pub start_bus: u8,
+    pub end_bus: u8,
+    pub active: u8,
+    pub _pad: [u8; 3],
+}
+
+impl PciSegmentDesc {
+    pub const fn empty() -> Self {
+        Self {
+            ecam_base: 0,
+            segment_group: 0,
+            start_bus: 0,
+            end_bus: 0,
+            active: 0,
+            _pad: [0; 3],
+        }
+    }
+}
+
+/// Universal MMIO/IO resource descriptor (supports 32-bit/64-bit PCIe BARs and DTB `reg` tuples).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceResource {
+    pub phys_addr: u64,
+    pub size: u64,
+    pub flags: u32,
+    pub active: u8,
+    pub is_io: u8,
+    pub is_64bit: u8,
+    pub is_prefetchable: u8,
+}
+
+impl DeviceResource {
+    pub const fn empty() -> Self {
+        Self {
+            phys_addr: 0,
+            size: 0,
+            flags: 0,
+            active: 0,
+            is_io: 0,
+            is_64bit: 0,
+            is_prefetchable: 0,
+        }
+    }
+}
+
+/// Zero-filter universal device record capturing both known and unknown/vendor-custom hardware
+/// (FPGA, custom PCIe cards, unknown SoC peripherals, ACPI OEM devices).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UniversalDevice {
+    pub category: DeviceCategory,
+    pub bus_type: BusType,
+    pub present: u8,
+    pub bus: u8,
+    pub device: u8,
+    pub function: u8,
+    pub class_code: u8,
+    pub subclass: u8,
+    pub prog_if: u8,
+    pub revision_id: u8,
+    pub bar_count: u8,
+    pub irq_pin: u8,
+    pub segment_group: u16,
+    pub vendor_id: u16,
+    pub device_id: u16,
+    pub subsystem_vendor_id: u16,
+    pub subsystem_id: u16,
+    pub msi_offset: u8,
+    pub msix_offset: u8,
+    pub vendor_cap_offset: u8,
+    pub raw_config_cap_count: u8,
+    pub _pad0: [u8; 2],
+    pub irq_line: u32,
+    pub raw_identifier: [u8; 64],
+    pub bars: [DeviceResource; MAX_MMIO_BARS],
+}
+
+impl UniversalDevice {
+    pub const fn empty() -> Self {
+        Self {
+            category: DeviceCategory::UnknownOrCustom,
+            bus_type: BusType::Unknown,
+            present: 0,
+            bus: 0,
+            device: 0,
+            function: 0,
+            class_code: 0,
+            subclass: 0,
+            prog_if: 0,
+            revision_id: 0,
+            bar_count: 0,
+            irq_pin: 0,
+            segment_group: 0,
+            vendor_id: 0,
+            device_id: 0,
+            subsystem_vendor_id: 0,
+            subsystem_id: 0,
+            msi_offset: 0,
+            msix_offset: 0,
+            vendor_cap_offset: 0,
+            raw_config_cap_count: 0,
+            _pad0: [0; 2],
+            irq_line: 0,
+            raw_identifier: [0; 64],
+            bars: [DeviceResource::empty(); MAX_MMIO_BARS],
+        }
+    }
+}
+
+/// Summary of every ACPI SDT discovered via RSDP -> XSDT/RSDT (including OEM/custom tables).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AcpiTableSummary {
+    pub signature: [u8; 4],
+    pub revision: u8,
+    pub checksum_ok: u8,
+    pub _pad: [u8; 2],
+    pub length: u32,
+    pub oem_revision: u32,
+    pub phys_addr: u64,
+    pub oem_id: [u8; 6],
+    pub _pad2: [u8; 2],
+}
+
+impl AcpiTableSummary {
+    pub const fn empty() -> Self {
+        Self {
+            signature: [0; 4],
+            revision: 0,
+            checksum_ok: 0,
+            _pad: [0; 2],
+            length: 0,
+            oem_revision: 0,
+            phys_addr: 0,
+            oem_id: [0; 6],
+            _pad2: [0; 2],
+        }
+    }
+}
+
 /// Firmware/Limine handoff block passed directly to `abanto_universal_main`.
 /// Contains zero hardcoded addresses: every pointer originates from firmware or Limine.
 #[repr(C)]
@@ -413,18 +594,52 @@ pub struct BootHandoff {
     pub isa: IsaKind,
     pub serial_addr_space: u8, // 0=none, 1=MMIO, 2=port-io (from ACPI SPCR / DTB)
     pub kaslr_active: u8,
-    pub _pad: [u8; 5],
+    pub segment_count: u8,
+    pub _pad: [u8; 4],
     pub hhdm_offset: u64,
     pub rsdp_phys: u64,
     pub dtb_phys: u64,
     pub serial_base: u64,
     pub fb: FbInfo,
     pub region_count: usize,
-    pub regions: [MemRegion; 16],
+    pub regions: [MemRegion; MAX_MEM_REGIONS],
+    pub segments: [PciSegmentDesc; MAX_PCIE_SEGMENTS],
     pub module_count: usize,
     pub modules: [BootModule; MAX_BOOT_MODULES],
     pub boot_profile_phys: u64,
     pub boot_profile_len: usize,
+    pub acpi_table_count: u32,
+    pub device_count: u32,
+    pub acpi_tables: [AcpiTableSummary; MAX_ACPI_TABLES],
+    pub devices: [UniversalDevice; MAX_UNIVERSAL_DEVICES],
+}
+
+impl BootHandoff {
+    pub const fn empty() -> Self {
+        Self {
+            isa: IsaKind::Unknown,
+            serial_addr_space: 0,
+            kaslr_active: 0,
+            segment_count: 0,
+            _pad: [0; 4],
+            hhdm_offset: 0,
+            rsdp_phys: 0,
+            dtb_phys: 0,
+            serial_base: 0,
+            fb: FbInfo::empty(),
+            region_count: 0,
+            regions: [MemRegion::empty(); MAX_MEM_REGIONS],
+            segments: [PciSegmentDesc::empty(); MAX_PCIE_SEGMENTS],
+            module_count: 0,
+            modules: [BootModule::empty(); MAX_BOOT_MODULES],
+            boot_profile_phys: 0,
+            boot_profile_len: 0,
+            acpi_table_count: 0,
+            device_count: 0,
+            acpi_tables: [AcpiTableSummary::empty(); MAX_ACPI_TABLES],
+            devices: [UniversalDevice::empty(); MAX_UNIVERSAL_DEVICES],
+        }
+    }
 }
 
 /// Complete record for a dynamically discovered hardware node.
@@ -443,7 +658,7 @@ pub struct HardwareNode {
     pub numa_domain: u16,
     pub irq_vector: u32,
     pub msi_x_count: u16,
-    pub _pad: u16,
+    pub segment_group: u16,
     pub bar_count: u8,
     pub _pad2: [u8; 3],
     pub bars: [MmioBar; MAX_MMIO_BARS],
@@ -465,7 +680,7 @@ impl HardwareNode {
             numa_domain: 0,
             irq_vector: 0,
             msi_x_count: 0,
-            _pad: 0,
+            segment_group: 0,
             bar_count: 0,
             _pad2: [0; 3],
             bars: [MmioBar::empty(); MAX_MMIO_BARS],
@@ -483,12 +698,14 @@ pub struct SavedHardwareProfile {
     pub generation: u32,
     pub isa: IsaKind,
     pub smp_cpu_count: u8,
-    pub _pad: [u8; 2],
+    pub segment_count: u8,
+    pub _pad: u8,
     pub node_count: u32,
     pub ecam_base: u64,
     pub intc_base: u64,
     pub timer_base: u64,
     pub fb: FbInfo,
+    pub segments: [PciSegmentDesc; MAX_PCIE_SEGMENTS],
     pub nodes: [HardwareNode; MAX_HARDWARE_NODES],
     pub crc32: u32,
     pub _tail_pad: u32,
@@ -502,12 +719,14 @@ impl SavedHardwareProfile {
             generation: 0,
             isa: IsaKind::Unknown,
             smp_cpu_count: 1,
-            _pad: [0; 2],
+            segment_count: 0,
+            _pad: 0,
             node_count: 0,
             ecam_base: 0,
             intc_base: 0,
             timer_base: 0,
             fb: FbInfo::empty(),
+            segments: [PciSegmentDesc::empty(); MAX_PCIE_SEGMENTS],
             nodes: [HardwareNode::empty(); MAX_HARDWARE_NODES],
             crc32: 0,
             _tail_pad: 0,
@@ -576,6 +795,10 @@ pub struct IpcMessage {
     pub opcode: u32,
     pub src_pid: u16,
     pub dst_pid: u16,
+    pub cap_slot: u32,
+    pub payload_crc: u32,
+    pub arg0: u64,
+    pub arg1: u64,
     pub token: CapabilityToken,
     pub payload: [u64; 3],
 }
@@ -586,6 +809,10 @@ impl IpcMessage {
             opcode: 0,
             src_pid: 0,
             dst_pid: 0,
+            cap_slot: 0,
+            payload_crc: 0,
+            arg0: 0,
+            arg1: 0,
             token: CapabilityToken::empty(),
             payload: [0; 3],
         }
@@ -830,7 +1057,7 @@ impl KernelTelemetryView {
 #[derive(Clone, Copy)]
 pub struct GuiAbiHandshake {
     pub abi_version: u32,
-    pub _pad: u32,
+    pub frame_seq: u32,
     pub surface: GuiSurfaceGrant,
     pub telemetry: KernelTelemetryView,
 }
