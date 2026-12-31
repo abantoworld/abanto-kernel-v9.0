@@ -11,7 +11,10 @@ pub mod net_drv;
 pub mod storage;
 pub mod usb_hid;
 
-use abanto_abi::{Adm8Header, DeviceClass, HotPlugEvent, ADM8_MAGIC};
+use abanto_abi::{
+    Adm8Header, CapPerm, CapabilityToken, DeviceClass, DriverAbiOp, DriverAbiRequest, HotPlugEvent,
+    IpcMessage, ADM8_MAGIC, GUI_ABI_VERSION, HID_OP_HOTPLUG, MAX_HARDWARE_NODES,
+};
 use core::panic::PanicInfo;
 
 #[no_mangle]
@@ -31,26 +34,116 @@ pub static ADM8_BUNDLE_HEADER: Adm8Header = Adm8Header {
     name: *b"abanto-drivers-v9.0\0",
 };
 
-/// Dispatches a live hot-plug event received from Ring-0 SPSC ring to the matching driver.
-#[no_mangle]
-pub extern "C" fn abanto_driver_dispatch_hotplug(ev: &HotPlugEvent) -> i32 {
-    let class = ev.token.class;
+fn bind_token_generic(tok: &CapabilityToken) -> i32 {
+    if tok.active == 0 {
+        return -1;
+    }
+    let class = tok.class;
     if class == DeviceClass::StorageNvme as u8
         || class == DeviceClass::StorageAhci as u8
         || class == DeviceClass::StorageUfs as u8
     {
-        return storage::bind(&ev.token);
+        return storage::bind(tok);
     }
     if class == DeviceClass::UsbXhci as u8 || class == DeviceClass::UsbHid as u8 {
-        return usb_hid::bind(&ev.token);
+        return usb_hid::bind(tok);
     }
     if class == DeviceClass::NetworkEth as u8 || class == DeviceClass::NetworkWifi as u8 {
-        return net_drv::bind(&ev.token);
+        return net_drv::bind(tok);
     }
     if class == DeviceClass::DisplayGpu as u8 || class == DeviceClass::Audio as u8 {
-        return gpu_audio::bind(&ev.token);
+        return gpu_audio::bind(tok);
     }
-    0
+    // Wildcard ADM8 class-code auto-binder for bridges, I2C, INTC, Timer, and future classes
+    if tok.has_perm(CapPerm::MMIO_READ) {
+        0
+    } else {
+        -1
+    }
+}
+
+/// Standalone `ET_DYN` ELF64 PIE entry point invoked via Kernel->Driver ABI.
+#[no_mangle]
+#[link_section = ".text.entry"]
+pub extern "C" fn abanto_drivers_abi_entry(req_ptr: *mut DriverAbiRequest) -> i32 {
+    if req_ptr.is_null() {
+        return -1;
+    }
+    // SAFETY: Caller passes a valid `DriverAbiRequest` struct across C ABI.
+    let req = unsafe { &mut *req_ptr };
+    if req.abi_version != GUI_ABI_VERSION {
+        req.result = -2;
+        return -2;
+    }
+
+    if req.op == DriverAbiOp::BindAll as u32 {
+        if req.profile_ptr.is_null() {
+            req.result = -3;
+            return -3;
+        }
+        // SAFETY: Caller passes a valid sealed `SavedHardwareProfile`.
+        let prof = unsafe { &*req.profile_ptr };
+        let ncnt = (prof.node_count as usize).min(MAX_HARDWARE_NODES);
+        let mut bound = 0u32;
+        let mut i = 0usize;
+        while i < ncnt {
+            if bind_token_generic(&prof.nodes[i].cap) == 0 {
+                bound = bound.saturating_add(1);
+            }
+            i += 1;
+        }
+        req.bound_count = bound;
+        req.result = 0;
+        return 0;
+    }
+
+    if req.op == DriverAbiOp::HotPlug as u32 {
+        let rc = abanto_driver_dispatch_hotplug(&req.hotplug);
+        if !req.hid_ring.is_null() {
+            // SAFETY: Ring-0 passed a valid initialized `SpscRing<IpcMessage, 64>`.
+            let ring = unsafe { &*req.hid_ring };
+            let _ = ring.push(IpcMessage {
+                src_pid: 2,
+                dst_pid: 3,
+                opcode: HID_OP_HOTPLUG,
+                cap_slot: req.hotplug.token.slot_id,
+                arg0: req.hotplug.port_id as u64,
+                arg1: req.hotplug.generation as u64,
+                payload_crc: req.hotplug.token.nonce,
+                _pad: 0,
+            });
+            req.bound_count = req.bound_count.saturating_add(1);
+        }
+        req.result = rc;
+        return rc;
+    }
+
+    if req.op == DriverAbiOp::PollHid as u32 {
+        let pushed = usb_hid::poll_into_ring(&req.token, req.hid_ring, req.hotplug.generation);
+        req.bound_count = pushed;
+        req.result = 0;
+        return 0;
+    }
+
+    if req.op == DriverAbiOp::BlockWrite as u32 {
+        let rc = storage::write_atomic_extent(
+            &req.token,
+            req.lba,
+            req.buf_ptr,
+            req.buf_len as usize,
+        );
+        req.result = rc;
+        return rc;
+    }
+
+    req.result = -9;
+    -9
+}
+
+/// Dispatches a live hot-plug event received from Ring-0 SPSC ring to the matching driver.
+#[no_mangle]
+pub extern "C" fn abanto_driver_dispatch_hotplug(ev: &HotPlugEvent) -> i32 {
+    bind_token_generic(&ev.token)
 }
 
 #[cfg(not(test))]

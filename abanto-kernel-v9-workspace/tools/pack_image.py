@@ -455,12 +455,15 @@ def pack_image(root: Path, slices_dir: Path, out_path: Path) -> None:
         # (opcode, dst_reg, src_reg, flags, imm64)
         program = [
             (0x0008, 0, 0, 0x01, 0x0000_0000_0000_0009),  # AKB9_SCAN_CHECK (verify AHWP9 profile)
-            (0x0001, 1, 0, 0x01, 0x0000_0000_0000_1000),  # AKB9_INIT_MMU (4KB paging / memory map)
-            (0x0002, 2, 1, 0x01, 0x0000_0000_0000_03FF),  # AKB9_MINT_CAPS (zero-trust CapPerm mask)
-            (0x0003, 3, 2, 0x01, 0x0000_0000_0000_0003),  # AKB9_BIND_DRIVERS (universal class match)
-            (0x0007, 4, 3, 0x01, 0x0000_0000_0000_0001),  # AKB9_EMIT_SERIAL (dynamic SPCR UART trace)
-            (0x0004, 5, 3, 0x01, 0x0000_0000_0000_0001),  # AKB9_HANDOFF_OS (abanto-os.aos service)
-            (0x0005, 6, 2, 0x01, 0x0000_0000_0000_0100),  # AKB9_HANDOFF_GUI (FB_PRESENT capability)
+            (0x0001, 1, 0, 0x01, 0x0000_0000_0000_1000),  # AKB9_INIT_MMU (MMU & UC BAR isolation)
+            (0x0009, 2, 1, 0x01, 0x0000_0000_0000_0001),  # AKB9_INIT_INTC_TIMER (APIC/GIC/PLIC + Timer)
+            (0x000A, 3, 2, 0x01, 0x0000_0000_0000_0010),  # AKB9_INIT_SMP_SCHED (auto-scale SMP runqueues)
+            (0x0002, 4, 3, 0x01, 0x0000_0000_0000_03FF),  # AKB9_MINT_CAPS (zero-trust CapPerm mask)
+            (0x0003, 5, 4, 0x01, 0x0000_0000_0000_00FF),  # AKB9_BIND_DRIVERS (generic class auto-binder)
+            (0x000B, 6, 5, 0x01, 0x0000_0000_0000_0001),  # AKB9_HOTPLUG_DAEMON (live port/HID monitor)
+            (0x0004, 7, 5, 0x01, 0x0000_0000_0000_0001),  # AKB9_HANDOFF_OS (abanto-os.aos + AFS24 persist)
+            (0x0007, 8, 7, 0x01, 0x0000_0000_0000_0001),  # AKB9_EMIT_SERIAL (dynamic SPCR UART trace)
+            (0x0005, 9, 4, 0x01, 0x0000_0000_0000_0100),  # AKB9_HANDOFF_GUI (FB_PRESENT + HID SpscRing)
             (0x0006, 0, 0, 0x00, 0x0000_0000_0000_0000),  # AKB9_ENTER_IDLE_LOOP (hlt / wfi)
             (0x00FF, 0, 0, 0x00, 0x0000_0000_0000_0000),  # AKB9_RET (unreachable sentinel)
         ]
@@ -523,8 +526,8 @@ def pack_image(root: Path, slices_dir: Path, out_path: Path) -> None:
         return blob
 
     akb_bytes = build_akb9_ir_kernel()
-    aos_bytes = build_universal(b"AOS9", "abanto-os", ".a", b"AOS9-PRELINK", require_elf=False)
-    adm_bytes = build_universal(b"ADM9", "abanto-drivers", ".a", b"ADM9-PRELINK", require_elf=False)
+    aos_bytes = build_universal(b"AOS9", "abanto-os", ".elf", b"AOS9-PRELINK", require_elf=True)
+    adm_bytes = build_universal(b"ADM9", "abanto-drivers", ".elf", b"ADM9-PRELINK", require_elf=True)
     aui_bytes = build_universal(b"AUI9", "asutra-gui", ".elf", b"AUI9-PRELINK", require_elf=True)
 
     (dist / "abanto-kernel.akb").write_bytes(akb_bytes)

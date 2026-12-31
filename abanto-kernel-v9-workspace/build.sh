@@ -7,7 +7,7 @@ mkdir -p dist build/slices efi/BOOT
 TARGETS=(
   "targets/x86_64-abanto.json:x86_64:linker/abanto_module.ld:x86_64-unknown-uefi:BOOTX64.EFI"
   "targets/aarch64-abanto.json:aarch64:linker/abanto_module_arm64.ld:aarch64-unknown-uefi:BOOTAA64.EFI"
-  "targets/riscv64-abanto.json:riscv64:linker/abanto_module_rv64.ld:riscv64gc-unknown-uefi:BOOTRISCV64.EFI"
+  "targets/riscv64-abanto.json:riscv64:linker/abanto_module_rv64.ld:targets/riscv64-abanto-loader.json:BOOTRISCV64.EFI"
 )
 
 find_rust_lld() {
@@ -37,18 +37,55 @@ if command -v cargo >/dev/null 2>&1; then
   for entry in "${TARGETS[@]}"; do
     IFS=':' read -r spec arch mod_ld uefi_target efi_name <<< "${entry}"
     echo "[AK9] Building independent module slices for ${arch}..."
-    cargo build --release       -Z json-target-spec       -Z build-std=core       -Z build-std-features=compiler-builtins-mem       --target "${spec}"       -p abanto-os -p abanto-drivers -p asutra-gui
+    cargo build --release \
+      -Z json-target-spec \
+      -Z build-std=core \
+      -Z build-std-features=compiler-builtins-mem \
+      --target "${spec}" \
+      -p abanto-os -p abanto-drivers -p asutra-gui
 
-    cp "target/${arch}-abanto/release/libabanto_os.a" "build/slices/abanto-os-${arch}.a"
-    cp "target/${arch}-abanto/release/libabanto_drivers.a" "build/slices/abanto-drivers-${arch}.a"
+    echo "[AK9] Linking standalone ELF64 PIE slices (OS + Drivers + GUI) for ${arch}..."
+    "${RUST_LLD}" -flavor gnu \
+      -T "${mod_ld}" \
+      -z max-page-size=0x1000 \
+      --pie --no-dynamic-linker --gc-sections \
+      -e abanto_os_abi_entry -u abanto_os_abi_entry \
+      "target/${arch}-abanto/release/libabanto_os.a" \
+      -o "build/slices/abanto-os-${arch}.elf"
 
-    echo "[AK9] Linking standalone ELF64 PIE GUI slice for ${arch}..."
-    "${RUST_LLD}" -flavor gnu       -T "${mod_ld}"       -z max-page-size=0x1000       --pie --no-dynamic-linker --gc-sections       -u asutra_gui_abi_entry       "target/${arch}-abanto/release/libasutra_gui.a"       -o "build/slices/asutra-gui-${arch}.elf"
+    "${RUST_LLD}" -flavor gnu \
+      -T "${mod_ld}" \
+      -z max-page-size=0x1000 \
+      --pie --no-dynamic-linker --gc-sections \
+      -e abanto_drivers_abi_entry -u abanto_drivers_abi_entry \
+      "target/${arch}-abanto/release/libabanto_drivers.a" \
+      -o "build/slices/abanto-drivers-${arch}.elf"
+
+    "${RUST_LLD}" -flavor gnu \
+      -T "${mod_ld}" \
+      -z max-page-size=0x1000 \
+      --pie --no-dynamic-linker --gc-sections \
+      -e asutra_gui_abi_entry -u asutra_gui_abi_entry \
+      "target/${arch}-abanto/release/libasutra_gui.a" \
+      -o "build/slices/asutra-gui-${arch}.elf"
 
     echo "[AK9] Building pure #![no_std] AKB9-IR Synthesizing UEFI Bootstrapper (${efi_name}) for ${uefi_target}..."
-    cargo build --release       -Z build-std=core       -Z build-std-features=compiler-builtins-mem       --target "${uefi_target}"       -p abanto-loader --bin abanto-loader
-
-    cp "target/${uefi_target}/release/abanto-loader.efi" "efi/BOOT/${efi_name}"
+    if [ "${arch}" = "riscv64" ]; then
+      cargo build --release \
+        -Z json-target-spec \
+        -Z build-std=core \
+        -Z build-std-features=compiler-builtins-mem \
+        --target "${uefi_target}" \
+        -p abanto-loader --bin abanto-loader
+      python3 tools/elf2efi_rv64.py "target/riscv64-abanto-loader/release/abanto-loader" "efi/BOOT/${efi_name}"
+    else
+      cargo build --release \
+        -Z build-std=core \
+        -Z build-std-features=compiler-builtins-mem \
+        --target "${uefi_target}" \
+        -p abanto-loader --bin abanto-loader
+      cp "target/${uefi_target}/release/abanto-loader.efi" "efi/BOOT/${efi_name}"
+    fi
   done
 else
   echo "[AK9] cargo not found; running static audit, AKB9-IR generation, and image packaging only."

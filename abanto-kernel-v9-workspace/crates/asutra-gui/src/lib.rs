@@ -3,8 +3,8 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 //! ASUTRA GUI v9.0 (asutra-gui.aui) — Independent Core 03.
-//! Self-contained 2D/3D Compositor, embedded 8x8 bitmap font, and AEP8 App Loader.
-//! Communicates with `abanto-kernel.akb` exclusively via the capability-gated GUI ABI.
+//! Self-contained 2D/3D Compositor, embedded 8x8 bitmap font, HID SPSC event consumer,
+//! and AEP8 App Loader. Communicates with `abanto-kernel.akb` exclusively via GUI ABI.
 
 pub mod aep_loader;
 pub mod compositor;
@@ -13,7 +13,7 @@ pub mod font8x8;
 use abanto_abi::{CapPerm, GuiAbiHandshake, GUI_ABI_VERSION};
 use core::panic::PanicInfo;
 
-/// Capability-gated ABI entry point invoked by `abanto-kernel.akb` after loading `asutra-gui.aui`.
+/// Capability-gated ABI entry point invoked after synthesizing `AKB9-IR`.
 #[no_mangle]
 #[link_section = ".text.entry"]
 pub extern "C" fn asutra_gui_abi_entry(handshake: *const GuiAbiHandshake) -> i32 {
@@ -31,6 +31,11 @@ pub extern "C" fn asutra_gui_abi_entry(handshake: *const GuiAbiHandshake) -> i32
     }
     compositor::init(&hs.surface.fb);
     aep_loader::register_builtin_manifests();
+    if !hs.surface.hid_event_ring.is_null() {
+        // SAFETY: Ring-0 granted read-only SPSC consumer handle for HID & HotPlug IPC.
+        let ring = unsafe { &*hs.surface.hid_event_ring };
+        compositor::process_hid_ring(ring);
+    }
     compositor::render_desktop_with_telemetry(&hs.surface.fb, &hs.telemetry);
     0
 }

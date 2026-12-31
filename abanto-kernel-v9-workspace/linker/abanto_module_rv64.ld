@@ -1,5 +1,4 @@
 OUTPUT_FORMAT(elf64-littleriscv)
-ENTRY(asutra_gui_abi_entry)
 
 PHDRS
 {
@@ -22,6 +21,7 @@ SECTIONS
 
     .rodata : ALIGN(CONSTANT(MAXPAGESIZE)) {
         *(.rodata .rodata.*)
+        *(.srodata .srodata.*)
     } :rodata
 
     .dynamic : ALIGN(8) { *(.dynamic) } :rodata :dynamic
@@ -35,10 +35,12 @@ SECTIONS
 
     .data : ALIGN(CONSTANT(MAXPAGESIZE)) {
         *(.data .data.*)
+        *(.sdata .sdata.*)
     } :data
 
     .bss : ALIGN(CONSTANT(MAXPAGESIZE)) {
         *(.bss .bss.*)
+        *(.sbss .sbss.*)
         *(COMMON)
     } :data
 

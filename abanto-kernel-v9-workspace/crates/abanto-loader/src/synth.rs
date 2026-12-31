@@ -24,8 +24,11 @@ pub type SynthEntryFn = extern "C" fn(*mut SynthRuntimeCtx) -> !;
 pub struct SynthOps {
     pub scan_check: SynthOpFn,
     pub init_mmu: SynthOpFn,
+    pub init_intc_timer: SynthOpFn,
+    pub init_smp_sched: SynthOpFn,
     pub mint_caps: SynthOpFn,
     pub bind_drivers: SynthOpFn,
+    pub hotplug_daemon: SynthOpFn,
     pub emit_serial: SynthOpFn,
     pub handoff_os: SynthOpFn,
     pub handoff_gui: SynthOpFn,
@@ -36,14 +39,23 @@ pub struct SynthOps {
 pub struct SynthRuntimeCtx {
     pub handoff: BootHandoff,
     pub profile: SavedHardwareProfile,
+    pub os_entry_addr: u64,
+    pub drv_entry_addr: u64,
     pub gui_entry_addr: u64,
     pub gui_fb_cap_slot: u32,
     pub minted_caps: u32,
     pub bound_drivers: u32,
+    pub mmu_mapped_pages: u32,
+    pub irq_vectors_configured: u32,
+    pub active_tasks: u32,
+    pub afs24_generation: u32,
+    pub hotplug_events: u32,
     pub os_handoff_ok: u8,
     pub mmu_ready: u8,
+    pub intc_timer_ready: u8,
+    pub hotplug_ready: u8,
     pub cache_status: u8,
-    pub _pad0: u8,
+    pub _pad0: [u8; 3],
     pub ir_inst_count: u32,
     pub ir_crc32: u32,
     pub synthesized_bytes: u32,
@@ -102,8 +114,11 @@ fn resolve_op_addr(opcode: u16, ops: &SynthOps) -> Option<u64> {
     let addr = match opcode {
         Akb9IrOp::SCAN_CHECK => ops.scan_check as usize as u64,
         Akb9IrOp::INIT_MMU => ops.init_mmu as usize as u64,
+        Akb9IrOp::INIT_INTC_TIMER => ops.init_intc_timer as usize as u64,
+        Akb9IrOp::INIT_SMP_SCHED => ops.init_smp_sched as usize as u64,
         Akb9IrOp::MINT_CAPS => ops.mint_caps as usize as u64,
         Akb9IrOp::BIND_DRIVERS => ops.bind_drivers as usize as u64,
+        Akb9IrOp::HOTPLUG_DAEMON => ops.hotplug_daemon as usize as u64,
         Akb9IrOp::EMIT_SERIAL => ops.emit_serial as usize as u64,
         Akb9IrOp::HANDOFF_OS => ops.handoff_os as usize as u64,
         Akb9IrOp::HANDOFF_GUI => ops.handoff_gui as usize as u64,
@@ -178,7 +193,6 @@ pub fn emit_x86_64(
         i += 1;
     }
 
-    // Safety fallback idle loop (`hlt; jmp -3`) if stream omitted RET/IDLE.
     if !cb.push_bytes(&[0xF4, 0xEB, 0xFD]) {
         return None;
     }
@@ -191,7 +205,6 @@ fn aarch64_emit_mov64(cb: &mut CodeBuf, rd: u32, val: u64) -> bool {
     let hw1 = ((val >> 16) & 0xFFFF) as u32;
     let hw2 = ((val >> 32) & 0xFFFF) as u32;
     let hw3 = ((val >> 48) & 0xFFFF) as u32;
-    // movz xd, #hw0, lsl #0
     if !cb.push_u32(0xD280_0000 | (hw0 << 5) | (rd & 0x1F)) {
         return false;
     }
@@ -217,7 +230,6 @@ pub fn emit_aarch64(
 ) -> Option<usize> {
     let mut cb = CodeBuf::new(out_ptr, out_cap);
 
-    // stp x29, x30, [sp, #-32]!; mov x29, sp; str x19, [sp, #16]; mov x19, x0
     for insn in [0xA9BE_7BFDu32, 0x9100_03FD, 0xF900_0BF3, 0xAA00_03F3] {
         if !cb.push_u32(insn) {
             return None;
@@ -235,13 +247,11 @@ pub fn emit_aarch64(
                 }
             }
             Akb9IrOp::ENTER_IDLE_LOOP => {
-                // wfi; b -4
                 if !cb.push_u32(0xD503_207F) || !cb.push_u32(0x17FF_FFFF) {
                     return None;
                 }
             }
             Akb9IrOp::RET => {
-                // ldr x19, [sp, #16]; ldp x29, x30, [sp], #32; ret
                 for insn in [0xF940_0BF3u32, 0xA8C2_7BFD, 0xD65F_03C0] {
                     if !cb.push_u32(insn) {
                         return None;
@@ -250,7 +260,6 @@ pub fn emit_aarch64(
             }
             _ => {
                 let fn_addr = resolve_op_addr(inst.opcode, ops)?;
-                // mov x0, x19
                 if !cb.push_u32(0xAA13_03E0) {
                     return None;
                 }
@@ -260,7 +269,6 @@ pub fn emit_aarch64(
                 if !aarch64_emit_mov64(&mut cb, 16, fn_addr) {
                     return None;
                 }
-                // blr x16
                 if !cb.push_u32(0xD63F_0200) {
                     return None;
                 }
@@ -275,11 +283,9 @@ pub fn emit_aarch64(
     Some(cb.len)
 }
 
-/// Sign-extension-free 64-bit constant materialization for RV64I (`rd = imm64`).
 #[inline]
 fn riscv64_emit_li64(cb: &mut CodeBuf, rd: u32, val: u64) -> bool {
     let r = rd & 0x1F;
-    // addi rd, x0, 0
     if !cb.push_u32(0x0000_0013 | (r << 7)) {
         return false;
     }
@@ -288,13 +294,11 @@ fn riscv64_emit_li64(cb: &mut CodeBuf, rd: u32, val: u64) -> bool {
     while shift >= 0 {
         let byte = ((val >> (shift as u32)) & 0xFF) as u32;
         if started {
-            // slli rd, rd, 8
             if !cb.push_u32(0x0080_1013 | (r << 15) | (r << 7)) {
                 return false;
             }
         }
         if byte != 0 {
-            // ori rd, rd, byte (0..=255, never sign-extends)
             if !cb.push_u32(0x0000_6013 | (byte << 20) | (r << 15) | (r << 7)) {
                 return false;
             }
@@ -315,7 +319,6 @@ pub fn emit_riscv64(
 ) -> Option<usize> {
     let mut cb = CodeBuf::new(out_ptr, out_cap);
 
-    // addi sp, sp, -32; sd ra, 24(sp); sd s0, 16(sp); sd s1, 8(sp); addi s0, sp, 32; mv s1, a0
     for insn in [
         0xFE01_0113u32,
         0x0011_3C23,
@@ -335,19 +338,16 @@ pub fn emit_riscv64(
         let inst = read_inst(stream, i);
         match inst.opcode {
             Akb9IrOp::NOP => {
-                // addi x0, x0, 0
                 if !cb.push_u32(0x0000_0013) {
                     return None;
                 }
             }
             Akb9IrOp::ENTER_IDLE_LOOP => {
-                // wfi; j -4
                 if !cb.push_u32(0x1050_0073) || !cb.push_u32(0xFFDF_F06F) {
                     return None;
                 }
             }
             Akb9IrOp::RET => {
-                // ld s1, 8(sp); ld s0, 16(sp); ld ra, 24(sp); addi sp, sp, 32; ret
                 for insn in [0x0081_3483u32, 0x0101_3403, 0x0181_3083, 0x0201_0113, 0x0000_8067] {
                     if !cb.push_u32(insn) {
                         return None;
@@ -356,7 +356,6 @@ pub fn emit_riscv64(
             }
             _ => {
                 let fn_addr = resolve_op_addr(inst.opcode, ops)?;
-                // mv a0, s1
                 if !cb.push_u32(0x0004_8513) {
                     return None;
                 }
@@ -366,7 +365,6 @@ pub fn emit_riscv64(
                 if !riscv64_emit_li64(&mut cb, 5, fn_addr) {
                     return None;
                 }
-                // jalr ra, t0, 0
                 if !cb.push_u32(0x0002_80E7) {
                     return None;
                 }

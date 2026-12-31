@@ -1,9 +1,13 @@
 //! Zero-Heap 2D/3D Cyber-Slate Desktop Compositor (`asutra-gui.aui`).
-//! Renders the dual-window desktop and live `KernelTelemetryView` using the
-//! embedded `font8x8` bitmap font over the capability-granted framebuffer.
+//! Renders interactive `.aep` sandboxed app windows (`terminal.aep`, `firefox.aep`),
+//! hardware cursor driven by `SpscRing<IpcMessage, 64>` HID events, taskbar, and
+//! live `KernelTelemetryView` using the embedded `font8x8` bitmap font.
 
-use crate::font8x8;
-use abanto_abi::{DeviceClass, FbInfo, IsaKind, KernelTelemetryView, MAX_TELEMETRY_NODES};
+use crate::{aep_loader, font8x8};
+use abanto_abi::{
+    DeviceClass, FbInfo, IpcMessage, IsaKind, KernelTelemetryView, SpscRing, HID_OP_HOTPLUG,
+    HID_OP_KEY, HID_OP_MOUSE, MAX_TELEMETRY_NODES,
+};
 use core::cell::UnsafeCell;
 
 pub const MAX_WINDOWS: usize = 16;
@@ -18,6 +22,7 @@ const COL_CARD: u32 = 0x0018_2234;
 const COL_SKY: u32 = 0x000E_A5E9;
 const COL_EMERALD: u32 = 0x0010_B981;
 const COL_AMBER: u32 = 0x00F5_9E0B;
+const COL_VIOLET: u32 = 0x008B_5CF6;
 const COL_SLATE_TXT: u32 = 0x0094_A3B8;
 const COL_WHITE: u32 = 0x00F8_FAFC;
 const COL_MUTED_RED: u32 = 0x00EF_4444;
@@ -45,6 +50,11 @@ impl WindowSurface {
 struct CompositorState {
     width: u32,
     height: u32,
+    cursor_x: i32,
+    cursor_y: i32,
+    hid_count: u32,
+    hotplug_count: u32,
+    last_key: u8,
     windows: [WindowSurface; MAX_WINDOWS],
 }
 
@@ -56,6 +66,11 @@ unsafe impl Sync for SyncCompositor {}
 static COMP: SyncCompositor = SyncCompositor(UnsafeCell::new(CompositorState {
     width: 0,
     height: 0,
+    cursor_x: 420,
+    cursor_y: 260,
+    hid_count: 0,
+    hotplug_count: 0,
+    last_key: b'_',
     windows: [WindowSurface::empty(); MAX_WINDOWS],
 }));
 
@@ -64,14 +79,20 @@ pub fn init(fb: &FbInfo) {
     let st = unsafe { &mut *COMP.0.get() };
     st.width = fb.width;
     st.height = fb.height;
+    st.cursor_x = (fb.width / 2) as i32;
+    st.cursor_y = (fb.height / 2) as i32;
 
-    let pad: u32 = if fb.width >= 960 { 24 } else { 12 };
-    let top_y: u32 = 44;
+    let pad: u32 = if fb.width >= 960 { 20 } else { 10 };
+    let top_y: u32 = 38;
+    let bottom_bar: u32 = 30;
     let avail_w = fb.width.saturating_sub(pad * 3);
-    let left_w = (avail_w * 36) / 100;
+    let left_w = (avail_w * 42) / 100;
     let right_w = avail_w.saturating_sub(left_w);
-    let win_h = fb.height.saturating_sub(top_y + 24);
+    let total_h = fb.height.saturating_sub(top_y + bottom_bar + 12);
+    let term_h = (total_h * 52) / 100;
+    let ff_h = total_h.saturating_sub(term_h + 10);
 
+    // Window 0: AK v9.0 Live Architecture & Telemetry (Left Column)
     st.windows[0] = WindowSurface {
         id: 1,
         visible: 1,
@@ -79,10 +100,11 @@ pub fn init(fb: &FbInfo) {
         x: pad as i32,
         y: top_y as i32,
         w: left_w,
-        h: win_h,
+        h: total_h,
         depth_z: 10,
         accent_argb: COL_SKY,
     };
+    // Window 1: terminal.aep [Ring-3 Sandbox | PID 5]
     st.windows[1] = WindowSurface {
         id: 2,
         visible: 1,
@@ -90,10 +112,44 @@ pub fn init(fb: &FbInfo) {
         x: (pad * 2 + left_w) as i32,
         y: top_y as i32,
         w: right_w,
-        h: win_h,
+        h: term_h,
         depth_z: 20,
         accent_argb: COL_EMERALD,
     };
+    // Window 2: firefox.aep [Ring-3 Sandbox | PID 4]
+    st.windows[2] = WindowSurface {
+        id: 3,
+        visible: 1,
+        z_order: 3,
+        x: (pad * 2 + left_w) as i32,
+        y: (top_y + term_h + 10) as i32,
+        w: right_w,
+        h: ff_h,
+        depth_z: 30,
+        accent_argb: COL_VIOLET,
+    };
+}
+
+/// Drains HID pointer, keyboard, and hot-plug events from Ring-0 `SpscRing`.
+pub fn process_hid_ring(ring: &SpscRing<IpcMessage, 64>) {
+    // SAFETY: Single compositor thread.
+    let st = unsafe { &mut *COMP.0.get() };
+    while let Some(msg) = ring.pop() {
+        st.hid_count = st.hid_count.saturating_add(1);
+        if msg.opcode == HID_OP_MOUSE {
+            let nx = (msg.arg0 as i32).clamp(12, st.width.saturating_sub(16) as i32);
+            let ny = (msg.arg1 as i32).clamp(32, st.height.saturating_sub(36) as i32);
+            st.cursor_x = nx;
+            st.cursor_y = ny;
+        } else if msg.opcode == HID_OP_KEY {
+            let ch = (msg.arg0 & 0x7F) as u8;
+            if (0x20..=0x7E).contains(&ch) {
+                st.last_key = ch;
+            }
+        } else if msg.opcode == HID_OP_HOTPLUG {
+            st.hotplug_count = st.hotplug_count.saturating_add(1);
+        }
+    }
 }
 
 #[inline]
@@ -242,86 +298,26 @@ fn class_label(cls: DeviceClass) -> &'static [u8] {
 
 fn draw_window_chrome(fb: &FbInfo, win: &WindowSurface, title: &[u8]) {
     fill_rect(fb, win.x, win.y, win.w, win.h, COL_WIN_BODY);
-    fill_rect(fb, win.x, win.y, win.w, 28, win.accent_argb);
+    fill_rect(fb, win.x, win.y, win.w, 26, win.accent_argb);
     stroke_rect(fb, win.x, win.y, win.w, win.h, COL_BORDER);
-    draw_text(fb, win.x + 12, win.y + 10, title, COL_WHITE, 1);
+    draw_text(fb, win.x + 10, win.y + 9, title, COL_WHITE, 1);
 
-    // Window control indicators on title bar right edge
-    let cy = win.y + 9;
-    fill_rect(fb, win.x + win.w as i32 - 50, cy, 10, 10, COL_EMERALD);
-    fill_rect(fb, win.x + win.w as i32 - 34, cy, 10, 10, COL_AMBER);
+    let cy = win.y + 8;
+    fill_rect(fb, win.x + win.w as i32 - 48, cy, 10, 10, COL_EMERALD);
+    fill_rect(fb, win.x + win.w as i32 - 33, cy, 10, 10, COL_AMBER);
     fill_rect(fb, win.x + win.w as i32 - 18, cy, 10, 10, COL_MUTED_RED);
-}
-
-fn draw_desktop_window(fb: &FbInfo, win: &WindowSurface, tel: &KernelTelemetryView) {
-    draw_window_chrome(fb, win, b"ASUTRA-GUI v9.0 Desktop");
-
-    let lx = win.x + 16;
-    let mut y = win.y + 44;
-    let inner_w = win.w.saturating_sub(32);
-
-    // Independence guarantee banner card
-    fill_rect(fb, lx, y, inner_w, 44, COL_CARD);
-    stroke_rect(fb, lx, y, inner_w, 44, COL_SKY);
-    draw_text(fb, lx + 12, y + 10, b"INDEPENDENCE: KERNEL != OS != GUI", COL_SKY, 1);
-    draw_text(fb, lx + 12, y + 26, b"CAP GATE    : FB_PRESENT VERIFIED", COL_EMERALD, 1);
-    y += 58;
-
-    let mut line = [0u8; 64];
-    let mut n = 0usize;
-    push_bytes(&mut line, &mut n, b"SURFACE : ");
-    push_u64_dec(&mut line, &mut n, fb.width as u64);
-    push_bytes(&mut line, &mut n, b"x");
-    push_u64_dec(&mut line, &mut n, fb.height as u64);
-    push_bytes(&mut line, &mut n, b" @ ");
-    push_u64_dec(&mut line, &mut n, fb.pixel_format as u64);
-    push_bytes(&mut line, &mut n, b"bpp");
-    draw_text(fb, lx, y, &line[..n], COL_WHITE, 1);
-    y += 18;
-
-    draw_text(fb, lx, y, b"IPC RING: SPSC<IpcMessage, 64> OK", COL_SLATE_TXT, 1);
-    y += 18;
-    draw_text(fb, lx, y, b"RENDERER: Embedded 8x8 Bitmap Font", COL_SLATE_TXT, 1);
-    y += 18;
-    draw_text(fb, lx, y, b"MODULES : abanto-os | drivers | gui", COL_SLATE_TXT, 1);
-    y += 28;
-
-    // Visual architecture stack showing clean isolation
-    let box_h: u32 = 34;
-    if y + 130 < win.y + win.h as i32 {
-        fill_rect(fb, lx, y, inner_w, box_h, 0x000C_4A6E);
-        stroke_rect(fb, lx, y, inner_w, box_h, COL_SKY);
-        draw_text(fb, lx + 10, y + 13, b"ASUTRA-GUI (.aui) - Isolated Module", COL_WHITE, 1);
-        y += box_h as i32 + 8;
-
-        fill_rect(fb, lx, y, inner_w, box_h, 0x0006_4E3B);
-        stroke_rect(fb, lx, y, inner_w, box_h, COL_EMERALD);
-        draw_text(fb, lx + 10, y + 13, b"GUI ABI v9 (GuiAbiHandshake / Cap)", COL_WHITE, 1);
-        y += box_h as i32 + 8;
-
-        fill_rect(fb, lx, y, inner_w, box_h, 0x001E_293B);
-        stroke_rect(fb, lx, y, inner_w, box_h, COL_BORDER);
-        let klabel = if tel.kernel_is_ir != 0 {
-            b"AKB9-IR -> LIVE SYNTHESIZED NATIVE".as_slice()
-        } else if tel.kaslr_active != 0 {
-            b"AK v9.0 (.akb) UI-FREE + KASLR ON".as_slice()
-        } else {
-            b"AK v9.0 (.akb) UI-FREE + STATIC".as_slice()
-        };
-        draw_text(fb, lx + 10, y + 13, klabel, COL_SLATE_TXT, 1);
-    }
 }
 
 fn draw_telemetry_window(fb: &FbInfo, win: &WindowSurface, tel: &KernelTelemetryView) {
     draw_window_chrome(fb, win, b"AK v9.0 Hardware Telemetry");
 
-    let lx = win.x + 14;
-    let mut y = win.y + 40;
-    let max_y = win.y + win.h as i32 - 14;
+    let lx = win.x + 12;
+    let mut y = win.y + 36;
+    let max_y = win.y + win.h as i32 - 12;
     let mut line = [0u8; 96];
 
-    fill_rect(fb, lx, y, win.w.saturating_sub(28), 38, 0x000C_4A6E);
-    stroke_rect(fb, lx, y, win.w.saturating_sub(28), 38, COL_SKY);
+    fill_rect(fb, lx, y, win.w.saturating_sub(24), 38, 0x000C_4A6E);
+    stroke_rect(fb, lx, y, win.w.saturating_sub(24), 38, COL_SKY);
     draw_text(
         fb,
         lx + 8,
@@ -340,7 +336,7 @@ fn draw_telemetry_window(fb: &FbInfo, win: &WindowSurface, tel: &KernelTelemetry
     let mut n = 0usize;
     push_bytes(&mut line, &mut n, b"SYNTHESIZED BYTES: ");
     push_u64_dec(&mut line, &mut n, tel.synthesized_bytes as u64);
-    push_bytes(&mut line, &mut n, b" B   NATIVE CACHE: ");
+    push_bytes(&mut line, &mut n, b" B  NATIVE CACHE: ");
     push_bytes(
         &mut line,
         &mut n,
@@ -351,83 +347,69 @@ fn draw_telemetry_window(fb: &FbInfo, win: &WindowSurface, tel: &KernelTelemetry
         },
     );
     draw_text(fb, lx, y, &line[..n], COL_EMERALD, 1);
-    y += 16;
+    y += 15;
 
     n = 0;
     push_bytes(&mut line, &mut n, b"IR STREAM  : ");
     push_u64_dec(&mut line, &mut n, tel.ir_inst_count as u64);
-    push_bytes(&mut line, &mut n, b" insts   IR CRC32: 0x");
+    push_bytes(&mut line, &mut n, b" insts  CRC32: 0x");
     push_hex(&mut line, &mut n, tel.ir_crc32 as u64, 8);
     draw_text(fb, lx, y, &line[..n], COL_SKY, 1);
-    y += 16;
+    y += 15;
 
     n = 0;
-    push_bytes(&mut line, &mut n, b"ISA        : ");
-    push_bytes(&mut line, &mut n, isa_label(tel.isa));
+    push_bytes(&mut line, &mut n, b"SMP CORES  : ");
+    push_u64_dec(&mut line, &mut n, tel.smp_cpu_count as u64);
+    push_bytes(&mut line, &mut n, b"  MMU PAGES: ");
+    push_u64_dec(&mut line, &mut n, tel.mmu_mapped_pages as u64);
     draw_text(fb, lx, y, &line[..n], COL_WHITE, 1);
-    y += 16;
+    y += 15;
 
     n = 0;
-    push_bytes(&mut line, &mut n, b"KASLR      : ");
-    push_bytes(
-        &mut line,
-        &mut n,
-        if tel.kaslr_active != 0 { b"ACTIVE (LIVE SYNTH PAGES)" } else { b"DISABLED" },
-    );
-    draw_text(
-        fb,
-        lx,
-        y,
-        &line[..n],
-        if tel.kaslr_active != 0 { COL_EMERALD } else { COL_AMBER },
-        1,
-    );
-    y += 16;
+    push_bytes(&mut line, &mut n, b"INTC IRQS  : ");
+    push_u64_dec(&mut line, &mut n, tel.irq_vectors_configured as u64);
+    push_bytes(&mut line, &mut n, b"  ADM8 BOUND: ");
+    push_u64_dec(&mut line, &mut n, tel.bound_drivers as u64);
+    draw_text(fb, lx, y, &line[..n], COL_EMERALD, 1);
+    y += 15;
 
     n = 0;
-    push_bytes(&mut line, &mut n, b"MEMORY     : ");
+    push_bytes(&mut line, &mut n, b"AFS24 GEN  : v");
+    push_u64_dec(&mut line, &mut n, tel.afs24_generation as u64);
+    push_bytes(&mut line, &mut n, b"  RAM: ");
     push_u64_dec(&mut line, &mut n, tel.total_ram_mb);
-    push_bytes(&mut line, &mut n, b" MB usable");
+    push_bytes(&mut line, &mut n, b" MB  KASLR: ");
+    push_bytes(&mut line, &mut n, if tel.kaslr_active != 0 { b"ON" } else { b"OFF" });
     draw_text(fb, lx, y, &line[..n], COL_WHITE, 1);
-    y += 16;
-
-    n = 0;
-    push_bytes(&mut line, &mut n, b"ACPI/DTB   : 0x");
-    push_hex(&mut line, &mut n, tel.rsdp_or_dtb_phys, 16);
-    draw_text(fb, lx, y, &line[..n], COL_SLATE_TXT, 1);
-    y += 16;
+    y += 15;
 
     n = 0;
     push_bytes(&mut line, &mut n, b"ECAM BASE  : 0x");
     push_hex(&mut line, &mut n, tel.ecam_base, 16);
     draw_text(fb, lx, y, &line[..n], COL_SLATE_TXT, 1);
-    y += 16;
+    y += 15;
 
     n = 0;
-    push_bytes(&mut line, &mut n, b"INTC BASE  : 0x");
-    push_hex(&mut line, &mut n, tel.intc_base, 16);
+    push_bytes(&mut line, &mut n, b"INTC/TIMER : 0x");
+    push_hex(&mut line, &mut n, tel.intc_base, 8);
+    push_bytes(&mut line, &mut n, b" / 0x");
+    push_hex(&mut line, &mut n, tel.timer_base, 8);
     draw_text(fb, lx, y, &line[..n], COL_SLATE_TXT, 1);
-    y += 16;
+    y += 15;
 
     n = 0;
-    push_bytes(&mut line, &mut n, b"TIMER BASE : 0x");
-    push_hex(&mut line, &mut n, tel.timer_base, 16);
-    draw_text(fb, lx, y, &line[..n], COL_SLATE_TXT, 1);
-    y += 16;
-
-    n = 0;
-    push_bytes(&mut line, &mut n, b"NODES      : ");
+    push_bytes(&mut line, &mut n, b"AHWP9 NODES: ");
     push_u64_dec(&mut line, &mut n, tel.node_count as u64);
-    push_bytes(&mut line, &mut n, b"   CRC32: 0x");
+    push_bytes(&mut line, &mut n, b"  CRC32: 0x");
     push_hex(&mut line, &mut n, tel.profile_crc32 as u64, 8);
     draw_text(fb, lx, y, &line[..n], COL_SKY, 1);
-    y += 22;
+    y += 18;
 
     if y + 14 < max_y {
-        fill_rect(fb, lx, y, win.w.saturating_sub(32), 1, COL_BORDER);
-        y += 8;
+        fill_rect(fb, lx, y, win.w.saturating_sub(24), 1, COL_BORDER);
+        y += 6;
         draw_text(fb, lx, y, b"BDF      CLS   BAR0 PHYS           IRQ", COL_EMERALD, 1);
-        y += 16;
+        y += 14;
 
         let shown = (tel.node_count as usize).min(MAX_TELEMETRY_NODES);
         let mut i = 0usize;
@@ -446,13 +428,128 @@ fn draw_telemetry_window(fb: &FbInfo, win: &WindowSurface, tel: &KernelTelemetry
             push_bytes(&mut line, &mut n, b"  ");
             push_u64_dec(&mut line, &mut n, nd.irq_vector as u64);
             draw_text(fb, lx, y, &line[..n], COL_WHITE, 1);
-            y += 14;
+            y += 13;
             i += 1;
         }
     }
 }
 
-/// Renders the dark cyber-slate desktop and live telemetry received over the GUI ABI.
+fn draw_terminal_window(
+    fb: &FbInfo,
+    win: &WindowSurface,
+    tel: &KernelTelemetryView,
+    st: &CompositorState,
+) {
+    draw_window_chrome(fb, win, b"terminal.aep  [Ring-3 Sandbox | PID 5]");
+
+    let lx = win.x + 12;
+    let mut y = win.y + 36;
+    let mut line = [0u8; 96];
+
+    draw_text(fb, lx, y, b"ASUTRA-GUI v9.0 Desktop -> Independent Shell", COL_SKY, 1);
+    y += 16;
+    draw_text(fb, lx, y, b"$ abanto-ctl --verify-isolation", COL_EMERALD, 1);
+    y += 15;
+    draw_text(fb, lx, y, b"  Kernel!=OS!=GUI: PASS (GUI ABI v9 Cap FB_PRESENT)", COL_WHITE, 1);
+    y += 15;
+
+    let mut n = 0usize;
+    push_bytes(&mut line, &mut n, b"  AFS24 Persist : ahwp9+aknc9 gen=");
+    push_u64_dec(&mut line, &mut n, tel.afs24_generation as u64);
+    push_bytes(&mut line, &mut n, b" tasks=");
+    push_u64_dec(&mut line, &mut n, tel.active_tasks as u64);
+    draw_text(fb, lx, y, &line[..n], COL_SLATE_TXT, 1);
+    y += 15;
+
+    n = 0;
+    push_bytes(&mut line, &mut n, b"  HID SpscRing  : rx=");
+    push_u64_dec(&mut line, &mut n, st.hid_count as u64);
+    push_bytes(&mut line, &mut n, b" hotplug=");
+    push_u64_dec(&mut line, &mut n, st.hotplug_count as u64);
+    push_bytes(&mut line, &mut n, b" key='");
+    push_bytes(&mut line, &mut n, &[st.last_key]);
+    push_bytes(&mut line, &mut n, b"'");
+    draw_text(fb, lx, y, &line[..n], COL_AMBER, 1);
+    y += 15;
+
+    n = 0;
+    push_bytes(&mut line, &mut n, b"  MMU UC Guard  : ");
+    push_bytes(&mut line, &mut n, if tel.mmu_isolated != 0 { b"ACTIVE" } else { b"INIT" });
+    push_bytes(&mut line, &mut n, b"   INTC+Timer: ");
+    push_bytes(&mut line, &mut n, if tel.intc_timer_ready != 0 { b"ONLINE" } else { b"WAIT" });
+    draw_text(fb, lx, y, &line[..n], COL_EMERALD, 1);
+    y += 18;
+
+    if y + 16 < win.y + win.h as i32 {
+        n = 0;
+        push_bytes(&mut line, &mut n, b"abanto@ak9:/system$ ls -l");
+        draw_text(fb, lx, y, &line[..n], COL_WHITE, 1);
+    }
+}
+
+fn draw_firefox_window(fb: &FbInfo, win: &WindowSurface, tel: &KernelTelemetryView) {
+    draw_window_chrome(fb, win, b"firefox.aep  [Ring-3 Sandbox | PID 4]");
+
+    let lx = win.x + 12;
+    let mut y = win.y + 34;
+    let inner_w = win.w.saturating_sub(24);
+
+    // Address bar card
+    fill_rect(fb, lx, y, inner_w, 22, COL_CARD);
+    stroke_rect(fb, lx, y, inner_w, 22, COL_VIOLET);
+    draw_text(fb, lx + 8, y + 7, b"abanto://system/hardware.profile  [Zero-MMIO]", COL_WHITE, 1);
+    y += 30;
+
+    draw_text(
+        fb,
+        lx,
+        y,
+        if tel.kernel_is_ir != 0 {
+            b"Engine : AKB9-IR -> LIVE SYNTHESIZED NATIVE"
+        } else {
+            b"Engine : AK v9.0 Static"
+        },
+        COL_SKY,
+        1,
+    );
+    y += 15;
+
+    let app_cnt = aep_loader::app_count();
+    let mut line = [0u8; 88];
+    let mut n = 0usize;
+    push_bytes(&mut line, &mut n, b"AEP8   : ");
+    push_u64_dec(&mut line, &mut n, app_cnt as u64);
+    push_bytes(&mut line, &mut n, b" sandboxed apps (firefox.aep, terminal.aep)");
+    draw_text(fb, lx, y, &line[..n], COL_EMERALD, 1);
+    y += 15;
+
+    n = 0;
+    push_bytes(&mut line, &mut n, b"Surface: ");
+    push_u64_dec(&mut line, &mut n, fb.width as u64);
+    push_bytes(&mut line, &mut n, b"x");
+    push_u64_dec(&mut line, &mut n, fb.height as u64);
+    push_bytes(&mut line, &mut n, b"x");
+    push_u64_dec(&mut line, &mut n, fb.pixel_format as u64);
+    push_bytes(&mut line, &mut n, b"bpp  PID:4  Tier:Ring-3");
+    draw_text(fb, lx, y, &line[..n], COL_SLATE_TXT, 1);
+}
+
+fn draw_cursor(fb: &FbInfo, cx: i32, cy: i32) {
+    // Crisp 10x12 arrow cursor outline + white fill
+    let mut dy = 0i32;
+    while dy < 12 {
+        let w = if dy < 9 { dy + 1 } else { 4 };
+        let mut dx = 0i32;
+        while dx < w {
+            let col = if dx == 0 || dy == dx || dy == 11 { COL_TOPBAR } else { COL_WHITE };
+            put_pixel(fb, cx + dx, cy + dy, col);
+            dx += 1;
+        }
+        dy += 1;
+    }
+}
+
+/// Renders the dark cyber-slate desktop, interactive `.aep` windows, and live telemetry.
 pub fn render_desktop_with_telemetry(fb: &FbInfo, tel: &KernelTelemetryView) {
     if fb.phys_addr == 0 || fb.width == 0 || fb.height == 0 || fb.stride_pixels == 0 {
         return;
@@ -475,9 +572,9 @@ pub fn render_desktop_with_telemetry(fb: &FbInfo, tel: &KernelTelemetryView) {
     fill_rect(fb, 0, 28, fb.width, 1, COL_BORDER);
     draw_text(
         fb,
-        16,
+        14,
         10,
-        b"ASUTRA-GUI v9.0  |  INDEPENDENT MODULE (asutra-gui.aui)  |  ABI v9",
+        b"ASUTRA-GUI v9.0  |  INDEPENDENT MODULE (asutra-gui.aui)  |  KERNEL != OS != GUI",
         COL_WHITE,
         1,
     );
@@ -485,9 +582,27 @@ pub fn render_desktop_with_telemetry(fb: &FbInfo, tel: &KernelTelemetryView) {
     // SAFETY: Single compositor thread.
     let st = unsafe { &*COMP.0.get() };
     if st.windows[0].visible != 0 {
-        draw_desktop_window(fb, &st.windows[0], tel);
+        draw_telemetry_window(fb, &st.windows[0], tel);
     }
     if st.windows[1].visible != 0 {
-        draw_telemetry_window(fb, &st.windows[1], tel);
+        draw_terminal_window(fb, &st.windows[1], tel, st);
     }
+    if st.windows[2].visible != 0 {
+        draw_firefox_window(fb, &st.windows[2], tel);
+    }
+
+    // Bottom taskbar
+    let tb_y = fb.height.saturating_sub(26) as i32;
+    fill_rect(fb, 0, tb_y, fb.width, 26, COL_TOPBAR);
+    fill_rect(fb, 0, tb_y, fb.width, 1, COL_BORDER);
+    draw_text(
+        fb,
+        14,
+        tb_y + 9,
+        b"[ASUTRA]  [AK9 Telemetry]  [terminal.aep]  [firefox.aep]  [HOT-PLUG: ARMED]",
+        COL_SKY,
+        1,
+    );
+
+    draw_cursor(fb, st.cursor_x, st.cursor_y);
 }

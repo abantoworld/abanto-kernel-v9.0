@@ -1,5 +1,4 @@
 OUTPUT_FORMAT(elf64-littleaarch64)
-ENTRY(asutra_gui_abi_entry)
 
 PHDRS
 {

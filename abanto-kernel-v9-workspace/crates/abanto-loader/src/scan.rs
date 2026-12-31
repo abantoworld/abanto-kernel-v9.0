@@ -1,7 +1,7 @@
 //! Pure `#![no_std]` Zero-Knowledge Firmware & Hardware Scanner for `abanto-loader`.
-//! Parses ACPI RSDP/XSDT/RSDT (`MCFG`, `APIC`, `HPET`, `SPCR`), enumerates PCIe ECAM
-//! strictly by Class/Subclass/ProgIF (zero vendor/device ID tables), and seals an
-//! `AHWP9` `SavedHardwareProfile` prior to `AKB9-IR` native code synthesis.
+//! Parses ACPI RSDP/XSDT/RSDT (`MCFG`, `APIC` + MADT SMP cores, `HPET`, `SPCR`) and
+//! big-endian Devicetree (DTB/FDT), enumerates PCIe ECAM strictly by Class/Subclass/ProgIF,
+//! and seals an `AHWP9` `SavedHardwareProfile` prior to `AKB9-IR` native synthesis.
 
 use abanto_abi::{
     BootHandoff, DeviceClass, HardwareNode, IsaKind, MmioBar, SavedHardwareProfile,
@@ -88,6 +88,59 @@ unsafe fn mmio_read_u32(addr: u64) -> u32 {
     unsafe { read_volatile(addr as *const u32) }
 }
 
+fn parse_madt_subtables(tbl_ptr: *const u8, tlen: usize, hdr_size: usize, prof: &mut SavedHardwareProfile) {
+    // MADT header has 8 bytes after AcpiSdtHeader (lapic_addr + flags).
+    let mut off = hdr_size + 8;
+    let mut cpu_cnt: u16 = 0;
+    while off + 2 <= tlen {
+        // SAFETY: Bounds checked against `tlen`.
+        let rtype = unsafe { *tbl_ptr.add(off) };
+        let rlen = unsafe { *tbl_ptr.add(off + 1) } as usize;
+        if rlen < 2 || off + rlen > tlen {
+            break;
+        }
+        match rtype {
+            0 if rlen >= 8 => {
+                // Processor Local APIC: flags at +4
+                let flags = unsafe { read_unaligned(tbl_ptr.add(off + 4).cast::<u32>()) };
+                if (flags & 0x3) != 0 {
+                    cpu_cnt = cpu_cnt.saturating_add(1);
+                }
+            }
+            9 if rlen >= 16 => {
+                // Processor Local x2APIC: flags at +8
+                let flags = unsafe { read_unaligned(tbl_ptr.add(off + 8).cast::<u32>()) };
+                if (flags & 0x3) != 0 {
+                    cpu_cnt = cpu_cnt.saturating_add(1);
+                }
+            }
+            11 if rlen >= 80 => {
+                // ARM64 GICC: flags at +12
+                let flags = unsafe { read_unaligned(tbl_ptr.add(off + 12).cast::<u32>()) };
+                if (flags & 0x1) != 0 {
+                    cpu_cnt = cpu_cnt.saturating_add(1);
+                }
+            }
+            12 if rlen >= 24 && prof.intc_base == 0 => {
+                // ARM64 GICD: Physical Base Address at +8
+                prof.intc_base = unsafe { read_unaligned(tbl_ptr.add(off + 8).cast::<u64>()) };
+            }
+            24 if rlen >= 36 => {
+                // RISC-V RINTC: flags at +4
+                let flags = unsafe { read_unaligned(tbl_ptr.add(off + 4).cast::<u32>()) };
+                if (flags & 0x1) != 0 {
+                    cpu_cnt = cpu_cnt.saturating_add(1);
+                }
+            }
+            _ => {}
+        }
+        off += rlen;
+    }
+    if cpu_cnt > 0 {
+        prof.smp_cpu_count = cpu_cnt.min(255) as u8;
+    }
+}
+
 fn parse_acpi_tables(rsdp_phys: u64, handoff: &mut BootHandoff, prof: &mut SavedHardwareProfile) {
     if rsdp_phys == 0 {
         return;
@@ -144,19 +197,19 @@ fn parse_acpi_tables(rsdp_phys: u64, handoff: &mut BootHandoff, prof: &mut Saved
         }
 
         if &th.signature == b"MCFG" && tlen >= hdr_size + 8 + 16 {
-            // First MCFG allocation entry begins at offset 44 (`hdr_size + 8`).
             prof.ecam_base = unsafe { read_unaligned(tbl_ptr.add(hdr_size + 8).cast::<u64>()) };
         } else if &th.signature == b"APIC" && tlen >= hdr_size + 8 {
-            // MADT Local Interrupt Controller physical address at offset 36.
-            prof.intc_base = unsafe { read_unaligned(tbl_ptr.add(hdr_size).cast::<u32>() ) as u64 };
+            let lapic = unsafe { read_unaligned(tbl_ptr.add(hdr_size).cast::<u32>()) } as u64;
+            if lapic != 0 {
+                prof.intc_base = lapic;
+            }
+            parse_madt_subtables(tbl_ptr, tlen, hdr_size, prof);
         } else if &th.signature == b"HPET" && tlen >= hdr_size + 16 {
-            // HPET Base Address GAS begins at offset 40 (`hdr_size + 4`).
             let gas: Gas = unsafe { read_unaligned(tbl_ptr.add(hdr_size + 4).cast::<Gas>()) };
             if gas.address != 0 {
                 prof.timer_base = gas.address;
             }
         } else if &th.signature == b"SPCR" && tlen >= 52 {
-            // ACPI SPCR Base Address GAS sits at offset 40.
             let gas: Gas = unsafe { read_unaligned(tbl_ptr.add(40).cast::<Gas>()) };
             if gas.address != 0 {
                 handoff.serial_addr_space = if gas.address_space_id == 0 {
@@ -170,6 +223,59 @@ fn parse_acpi_tables(rsdp_phys: u64, handoff: &mut BootHandoff, prof: &mut Saved
             }
         }
         i += 1;
+    }
+}
+
+fn scan_dtb_basic(dtb_phys: u64, prof: &mut SavedHardwareProfile) {
+    if dtb_phys == 0 {
+        return;
+    }
+    let ptr = dtb_phys as *const u8;
+    // FDT magic = 0xD00D_FEED (big-endian)
+    let magic = u32::from_be(unsafe { read_unaligned(ptr.cast::<u32>()) });
+    if magic != 0xD00D_FEED {
+        return;
+    }
+    let totalsize = u32::from_be(unsafe { read_unaligned(ptr.add(4).cast::<u32>()) }) as usize;
+    let off_struct = u32::from_be(unsafe { read_unaligned(ptr.add(8).cast::<u32>()) }) as usize;
+    if totalsize < 40 || off_struct >= totalsize || totalsize > 2 * 1024 * 1024 {
+        return;
+    }
+    let mut cur = off_struct;
+    let mut cpus: u16 = 0;
+    while cur + 4 <= totalsize {
+        let tok = u32::from_be(unsafe { read_unaligned(ptr.add(cur).cast::<u32>()) });
+        cur += 4;
+        match tok {
+            1 => {
+                // FDT_BEGIN_NODE: NUL-terminated name padded to 4 bytes
+                let name_start = cur;
+                while cur < totalsize && unsafe { *ptr.add(cur) } != 0 {
+                    cur += 1;
+                }
+                let name_len = cur - name_start;
+                if name_len >= 4 {
+                    let s = unsafe { core::slice::from_raw_parts(ptr.add(name_start), name_len) };
+                    if s.starts_with(b"cpu@") {
+                        cpus = cpus.saturating_add(1);
+                    }
+                }
+                cur = ((cur + 1) + 3) & !3;
+            }
+            2 | 4 => {}
+            3 => {
+                if cur + 8 > totalsize {
+                    break;
+                }
+                let len = u32::from_be(unsafe { read_unaligned(ptr.add(cur).cast::<u32>()) }) as usize;
+                cur += 8 + ((len + 3) & !3);
+            }
+            9 => break,
+            _ => break,
+        }
+    }
+    if cpus > 0 && prof.smp_cpu_count <= 1 {
+        prof.smp_cpu_count = cpus.min(255) as u8;
     }
 }
 
@@ -217,6 +323,7 @@ fn scan_pcie_ecam(prof: &mut SavedHardwareProfile) {
                 node.subclass = subclass;
                 node.prog_if = prog_if;
                 node.logical_class = classify_pci(class_code, subclass, prog_if);
+                node.present = 1;
                 node.irq_vector = irq_line;
 
                 if (hdr_type & 0x7F) == 0 {
@@ -229,9 +336,10 @@ fn scan_pcie_ecam(prof: &mut SavedHardwareProfile) {
                         } else {
                             (bar0 & 0xFFFF_FFF0) as u64
                         };
+                        node.bar_count = 1;
                         node.bars[0] = MmioBar {
                             phys_addr: phys,
-                            size: 0,
+                            size: 0x10000,
                             is_prefetchable: ((bar0 >> 3) & 0x1) as u8,
                             is_64bit: is_64 as u8,
                             active: 1,
@@ -259,6 +367,7 @@ fn scan_pcie_ecam(prof: &mut SavedHardwareProfile) {
 pub fn perform_full_scan(handoff: &mut BootHandoff, isa: IsaKind) -> SavedHardwareProfile {
     let mut prof = SavedHardwareProfile::empty();
     prof.isa = isa;
+    prof.smp_cpu_count = 1;
     prof.generation = 1;
     prof.fb = handoff.fb;
 
@@ -266,11 +375,15 @@ pub fn perform_full_scan(handoff: &mut BootHandoff, isa: IsaKind) -> SavedHardwa
         parse_acpi_tables(handoff.rsdp_phys, handoff, &mut prof);
         scan_pcie_ecam(&mut prof);
     }
+    if handoff.dtb_phys != 0 {
+        scan_dtb_basic(handoff.dtb_phys, &mut prof);
+    }
 
-    // Record firmware GOP framebuffer if no display node was enumerated via PCIe.
     if prof.node_count == 0 && handoff.fb.phys_addr != 0 {
         let mut node = HardwareNode::empty();
         node.logical_class = DeviceClass::DisplayGpu;
+        node.present = 1;
+        node.bar_count = 1;
         node.bars[0] = MmioBar {
             phys_addr: handoff.fb.phys_addr,
             size: handoff.fb.size_bytes,

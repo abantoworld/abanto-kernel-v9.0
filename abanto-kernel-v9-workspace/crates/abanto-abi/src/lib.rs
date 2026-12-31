@@ -166,6 +166,9 @@ pub mod Akb9IrOp {
     pub const ENTER_IDLE_LOOP: u16 = 0x0006;
     pub const EMIT_SERIAL: u16 = 0x0007;
     pub const SCAN_CHECK: u16 = 0x0008;
+    pub const INIT_INTC_TIMER: u16 = 0x0009;
+    pub const INIT_SMP_SCHED: u16 = 0x000A;
+    pub const HOTPLUG_DAEMON: u16 = 0x000B;
     pub const RET: u16 = 0x00FF;
 }
 
@@ -479,7 +482,8 @@ pub struct SavedHardwareProfile {
     pub version: u32,
     pub generation: u32,
     pub isa: IsaKind,
-    pub _pad: [u8; 3],
+    pub smp_cpu_count: u8,
+    pub _pad: [u8; 2],
     pub node_count: u32,
     pub ecam_base: u64,
     pub intc_base: u64,
@@ -497,7 +501,8 @@ impl SavedHardwareProfile {
             version: 9,
             generation: 0,
             isa: IsaKind::Unknown,
-            _pad: [0; 3],
+            smp_cpu_count: 1,
+            _pad: [0; 2],
             node_count: 0,
             ecam_base: 0,
             intc_base: 0,
@@ -693,6 +698,68 @@ impl TelemetryNodeSummary {
     }
 }
 
+/// HID & HotPlug opcodes carried inside `SpscRing<IpcMessage, 64>`.
+pub const HID_OP_KEY: u32 = 0x484B_0001;
+pub const HID_OP_MOUSE: u32 = 0x484D_0002;
+pub const HID_OP_HOTPLUG: u32 = 0x4850_0003;
+pub const HID_OP_HEARTBEAT: u32 = 0x4842_0004;
+
+/// Block-device atomic write-back function exported across `OS <-> Driver` boundary.
+pub type BlockWriteFn = extern "C" fn(*const CapabilityToken, u64, *const u8, usize) -> i32;
+
+/// Driver module (`abanto-drivers.adm`) ABI operations.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DriverAbiOp {
+    BindAll = 1,
+    HotPlug = 2,
+    PollHid = 3,
+    BlockWrite = 4,
+}
+
+/// Request block passed to standalone `abanto-drivers.adm` (`ET_DYN` ELF64 PIE).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DriverAbiRequest {
+    pub abi_version: u32,
+    pub op: u32,
+    pub result: i32,
+    pub bound_count: u32,
+    pub lba: u64,
+    pub buf_len: u64,
+    pub token: CapabilityToken,
+    pub hotplug: HotPlugEvent,
+    pub profile_ptr: *const SavedHardwareProfile,
+    pub hid_ring: *const SpscRing<IpcMessage, 64>,
+    pub buf_ptr: *const u8,
+}
+
+/// OS service (`abanto-os.aos`) ABI operations.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OsAbiOp {
+    InitSmp = 1,
+    Afs24Persist = 2,
+    SpawnAep = 3,
+}
+
+/// Request block passed to standalone `abanto-os.aos` (`ET_DYN` ELF64 PIE).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct OsAbiRequest {
+    pub abi_version: u32,
+    pub op: u32,
+    pub smp_cpu_count: u8,
+    pub _pad: [u8; 3],
+    pub result: i32,
+    pub afs24_generation: u32,
+    pub active_procs: u32,
+    pub storage_cap: CapabilityToken,
+    pub profile_ptr: *const SavedHardwareProfile,
+    pub cache_ptr: *const NativeCacheHeader,
+    pub block_write_addr: u64,
+}
+
 /// Read-only hardware discovery telemetry exported across the `Kernel -> GUI` ABI.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -701,7 +768,18 @@ pub struct KernelTelemetryView {
     pub kaslr_active: u8,
     pub cache_status: u8,
     pub kernel_is_ir: u8,
+    pub smp_cpu_count: u8,
+    pub mmu_isolated: u8,
+    pub intc_timer_ready: u8,
+    pub hotplug_ready: u8,
     pub node_count: u32,
+    pub bound_drivers: u32,
+    pub afs24_generation: u32,
+    pub mmu_mapped_pages: u32,
+    pub irq_vectors_configured: u32,
+    pub active_tasks: u32,
+    pub hid_events_queued: u32,
+    pub _pad0: u32,
     pub total_ram_mb: u64,
     pub rsdp_or_dtb_phys: u64,
     pub ecam_base: u64,
@@ -721,7 +799,18 @@ impl KernelTelemetryView {
             kaslr_active: 0,
             cache_status: 0,
             kernel_is_ir: 0,
+            smp_cpu_count: 1,
+            mmu_isolated: 0,
+            intc_timer_ready: 0,
+            hotplug_ready: 0,
             node_count: 0,
+            bound_drivers: 0,
+            afs24_generation: 0,
+            mmu_mapped_pages: 0,
+            irq_vectors_configured: 0,
+            active_tasks: 0,
+            hid_events_queued: 0,
+            _pad0: 0,
             total_ram_mb: 0,
             rsdp_or_dtb_phys: 0,
             ecam_base: 0,
