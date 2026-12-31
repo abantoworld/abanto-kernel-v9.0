@@ -93,7 +93,7 @@ reg(
   "linker-flavor": "gnu-lld",
   "linker": "rust-lld",
   "panic-strategy": "abort",
-  "rustc-abi": "x86-softfloat",
+  "rustc-abi": "softfloat",
   "relocation-model": "static",
   "code-model": "kernel",
   "disable-redzone": true,
