@@ -1,39 +1,59 @@
-ENTRY(abanto_polyglot_entry)
+OUTPUT_FORMAT(elf64-x86-64)
+ENTRY(abanto_limine_entry)
+
+PHDRS
+{
+    limine_requests PT_LOAD FLAGS(4); /* R */
+    text            PT_LOAD FLAGS(5); /* R + X */
+    rodata          PT_LOAD FLAGS(4); /* R */
+    data            PT_LOAD FLAGS(6); /* R + W */
+}
 
 SECTIONS
 {
-    . = 0x00200000;
+    . = 0xffffffff80000000;
 
-    .akb_header ALIGN(64) : {
+    .limine_requests : ALIGN(8) {
+        KEEP(*(.limine_reqs_start))
+        KEEP(*(.limine_reqs))
+        KEEP(*(.limine_reqs_end))
+    } :limine_requests
+
+    . = ALIGN(CONSTANT(MAXPAGESIZE));
+
+    .akb_header : ALIGN(64) {
         KEEP(*(.akb_header))
-    }
+    } :rodata
 
-    .text.boot ALIGN(16) : {
+    . = ALIGN(CONSTANT(MAXPAGESIZE));
+
+    .text : ALIGN(CONSTANT(MAXPAGESIZE)) {
         KEEP(*(.text.boot))
-    }
-
-    .text ALIGN(4096) : {
         *(.text .text.*)
-    }
+    } :text
 
-    .rodata ALIGN(4096) : {
+    . = ALIGN(CONSTANT(MAXPAGESIZE));
+
+    .rodata : ALIGN(CONSTANT(MAXPAGESIZE)) {
         *(.rodata .rodata.*)
-    }
+    } :rodata
 
-    .data ALIGN(4096) : {
+    . = ALIGN(CONSTANT(MAXPAGESIZE));
+
+    .data : ALIGN(CONSTANT(MAXPAGESIZE)) {
         *(.data .data.*)
-    }
+    } :data
 
-    .bss ALIGN(4096) (NOLOAD) : {
+    .bss : ALIGN(CONSTANT(MAXPAGESIZE)) {
         __bss_start = .;
         *(.bss .bss.*)
         *(COMMON)
         __bss_end = .;
-    }
+    } :data
 
     /DISCARD/ : {
         *(.eh_frame*)
+        *(.note .note.*)
         *(.comment*)
-        *(.note*)
     }
 }

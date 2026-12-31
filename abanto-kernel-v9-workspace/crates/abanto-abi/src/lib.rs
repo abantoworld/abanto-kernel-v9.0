@@ -215,18 +215,41 @@ impl MemRegion {
     }
 }
 
-/// Firmware handoff block passed directly to `abanto_universal_main`.
-/// Contains zero hardcoded addresses: every pointer originates from firmware.
+pub const MAX_BOOT_MODULES: usize = 8;
+
+/// Preloaded boot module descriptor populated by Limine (`abanto-os.aos`, `.adm`, `.aui`, `hardware.profile`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BootModule {
+    pub addr: u64,
+    pub size: u64,
+    pub kind: u8, // 1=abanto-os, 2=abanto-drivers, 3=asutra-gui, 4=hardware.profile
+    pub _pad: [u8; 7],
+}
+
+impl BootModule {
+    pub const fn empty() -> Self {
+        Self { addr: 0, size: 0, kind: 0, _pad: [0; 7] }
+    }
+}
+
+/// Firmware/Limine handoff block passed directly to `abanto_universal_main`.
+/// Contains zero hardcoded addresses: every pointer originates from firmware or Limine.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct BootHandoff {
     pub isa: IsaKind,
-    pub _pad: [u8; 7],
+    pub serial_addr_space: u8, // 0=none, 1=MMIO, 2=port-io (from ACPI SPCR / DTB)
+    pub _pad: [u8; 6],
+    pub hhdm_offset: u64,
     pub rsdp_phys: u64,
     pub dtb_phys: u64,
+    pub serial_base: u64,
     pub fb: FbInfo,
     pub region_count: usize,
     pub regions: [MemRegion; 16],
+    pub module_count: usize,
+    pub modules: [BootModule; MAX_BOOT_MODULES],
     pub boot_profile_phys: u64,
     pub boot_profile_len: usize,
 }

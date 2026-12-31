@@ -64,20 +64,27 @@ const FDT_PROP: u32 = 3;
 const FDT_NOP: u32 = 4;
 const FDT_END: u32 = 9;
 
+/// Helper converting a physical address into HHDM virtual address under Limine.
+#[inline]
+fn phys_to_virt(phys: u64, hhdm_offset: u64) -> u64 {
+    if phys == 0 { 0 } else { phys.wrapping_add(hhdm_offset) }
+}
+
 /// Executes a cold-boot full scan using firmware-supplied ACPI RSDP or DTB pointers.
 pub fn perform_full_scan(handoff: &BootHandoff) -> SavedHardwareProfile {
     let mut profile = SavedHardwareProfile::empty();
     profile.isa = handoff.isa;
     profile.fb = handoff.fb;
+    let hhdm = handoff.hhdm_offset;
 
     if handoff.rsdp_phys != 0 {
-        parse_acpi(handoff.rsdp_phys, &mut profile);
+        parse_acpi(handoff.rsdp_phys, hhdm, &mut profile);
     }
     if handoff.dtb_phys != 0 {
-        parse_fdt(handoff.dtb_phys, &mut profile);
+        parse_fdt(phys_to_virt(handoff.dtb_phys, hhdm), &mut profile);
     }
 
-    // If firmware provided a GOP/simplefb display surface, record it as a Display node.
+    // If firmware provided a GOP/Limine framebuffer surface, record it as a Display node.
     if profile.fb.phys_addr != 0 && (profile.node_count as usize) < MAX_HARDWARE_NODES {
         let idx = profile.node_count as usize;
         let mut node = HardwareNode::empty();
@@ -107,7 +114,7 @@ pub fn perform_full_scan(handoff: &BootHandoff) -> SavedHardwareProfile {
     }
 
     if profile.ecam_base != 0 {
-        scan_pcie_ecam(profile.ecam_base, 0, 15, &mut profile);
+        scan_pcie_ecam(phys_to_virt(profile.ecam_base, hhdm), 0, 15, &mut profile);
     }
 
     profile
@@ -124,9 +131,9 @@ fn verify_acpi_checksum(ptr: *const u8, len: usize) -> bool {
     sum == 0
 }
 
-fn parse_acpi(rsdp_phys: u64, profile: &mut SavedHardwareProfile) {
-    let rsdp_ptr = rsdp_phys as *const AcpiRsdp;
-    // SAFETY: `rsdp_phys` comes directly from UEFI ConfigurationTable.
+fn parse_acpi(rsdp_phys: u64, hhdm: u64, profile: &mut SavedHardwareProfile) {
+    let rsdp_ptr = phys_to_virt(rsdp_phys, hhdm) as *const AcpiRsdp;
+    // SAFETY: `rsdp_phys` comes directly from Limine RSDP response mapped via HHDM.
     let rsdp = unsafe { core::ptr::read_unaligned(rsdp_ptr) };
     if &rsdp.signature != b"RSD PTR " {
         return;
@@ -145,8 +152,9 @@ fn parse_acpi(rsdp_phys: u64, profile: &mut SavedHardwareProfile) {
     }
 
     let entry_size: usize = if rsdp.revision >= 2 && rsdp.xsdt_addr != 0 { 8 } else { 4 };
-    let hdr_ptr = xsdt_phys as *const AcpiSdtHeader;
-    // SAFETY: Firmware-supplied XSDT/RSDT pointer.
+    let xsdt_virt = phys_to_virt(xsdt_phys, hhdm);
+    let hdr_ptr = xsdt_virt as *const AcpiSdtHeader;
+    // SAFETY: Firmware-supplied XSDT/RSDT pointer translated via HHDM.
     let hdr = unsafe { core::ptr::read_unaligned(hdr_ptr) };
     let total_len = hdr.length as usize;
     if total_len < core::mem::size_of::<AcpiSdtHeader>() {
@@ -154,7 +162,7 @@ fn parse_acpi(rsdp_phys: u64, profile: &mut SavedHardwareProfile) {
     }
     let table_bytes = total_len - core::mem::size_of::<AcpiSdtHeader>();
     let count = table_bytes / entry_size;
-    let base_entries = (xsdt_phys as usize + core::mem::size_of::<AcpiSdtHeader>()) as *const u8;
+    let base_entries = (xsdt_virt as usize + core::mem::size_of::<AcpiSdtHeader>()) as *const u8;
 
     let mut idx = 0;
     while idx < count {
@@ -166,15 +174,15 @@ fn parse_acpi(rsdp_phys: u64, profile: &mut SavedHardwareProfile) {
             unsafe { core::ptr::read_unaligned(base_entries.add(idx * 4).cast::<u32>()) as u64 }
         };
         if entry_phys != 0 {
-            inspect_acpi_table(entry_phys, profile);
+            inspect_acpi_table(phys_to_virt(entry_phys, hhdm), profile);
         }
         idx += 1;
     }
 }
 
-fn inspect_acpi_table(table_phys: u64, profile: &mut SavedHardwareProfile) {
-    let hdr_ptr = table_phys as *const AcpiSdtHeader;
-    // SAFETY: Table pointer came from validated XSDT/RSDT entry.
+fn inspect_acpi_table(table_virt: u64, profile: &mut SavedHardwareProfile) {
+    let hdr_ptr = table_virt as *const AcpiSdtHeader;
+    // SAFETY: Table pointer came from validated XSDT/RSDT entry mapped via HHDM.
     let hdr = unsafe { core::ptr::read_unaligned(hdr_ptr) };
     let hdr_sz = core::mem::size_of::<AcpiSdtHeader>();
     let len = hdr.length as usize;
@@ -183,29 +191,80 @@ fn inspect_acpi_table(table_phys: u64, profile: &mut SavedHardwareProfile) {
     }
 
     if &hdr.signature == b"MCFG" && len >= hdr_sz + 8 + core::mem::size_of::<McfgEntry>() {
-        let entry_ptr = (table_phys as usize + hdr_sz + 8) as *const McfgEntry;
+        let entry_ptr = (table_virt as usize + hdr_sz + 8) as *const McfgEntry;
         // SAFETY: Checked table length above.
         let entry = unsafe { core::ptr::read_unaligned(entry_ptr) };
         if profile.ecam_base == 0 {
             profile.ecam_base = entry.base_address;
         }
     } else if &hdr.signature == b"APIC" && len >= hdr_sz + 8 {
-        // MADT Local Interrupt Controller Address sits at hdr_sz + 0 (u32).
-        let lapic_ptr = (table_phys as usize + hdr_sz) as *const u32;
+        let lapic_ptr = (table_virt as usize + hdr_sz) as *const u32;
         // SAFETY: Checked table length above.
         let lapic = unsafe { core::ptr::read_unaligned(lapic_ptr) } as u64;
         if profile.intc_base == 0 && lapic != 0 {
             profile.intc_base = lapic;
         }
     } else if &hdr.signature == b"HPET" && len >= hdr_sz + 20 {
-        // Generic Address Structure address sits at offset hdr_sz + 8 (u64).
-        let hpet_ptr = (table_phys as usize + hdr_sz + 8) as *const u64;
+        let hpet_ptr = (table_virt as usize + hdr_sz + 8) as *const u64;
         // SAFETY: Checked table length above.
         let hpet = unsafe { core::ptr::read_unaligned(hpet_ptr) };
         if profile.timer_base == 0 && hpet != 0 {
             profile.timer_base = hpet;
         }
     }
+}
+
+/// Optional dynamic serial console discovery via ACPI SPCR (zero hardcoded UART address).
+pub fn discover_spcr_serial(rsdp_phys: u64, hhdm: u64) -> (u8, u64) {
+    if rsdp_phys == 0 {
+        return (0, 0);
+    }
+    let rsdp_ptr = phys_to_virt(rsdp_phys, hhdm) as *const AcpiRsdp;
+    // SAFETY: Validated RSDP from Limine.
+    let rsdp = unsafe { core::ptr::read_unaligned(rsdp_ptr) };
+    if &rsdp.signature != b"RSD PTR " || !verify_acpi_checksum(rsdp_ptr.cast::<u8>(), 20) {
+        return (0, 0);
+    }
+    let xsdt_phys = if rsdp.revision >= 2 && rsdp.xsdt_addr != 0 { rsdp.xsdt_addr } else { rsdp.rsdt_addr as u64 };
+    if xsdt_phys == 0 {
+        return (0, 0);
+    }
+    let entry_size: usize = if rsdp.revision >= 2 && rsdp.xsdt_addr != 0 { 8 } else { 4 };
+    let xsdt_virt = phys_to_virt(xsdt_phys, hhdm);
+    // SAFETY: Reading XSDT header via HHDM.
+    let hdr = unsafe { core::ptr::read_unaligned(xsdt_virt as *const AcpiSdtHeader) };
+    let hdr_sz = core::mem::size_of::<AcpiSdtHeader>();
+    if (hdr.length as usize) < hdr_sz {
+        return (0, 0);
+    }
+    let count = (hdr.length as usize - hdr_sz) / entry_size;
+    let entries = (xsdt_virt as usize + hdr_sz) as *const u8;
+    let mut i = 0;
+    while i < count {
+        let ep = if entry_size == 8 {
+            // SAFETY: Bounded by `count`.
+            unsafe { core::ptr::read_unaligned(entries.add(i * 8).cast::<u64>()) }
+        } else {
+            // SAFETY: Bounded by `count`.
+            unsafe { core::ptr::read_unaligned(entries.add(i * 4).cast::<u32>()) as u64 }
+        };
+        if ep != 0 {
+            let tv = phys_to_virt(ep, hhdm);
+            // SAFETY: Valid ACPI table entry.
+            let th = unsafe { core::ptr::read_unaligned(tv as *const AcpiSdtHeader) };
+            if &th.signature == b"SPCR" && (th.length as usize) >= 52 {
+                // GAS structure starts at byte 40 (addr_space=40, address=44..52).
+                // SAFETY: Checked table length >= 52.
+                let space = unsafe { *((tv as usize + 40) as *const u8) };
+                let addr = unsafe { core::ptr::read_unaligned((tv as usize + 44) as *const u64) };
+                if addr != 0 {
+                    return (if space == 0 { 1 } else { 2 }, addr);
+                }
+            }
+        }
+        i += 1;
+    }
+    (0, 0)
 }
 
 /// Big-endian Flattened Device Tree (DTB) scanner for ARM64 & RISC-V 64.

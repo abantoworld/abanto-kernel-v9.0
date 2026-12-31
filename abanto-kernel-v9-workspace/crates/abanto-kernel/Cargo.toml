@@ -8,5 +8,12 @@ license.workspace = true
 abanto-abi = { path = "../abanto-abi" }
 
 [lib]
+name = "abanto_kernel"
 path = "src/lib.rs"
-crate-type = ["staticlib", "rlib"]
+crate-type = ["rlib"]
+
+[[bin]]
+name = "abanto-kernel"
+path = "src/main.rs"
+test = false
+bench = false

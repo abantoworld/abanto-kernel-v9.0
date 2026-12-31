@@ -1,0 +1,13 @@
+[unstable]
+build-std = ["core"]
+build-std-features = ["compiler-builtins-mem"]
+json-target-spec = true
+
+[build]
+rustc-wrapper = ""
+
+[target.'cfg(target_os = "none")']
+rustflags = [
+    "-C", "relocation-model=static",
+    "-C", "link-arg=-nostdlib",
+]

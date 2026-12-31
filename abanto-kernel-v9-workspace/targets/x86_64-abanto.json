@@ -9,7 +9,15 @@
   "linker-flavor": "gnu-lld",
   "linker": "rust-lld",
   "panic-strategy": "abort",
+  "relocation-model": "static",
+  "code-model": "kernel",
   "disable-redzone": true,
   "features": "-mmx,-sse,-sse2,+soft-float",
+  "pre-link-args": {
+    "gnu-lld": [
+      "-Tlinker/abanto_universal.ld",
+      "-z", "max-page-size=0x1000"
+    ]
+  },
   "executables": true
 }

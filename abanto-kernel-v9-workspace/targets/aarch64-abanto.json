@@ -9,6 +9,13 @@
   "linker-flavor": "gnu-lld",
   "linker": "rust-lld",
   "panic-strategy": "abort",
+  "relocation-model": "static",
   "features": "+strict-align,-neon,-fp-armv8",
+  "pre-link-args": {
+    "gnu-lld": [
+      "-Tlinker/abanto_universal_arm64.ld",
+      "-z", "max-page-size=0x1000"
+    ]
+  },
   "executables": true
 }

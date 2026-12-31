@@ -14,13 +14,3 @@ pub mod ipc;
 pub mod memory;
 pub mod profile;
 pub mod scheduler;
-
-use core::panic::PanicInfo;
-
-#[cfg(not(test))]
-#[panic_handler]
-fn abanto_panic(_info: &PanicInfo<'_>) -> ! {
-    loop {
-        hal::cpu_relax_wait();
-    }
-}

@@ -61,6 +61,25 @@ codegen-units = 1
 )
 
 reg(
+    ".cargo/config.toml",
+    """
+[unstable]
+build-std = ["core"]
+build-std-features = ["compiler-builtins-mem"]
+json-target-spec = true
+
+[build]
+rustc-wrapper = ""
+
+[target.'cfg(target_os = "none")']
+rustflags = [
+    "-C", "relocation-model=static",
+    "-C", "link-arg=-nostdlib",
+]
+""",
+)
+
+reg(
     "targets/x86_64-abanto.json",
     """
 {
@@ -74,8 +93,16 @@ reg(
   "linker-flavor": "gnu-lld",
   "linker": "rust-lld",
   "panic-strategy": "abort",
+  "relocation-model": "static",
+  "code-model": "kernel",
   "disable-redzone": true,
   "features": "-mmx,-sse,-sse2,+soft-float",
+  "pre-link-args": {
+    "gnu-lld": [
+      "-Tlinker/abanto_universal.ld",
+      "-z", "max-page-size=0x1000"
+    ]
+  },
   "executables": true
 }
 """,
@@ -95,7 +122,14 @@ reg(
   "linker-flavor": "gnu-lld",
   "linker": "rust-lld",
   "panic-strategy": "abort",
+  "relocation-model": "static",
   "features": "+strict-align,-neon,-fp-armv8",
+  "pre-link-args": {
+    "gnu-lld": [
+      "-Tlinker/abanto_universal_arm64.ld",
+      "-z", "max-page-size=0x1000"
+    ]
+  },
   "executables": true
 }
 """,
@@ -115,7 +149,15 @@ reg(
   "linker-flavor": "gnu-lld",
   "linker": "rust-lld",
   "panic-strategy": "abort",
+  "relocation-model": "static",
+  "code-model": "medium",
   "features": "+m,+a,+c,-f,-d",
+  "pre-link-args": {
+    "gnu-lld": [
+      "-Tlinker/abanto_universal_rv64.ld",
+      "-z", "max-page-size=0x1000"
+    ]
+  },
   "executables": true
 }
 """,
@@ -124,45 +166,215 @@ reg(
 reg(
     "linker/abanto_universal.ld",
     """
-ENTRY(abanto_polyglot_entry)
+OUTPUT_FORMAT(elf64-x86-64)
+ENTRY(abanto_limine_entry)
+
+PHDRS
+{
+    limine_requests PT_LOAD FLAGS(4); /* R */
+    text            PT_LOAD FLAGS(5); /* R + X */
+    rodata          PT_LOAD FLAGS(4); /* R */
+    data            PT_LOAD FLAGS(6); /* R + W */
+}
 
 SECTIONS
 {
-    . = 0x00200000;
+    . = 0xffffffff80000000;
 
-    .akb_header ALIGN(64) : {
+    .limine_requests : ALIGN(8) {
+        KEEP(*(.limine_reqs_start))
+        KEEP(*(.limine_reqs))
+        KEEP(*(.limine_reqs_end))
+    } :limine_requests
+
+    . = ALIGN(CONSTANT(MAXPAGESIZE));
+
+    .akb_header : ALIGN(64) {
         KEEP(*(.akb_header))
-    }
+    } :rodata
 
-    .text.boot ALIGN(16) : {
+    . = ALIGN(CONSTANT(MAXPAGESIZE));
+
+    .text : ALIGN(CONSTANT(MAXPAGESIZE)) {
         KEEP(*(.text.boot))
-    }
-
-    .text ALIGN(4096) : {
         *(.text .text.*)
-    }
+    } :text
 
-    .rodata ALIGN(4096) : {
+    . = ALIGN(CONSTANT(MAXPAGESIZE));
+
+    .rodata : ALIGN(CONSTANT(MAXPAGESIZE)) {
         *(.rodata .rodata.*)
-    }
+    } :rodata
 
-    .data ALIGN(4096) : {
+    . = ALIGN(CONSTANT(MAXPAGESIZE));
+
+    .data : ALIGN(CONSTANT(MAXPAGESIZE)) {
         *(.data .data.*)
-    }
+    } :data
 
-    .bss ALIGN(4096) (NOLOAD) : {
+    .bss : ALIGN(CONSTANT(MAXPAGESIZE)) {
         __bss_start = .;
         *(.bss .bss.*)
         *(COMMON)
         __bss_end = .;
-    }
+    } :data
 
     /DISCARD/ : {
         *(.eh_frame*)
+        *(.note .note.*)
         *(.comment*)
-        *(.note*)
     }
 }
+""",
+)
+
+reg(
+    "linker/abanto_universal_arm64.ld",
+    """
+OUTPUT_FORMAT(elf64-littleaarch64)
+ENTRY(abanto_limine_entry)
+
+PHDRS
+{
+    limine_requests PT_LOAD FLAGS(4);
+    text            PT_LOAD FLAGS(5);
+    rodata          PT_LOAD FLAGS(4);
+    data            PT_LOAD FLAGS(6);
+}
+
+SECTIONS
+{
+    . = 0xffffffff80000000;
+
+    .limine_requests : ALIGN(8) {
+        KEEP(*(.limine_reqs_start))
+        KEEP(*(.limine_reqs))
+        KEEP(*(.limine_reqs_end))
+    } :limine_requests
+
+    . = ALIGN(CONSTANT(MAXPAGESIZE));
+
+    .akb_header : ALIGN(64) {
+        KEEP(*(.akb_header))
+    } :rodata
+
+    . = ALIGN(CONSTANT(MAXPAGESIZE));
+
+    .text : ALIGN(CONSTANT(MAXPAGESIZE)) {
+        KEEP(*(.text.boot))
+        *(.text .text.*)
+    } :text
+
+    . = ALIGN(CONSTANT(MAXPAGESIZE));
+
+    .rodata : ALIGN(CONSTANT(MAXPAGESIZE)) {
+        *(.rodata .rodata.*)
+    } :rodata
+
+    . = ALIGN(CONSTANT(MAXPAGESIZE));
+
+    .data : ALIGN(CONSTANT(MAXPAGESIZE)) {
+        *(.data .data.*)
+    } :data
+
+    .bss : ALIGN(CONSTANT(MAXPAGESIZE)) {
+        __bss_start = .;
+        *(.bss .bss.*)
+        *(COMMON)
+        __bss_end = .;
+    } :data
+
+    /DISCARD/ : {
+        *(.eh_frame*)
+        *(.note .note.*)
+        *(.comment*)
+    }
+}
+""",
+)
+
+reg(
+    "linker/abanto_universal_rv64.ld",
+    """
+OUTPUT_FORMAT(elf64-littleriscv)
+ENTRY(abanto_limine_entry)
+
+PHDRS
+{
+    limine_requests PT_LOAD FLAGS(4);
+    text            PT_LOAD FLAGS(5);
+    rodata          PT_LOAD FLAGS(4);
+    data            PT_LOAD FLAGS(6);
+}
+
+SECTIONS
+{
+    . = 0xffffffff80000000;
+
+    .limine_requests : ALIGN(8) {
+        KEEP(*(.limine_reqs_start))
+        KEEP(*(.limine_reqs))
+        KEEP(*(.limine_reqs_end))
+    } :limine_requests
+
+    . = ALIGN(CONSTANT(MAXPAGESIZE));
+
+    .akb_header : ALIGN(64) {
+        KEEP(*(.akb_header))
+    } :rodata
+
+    . = ALIGN(CONSTANT(MAXPAGESIZE));
+
+    .text : ALIGN(CONSTANT(MAXPAGESIZE)) {
+        KEEP(*(.text.boot))
+        *(.text .text.*)
+    } :text
+
+    . = ALIGN(CONSTANT(MAXPAGESIZE));
+
+    .rodata : ALIGN(CONSTANT(MAXPAGESIZE)) {
+        *(.rodata .rodata.*)
+    } :rodata
+
+    . = ALIGN(CONSTANT(MAXPAGESIZE));
+
+    .data : ALIGN(CONSTANT(MAXPAGESIZE)) {
+        *(.data .data.*)
+    } :data
+
+    .bss : ALIGN(CONSTANT(MAXPAGESIZE)) {
+        __bss_start = .;
+        *(.bss .bss.*)
+        *(COMMON)
+        __bss_end = .;
+    } :data
+
+    /DISCARD/ : {
+        *(.eh_frame*)
+        *(.note .note.*)
+        *(.comment*)
+    }
+}
+""",
+)
+
+reg(
+    "limine.conf",
+    """
+timeout: 0
+verbose: yes
+serial: yes
+interface_branding: ABANTO-KERNEL v9.0 (Universal Limine Boot)
+
+/ABANTO-KERNEL v9.0
+    protocol: limine
+    path: boot():/system/abanto-kernel.akb
+    module_path: boot():/system/abanto-os.aos
+    module_string: abanto-os
+    module_path: boot():/system/abanto-drivers.adm
+    module_string: abanto-drivers
+    module_path: boot():/system/asutra-gui.aui
+    module_string: asutra-gui
 """,
 )
 
@@ -203,12 +415,33 @@ if command -v cargo >/dev/null 2>&1; then
   for entry in "${TARGETS[@]}"; do
     spec="${entry%%:*}"
     arch="${entry##*:}"
-    echo "[AK9] Building universal kernel + independent modules for ${arch}..."
-    cargo build --release -Z build-std=core --target "${spec}" \\
-      -p abanto-kernel -p abanto-os -p abanto-drivers -p asutra-gui \\
-      -- -C link-arg=-Tlinker/abanto_universal.ld
-    cp "target/${arch}-abanto/release/libabanto_kernel.a" "dist/abanto-kernel-${arch}.a"
+    echo "[AK9] Building Limine ELF64 kernel binary for ${arch}..."
+    cargo build --release \
+      -Z json-target-spec \
+      -Z build-std=core \
+      -Z build-std-features=compiler-builtins-mem \
+      --target "${spec}" \
+      -p abanto-kernel --bin abanto-kernel
+
+    cp "target/${arch}-abanto/release/abanto-kernel" "dist/abanto-kernel-${arch}.akb"
+
+    echo "[AK9] Building independent Ring-3 modules for ${arch}..."
+    cargo build --release \
+      -Z json-target-spec \
+      -Z build-std=core \
+      -Z build-std-features=compiler-builtins-mem \
+      --target "${spec}" \
+      -p abanto-os -p abanto-drivers -p asutra-gui
+
+    cp "target/${arch}-abanto/release/libabanto_os.a" "dist/abanto-os-${arch}.aos"
+    cp "target/${arch}-abanto/release/libabanto_drivers.a" "dist/abanto-drivers-${arch}.adm"
+    cp "target/${arch}-abanto/release/libasutra_gui.a" "dist/asutra-gui-${arch}.aui"
   done
+
+  cp "dist/abanto-kernel-x86_64.akb" "dist/abanto-kernel.akb"
+  cp "dist/abanto-os-x86_64.aos" "dist/abanto-os.aos"
+  cp "dist/abanto-drivers-x86_64.adm" "dist/abanto-drivers.adm"
+  cp "dist/asutra-gui-x86_64.aui" "dist/asutra-gui.aui"
 else
   echo "[AK9] cargo not found; running static audit and image packaging only."
 fi
@@ -219,7 +452,7 @@ echo "[AK9] Done: dist/abanto-v9-uefi.img"
 )
 
 # ---------------------------------------------------------------------------
-# Pure-Python Packager & Constraint Auditor: tools/pack_image.py
+# Pure-Python Packager, ELF64 Verifier & Constraint Auditor: tools/pack_image.py
 # ---------------------------------------------------------------------------
 
 reg(
@@ -227,18 +460,32 @@ reg(
     '''
 #!/usr/bin/env python3
 """
-Packs abanto-kernel.akb (AKB9 polyglot header + ISA slices), abanto-os.aos,
-abanto-drivers.adm (ADM8), asutra-gui.aui, and .aep (AEP8) modules into a
-bootable GPT/FAT32 UEFI image without external OS tools.
+Audits all crates against ABANTO-KERNEL v9.0 invariants, validates the linked
+ELF64 Limine kernel binary (`abanto-kernel.akb`), and builds a bootable
+GPT + FAT32 UEFI disk image containing:
+  /EFI/BOOT/BOOTX64.EFI
+  /EFI/BOOT/BOOTAA64.EFI
+  /EFI/BOOT/BOOTRISCV64.EFI
+  /limine.conf
+  /system/abanto-kernel.akb
+  /system/abanto-os.aos
+  /system/abanto-drivers.adm
+  /system/asutra-gui.aui
+  /system/hardware.profile (optional, when present)
 """
 
 from __future__ import annotations
 
 import argparse
+import os
 import re
+import shutil
 import struct
+import subprocess
+import tempfile
 import zlib
 from pathlib import Path
+from typing import Dict, List, Tuple
 
 AKB9_MAGIC = b"AKB9"
 ADM8_MAGIC = b"ADM8"
@@ -285,6 +532,11 @@ def audit_workspace(root: Path) -> bool:
             if rs.parent.parent.name != "abanto-abi" and "#![no_main]" not in text:
                 print(f"[AUDIT FAIL] Missing #![no_main] in {rs}")
                 ok = False
+        if rs.name == "main.rs":
+            for req in ("#![no_std]", "#![no_main]", "#![deny(unsafe_op_in_unsafe_fn)]"):
+                if req not in text:
+                    print(f"[AUDIT FAIL] Missing {req} in {rs}")
+                    ok = False
         for tok in banned_tokens:
             if tok in text:
                 print(f"[AUDIT FAIL] Forbidden token {tok!r} in {rs}")
@@ -298,27 +550,46 @@ def audit_workspace(root: Path) -> bool:
     return ok
 
 
-def build_akb9_header(x86_off: int, arm_off: int, rv_off: int, payload_crc: int) -> bytes:
-    # Matches exact 64-byte Akb9Header (#[repr(C, align(64))]) in crates/abanto-abi
-    return struct.pack(
+def verify_elf64_limine(akb_bytes: bytes) -> bool:
+    """Checks ELF64 header, PT_LOAD segments, AKB9 header, and Limine request markers."""
+    if len(akb_bytes) < 64 or akb_bytes[0:4] != b"\\x7fELF":
+        return False
+    ei_class = akb_bytes[4]
+    ei_data = akb_bytes[5]
+    if ei_class != 2 or ei_data != 1:
+        raise ValueError(f"Expected 64-bit little-endian ELF, got class={ei_class} data={ei_data}")
+    e_entry, e_phoff = struct.unpack_from("<QQ", akb_bytes, 24)
+    e_phentsize, e_phnum = struct.unpack_from("<HH", akb_bytes, 54)
+    if e_phnum == 0 or e_phoff == 0:
+        raise ValueError("ELF binary has zero program headers")
+    pt_load = 0
+    for i in range(e_phnum):
+        p_type = struct.unpack_from("<I", akb_bytes, e_phoff + i * e_phentsize)[0]
+        if p_type == 1:
+            pt_load += 1
+    if pt_load == 0:
+        raise ValueError("ELF binary has no PT_LOAD segments")
+    start_marker = struct.pack("<QQQQ", 0xf6b8f4b39de7d1ae, 0xfab91a6940fcb9cf, 0x785c6ed015d3e316, 0x181e920a7852b9d9)
+    end_marker = struct.pack("<QQ", 0xadc0e0531bb10d03, 0x9572709f31764c62)
+    if start_marker not in akb_bytes or end_marker not in akb_bytes:
+        raise ValueError("ELF binary missing Limine requests start/end markers")
+    if AKB9_MAGIC + struct.pack("<I", 9) not in akb_bytes:
+        raise ValueError("ELF binary missing AKB9 v9 header")
+    print(f"[ELF OK] Valid Limine ELF64 kernel: entry={hex(e_entry)} PT_LOAD={pt_load} size={len(akb_bytes)}B")
+    return True
+
+
+def build_akb9_fallback_blob(payload: bytes) -> bytes:
+    """Produces a compact AKB9 envelope only when Cargo has not linked an ELF yet."""
+    hdr = struct.pack(
         "<4sIIIQQQQII8s",
-        AKB9_MAGIC,
-        9,          # major version
-        0x00000007, # flags (x86_64 | aarch64 | riscv64)
-        64,         # header size
-        x86_off,    # x86_64 slice offset
-        arm_off,    # aarch64 slice offset
-        rv_off,     # riscv64 slice offset
-        0x200000,   # preferred virtual base hint (relocatable)
-        payload_crc,
-        0,          # reserved
-        b"ABANTO90",
+        AKB9_MAGIC, 9, 0x7, 64, 64, 64, 64, 0xFFFFFFFF80000000, crc32(payload), 0, b"ABANTO90",
     )
+    return hdr + payload
 
 
 def build_gpt_protective_mbr(total_lbas: int) -> bytes:
     mbr = bytearray(512)
-    # Protective MBR partition entry #1 at offset 446
     mbr[446 + 4] = 0xEE
     struct.pack_into("<I", mbr, 446 + 8, 1)
     struct.pack_into("<I", mbr, 446 + 12, min(total_lbas - 1, 0xFFFFFFFF))
@@ -327,84 +598,295 @@ def build_gpt_protective_mbr(total_lbas: int) -> bytes:
     return bytes(mbr)
 
 
-def build_gpt_header(total_lbas: int, entries_crc: int) -> bytes:
+def build_gpt_header(current_lba: int, backup_lba: int, entries_lba: int, total_lbas: int, entries_crc: int) -> bytes:
     hdr = bytearray(512)
     hdr[0:8] = b"EFI PART"
-    struct.pack_into("<I", hdr, 8, 0x00010000)   # revision 1.0
-    struct.pack_into("<I", hdr, 12, 92)          # header size
-    struct.pack_into("<Q", hdr, 24, 1)           # current LBA
-    struct.pack_into("<Q", hdr, 32, total_lbas - 1)  # backup LBA
-    struct.pack_into("<Q", hdr, 40, 34)          # first usable LBA
-    struct.pack_into("<Q", hdr, 48, total_lbas - 34) # last usable LBA
+    struct.pack_into("<I", hdr, 8, 0x00010000)
+    struct.pack_into("<I", hdr, 12, 92)
+    struct.pack_into("<Q", hdr, 24, current_lba)
+    struct.pack_into("<Q", hdr, 32, backup_lba)
+    struct.pack_into("<Q", hdr, 40, 34)
+    struct.pack_into("<Q", hdr, 48, total_lbas - 34)
     hdr[56:72] = b"ABANTO-V9-GPT-ID"
-    struct.pack_into("<Q", hdr, 72, 2)           # partition entries LBA
-    struct.pack_into("<I", hdr, 80, 128)         # entry count
-    struct.pack_into("<I", hdr, 84, 128)         # entry size
+    struct.pack_into("<Q", hdr, 72, entries_lba)
+    struct.pack_into("<I", hdr, 80, 128)
+    struct.pack_into("<I", hdr, 84, 128)
     struct.pack_into("<I", hdr, 88, entries_crc)
     struct.pack_into("<I", hdr, 16, crc32(bytes(hdr[:92])))
     return bytes(hdr)
 
 
-def build_fat32_vbr(esp_sectors: int) -> bytes:
+def make_sfn_entry(name83: bytes, attr: int, first_cluster: int, size_bytes: int) -> bytes:
+    entry = bytearray(32)
+    entry[0:11] = name83.ljust(11, b" ")
+    entry[11] = attr
+    struct.pack_into("<H", entry, 20, (first_cluster >> 16) & 0xFFFF)
+    struct.pack_into("<H", entry, 26, first_cluster & 0xFFFF)
+    struct.pack_into("<I", entry, 28, size_bytes)
+    return bytes(entry)
+
+
+def make_lfn_entries(long_name: str, short_name83: bytes) -> bytes:
+    """Encodes VFAT Long File Name entries so case-sensitive names match limine.conf."""
+    chk = 0
+    for b in short_name83.ljust(11, b" "):
+        chk = (((chk & 1) << 7) | (chk >> 1)) + b
+        chk &= 0xFF
+    utf16 = long_name.encode("utf-16le") + b"\\x00\\x00"
+    while len(utf16) % 26 != 0:
+        utf16 += b"\\xff"
+    chunks = [utf16[i:i + 26] for i in range(0, len(utf16), 26)]
+    out = bytearray()
+    for idx in range(len(chunks), 0, -1):
+        ord_byte = idx | (0x40 if idx == len(chunks) else 0)
+        chunk = chunks[idx - 1]
+        ent = bytearray(32)
+        ent[0] = ord_byte
+        ent[1:11] = chunk[0:10]
+        ent[11] = 0x0F
+        ent[12] = 0
+        ent[13] = chk
+        ent[14:26] = chunk[10:22]
+        ent[26:28] = b"\\x00\\x00"
+        ent[28:32] = chunk[22:26]
+        out.extend(ent)
+    return bytes(out)
+
+
+def encode_dir_entry(long_name: str, short_name83: bytes, attr: int, cluster: int, size: int) -> bytes:
+    return make_lfn_entries(long_name, short_name83) + make_sfn_entry(short_name83, attr, cluster, size)
+
+
+def build_pure_python_fat32(esp_sectors: int, esp_files: List[Tuple[str, str, bytes]]) -> bytes:
+    """
+    Pure-Python spec-compliant FAT32 formatter (sectors_per_cluster = 1 so
+    cluster count >= 65525 for OVMF/EDK2 compatibility).
+    `esp_files` items: (folder_path, filename, content_bytes)
+      folder_path in ("", "EFI/BOOT", "system")
+    """
+    bps = 512
+    spc = 1
+    reserved = 32
+    num_fats = 2
+    # Approximate FAT sectors for cluster table
+    data_est = esp_sectors - reserved
+    fat_sectors = (data_est * 4 + bps - 1) // bps
+    # Recompute exact data clusters after subtracting FAT copies
+    total_clusters = esp_sectors - reserved - num_fats * fat_sectors
+    fat_sectors = ((total_clusters + 2) * 4 + bps - 1) // bps
+    total_clusters = esp_sectors - reserved - num_fats * fat_sectors
+    if total_clusters < 65525:
+        raise ValueError(f"FAT32 requires >=65525 clusters, got {total_clusters}")
+
+    esp = bytearray(esp_sectors * bps)
+    # VBR
     vbr = bytearray(512)
     vbr[0:3] = b"\\xEB\\x58\\x90"
     vbr[3:11] = b"ABANTO90"
-    struct.pack_into("<H", vbr, 11, 512)         # bytes per sector
-    vbr[13] = 8                                  # sectors per cluster
-    struct.pack_into("<H", vbr, 14, 32)          # reserved sectors
-    vbr[16] = 2                                  # FAT count
+    struct.pack_into("<H", vbr, 11, bps)
+    vbr[13] = spc
+    struct.pack_into("<H", vbr, 14, reserved)
+    vbr[16] = num_fats
     struct.pack_into("<I", vbr, 32, esp_sectors)
-    struct.pack_into("<I", vbr, 36, 128)         # sectors per FAT
+    struct.pack_into("<I", vbr, 36, fat_sectors)
     struct.pack_into("<I", vbr, 44, 2)           # root cluster
     struct.pack_into("<H", vbr, 48, 1)           # FSInfo sector
     struct.pack_into("<H", vbr, 50, 6)           # backup boot sector
     vbr[66] = 0x29
-    struct.pack_into("<I", vbr, 67, 0xAB902026)  # volume serial
+    struct.pack_into("<I", vbr, 67, 0xAB902026)
     vbr[71:82] = b"ABANTO-ESP "
     vbr[82:90] = b"FAT32   "
     vbr[510] = 0x55
     vbr[511] = 0xAA
-    return bytes(vbr)
+    esp[0:512] = vbr
+    esp[6 * 512:7 * 512] = vbr
+
+    # FSInfo sector
+    fsi = bytearray(512)
+    fsi[0:4] = b"RRaA"
+    fsi[484:488] = b"rrAa"
+    struct.pack_into("<I", fsi, 488, total_clusters - 16)
+    struct.pack_into("<I", fsi, 492, 6)
+    fsi[510:512] = b"\\x55\\xAA"
+    esp[512:1024] = fsi
+    esp[7 * 512:8 * 512] = fsi
+
+    fat_offset = reserved * bps
+    data_offset = (reserved + num_fats * fat_sectors) * bps
+
+    def set_fat(cluster: int, value: int) -> None:
+        v = value & 0x0FFFFFFF
+        for f in range(num_fats):
+            off = fat_offset + f * fat_sectors * bps + cluster * 4
+            struct.pack_into("<I", esp, off, v)
+
+    def cluster_off(cluster: int) -> int:
+        return data_offset + (cluster - 2) * spc * bps
+
+    set_fat(0, 0x0FFFFFF8)
+    set_fat(1, 0x0FFFFFFF)
+
+    # Reserve clusters for root(2), EFI(3), EFI/BOOT(4), system(5)
+    ROOT_C, EFI_C, BOOT_C, SYS_C = 2, 3, 4, 5
+    for c in (ROOT_C, EFI_C, BOOT_C, SYS_C):
+        set_fat(c, 0x0FFFFFFF)
+    next_cluster = 6
+
+    def write_chain(data: bytes) -> int:
+        nonlocal next_cluster
+        if not data:
+            return 0
+        start = next_cluster
+        n_clusters = (len(data) + bps - 1) // bps
+        for i in range(n_clusters):
+            cur = start + i
+            chunk = data[i * bps:(i + 1) * bps]
+            co = cluster_off(cur)
+            esp[co:co + len(chunk)] = chunk
+            set_fat(cur, 0x0FFFFFFF if i == n_clusters - 1 else cur + 1)
+        next_cluster += n_clusters
+        return start
+
+    root_dir = bytearray()
+    root_dir.extend(make_sfn_entry(b"ABANTO-ESP ", 0x08, 0, 0))
+    root_dir.extend(encode_dir_entry("EFI", b"EFI        ", 0x10, EFI_C, 0))
+    root_dir.extend(encode_dir_entry("system", b"SYSTEM     ", 0x10, SYS_C, 0))
+
+    efi_dir = bytearray()
+    efi_dir.extend(make_sfn_entry(b".          ", 0x10, EFI_C, 0))
+    efi_dir.extend(make_sfn_entry(b"..         ", 0x10, 0, 0))
+    efi_dir.extend(encode_dir_entry("BOOT", b"BOOT       ", 0x10, BOOT_C, 0))
+
+    boot_dir = bytearray()
+    boot_dir.extend(make_sfn_entry(b".          ", 0x10, BOOT_C, 0))
+    boot_dir.extend(make_sfn_entry(b"..         ", 0x10, EFI_C, 0))
+
+    sys_dir = bytearray()
+    sys_dir.extend(make_sfn_entry(b".          ", 0x10, SYS_C, 0))
+    sys_dir.extend(make_sfn_entry(b"..         ", 0x10, 0, 0))
+
+    def to_sfn(name: str, idx: int) -> bytes:
+        base, dot, ext = name.rpartition(".")
+        if not dot:
+            base, ext = name, ""
+        b_clean = re.sub(r"[^A-Z0-9_]", "", base.upper())
+        e_clean = re.sub(r"[^A-Z0-9_]", "", ext.upper())[:3]
+        if len(b_clean) > 8:
+            b_clean = f"{b_clean[:6]}~{idx}"
+        return b_clean.ljust(8, " ").encode("ascii") + e_clean.ljust(3, " ").encode("ascii")
+
+    for i, (folder, fname, content) in enumerate(esp_files, 1):
+        first = write_chain(content)
+        ent = encode_dir_entry(fname, to_sfn(fname, i), 0x20, first, len(content))
+        if folder == "":
+            root_dir.extend(ent)
+        elif folder == "EFI/BOOT":
+            boot_dir.extend(ent)
+        elif folder == "system":
+            sys_dir.extend(ent)
+
+    esp[cluster_off(ROOT_C):cluster_off(ROOT_C) + min(len(root_dir), bps)] = root_dir[:bps]
+    esp[cluster_off(EFI_C):cluster_off(EFI_C) + min(len(efi_dir), bps)] = efi_dir[:bps]
+    esp[cluster_off(BOOT_C):cluster_off(BOOT_C) + min(len(boot_dir), bps)] = boot_dir[:bps]
+    esp[cluster_off(SYS_C):cluster_off(SYS_C) + min(len(sys_dir), bps)] = sys_dir[:bps]
+    return bytes(esp)
+
+
+def build_esp_with_mtools(esp_sectors: int, esp_files: List[Tuple[str, str, bytes]]) -> bytes | None:
+    if not (shutil.which("mkfs.fat") and shutil.which("mmd") and shutil.which("mcopy")):
+        return None
+    with tempfile.TemporaryDirectory() as tmp:
+        esp_path = Path(tmp) / "esp.img"
+        esp_path.write_bytes(b"\\x00" * (esp_sectors * 512))
+        subprocess.run(["mkfs.fat", "-F", "32", "-n", "ABANTO-ESP", str(esp_path)], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(["mmd", "-i", str(esp_path), "::/EFI", "::/EFI/BOOT", "::/system"], check=True)
+        for folder, fname, content in esp_files:
+            src = Path(tmp) / fname
+            src.write_bytes(content)
+            target = f"::/{folder}/{fname}" if folder else f"::/{fname}"
+            subprocess.run(["mcopy", "-i", str(esp_path), str(src), target], check=True)
+        return esp_path.read_bytes()
 
 
 def pack_image(root: Path, out_path: Path) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    x86_bin = (root / "dist/abanto-kernel-x86_64.a").read_bytes() if (root / "dist/abanto-kernel-x86_64.a").exists() else b"AK9-X86_64-STUB"
-    arm_bin = (root / "dist/abanto-kernel-aarch64.a").read_bytes() if (root / "dist/abanto-kernel-aarch64.a").exists() else b"AK9-ARM64-STUB"
-    rv_bin = (root / "dist/abanto-kernel-riscv64.a").read_bytes() if (root / "dist/abanto-kernel-riscv64.a").exists() else b"AK9-RV64-STUB"
+    dist = root / "dist"
+    dist.mkdir(parents=True, exist_ok=True)
 
-    x86_off = 64
-    arm_off = x86_off + len(x86_bin)
-    rv_off = arm_off + len(arm_bin)
-    body = x86_bin + arm_bin + rv_bin
-    akb_hdr = build_akb9_header(x86_off, arm_off, rv_off, crc32(body))
-    akb_path = out_path.parent / "abanto-kernel.akb"
-    akb_path.write_bytes(akb_hdr + body)
+    akb_path = dist / "abanto-kernel.akb"
+    if akb_path.exists():
+        akb_bytes = akb_path.read_bytes()
+        if not verify_elf64_limine(akb_bytes):
+            print("[PACK NOTE] Existing abanto-kernel.akb is non-ELF envelope.")
+    else:
+        akb_bytes = build_akb9_fallback_blob(b"AK9-PRELINK-LIMINE-PLACEHOLDER")
+        akb_path.write_bytes(akb_bytes)
+        print("[PACK NOTE] Cargo binary not found; created AKB9 pre-link envelope.")
 
-    # Create compact GPT/FAT32 image layout (2048 LBAs = 1 MiB minimum descriptor image)
-    total_lbas = 2048
+    def read_or_stub(p: Path, label: bytes) -> bytes:
+        return p.read_bytes() if p.exists() else label
+
+    os_mod = read_or_stub(dist / "abanto-os.aos", b"AOS9-STUB")
+    drv_mod = read_or_stub(dist / "abanto-drivers.adm", ADM8_MAGIC + b"-V9-STUB")
+    gui_mod = read_or_stub(dist / "asutra-gui.aui", AEP8_MAGIC + b"-V9-STUB")
+    limine_conf = (root / "limine.conf").read_bytes()
+
+    esp_files: List[Tuple[str, str, bytes]] = [
+        ("", "limine.conf", limine_conf),
+        ("system", "abanto-kernel.akb", akb_bytes),
+        ("system", "abanto-os.aos", os_mod),
+        ("system", "abanto-drivers.adm", drv_mod),
+        ("system", "asutra-gui.aui", gui_mod),
+    ]
+
+    profile_path = dist / "hardware.profile"
+    if profile_path.exists():
+        esp_files.append(("system", "hardware.profile", profile_path.read_bytes()))
+
+    efi_src = root / "efi" / "BOOT"
+    for efi_name in ("BOOTX64.EFI", "BOOTAA64.EFI", "BOOTRISCV64.EFI"):
+        cand = efi_src / efi_name
+        if cand.exists():
+            esp_files.append(("EFI/BOOT", efi_name, cand.read_bytes()))
+            print(f"[EFI OK] Bundled /EFI/BOOT/{efi_name} ({cand.stat().st_size} bytes)")
+        else:
+            print(f"[EFI WARN] Missing {cand}; copy Limine binary release into efi/BOOT/ for hardware/QEMU boot.")
+
+    # Spec-compliant 40 MiB GPT disk with 38 MiB FAT32 ESP starting at LBA 2048
+    esp_start_lba = 2048
+    esp_sectors = 77824
+    total_lbas = esp_start_lba + esp_sectors + 2048  # 81920 LBAs = 40 MiB
+
+    esp_bytes = build_esp_with_mtools(esp_sectors, esp_files)
+    writer_kind = "mkfs.fat+mtools"
+    if esp_bytes is None:
+        esp_bytes = build_pure_python_fat32(esp_sectors, esp_files)
+        writer_kind = "pure-python-fat32"
+
+    # GPT partition entry #1: EFI System Partition (C12A7328-F81F-11D2-BA4B-00A0C93EC93B)
     entries = bytearray(128 * 128)
-    # EFI System Partition GUID: C12A7328-F81F-11D2-BA4B-00A0C93EC93B (little-endian mixed)
-    esp_type = bytes.fromhex("28732ac11ff8d211ba4b00a0c93ec93b")
-    entries[0:16] = esp_type
+    entries[0:16] = bytes.fromhex("28732ac11ff8d211ba4b00a0c93ec93b")
     entries[16:32] = b"ABANTO90-ESP-001"
-    struct.pack_into("<Q", entries, 32, 64)
-    struct.pack_into("<Q", entries, 40, total_lbas - 64)
+    struct.pack_into("<Q", entries, 32, esp_start_lba)
+    struct.pack_into("<Q", entries, 40, esp_start_lba + esp_sectors - 1)
     entries[56:56 + 24] = "ABANTO-ESP".encode("utf-16le").ljust(24, b"\\x00")
+    entries_crc = crc32(bytes(entries))
 
     img = bytearray(total_lbas * 512)
     img[0:512] = build_gpt_protective_mbr(total_lbas)
-    img[512:1024] = build_gpt_header(total_lbas, crc32(bytes(entries)))
+    img[512:1024] = build_gpt_header(1, total_lbas - 1, 2, total_lbas, entries_crc)
     img[1024:1024 + len(entries)] = entries
-    img[64 * 512:64 * 512 + 512] = build_fat32_vbr(total_lbas - 128)
+    img[esp_start_lba * 512:(esp_start_lba + esp_sectors) * 512] = esp_bytes
 
-    # Embed abanto-kernel.akb inside the ESP data region
-    akb_data = akb_hdr + body
-    data_off = 128 * 512
-    end_off = min(data_off + len(akb_data), (total_lbas - 34) * 512)
-    img[data_off:end_off] = akb_data[:end_off - data_off]
+    # Backup GPT entries & header at end of disk (required by OVMF/UEFI spec)
+    backup_entries_lba = total_lbas - 33
+    img[backup_entries_lba * 512:backup_entries_lba * 512 + len(entries)] = entries
+    img[(total_lbas - 1) * 512:total_lbas * 512] = build_gpt_header(
+        total_lbas - 1, 1, backup_entries_lba, total_lbas, entries_crc,
+    )
+
     out_path.write_bytes(img)
-    print(f"[PACK OK] {akb_path} ({len(akb_data)} bytes) and {out_path} ({len(img)} bytes)")
+    print(f"[PACK OK] {out_path} ({len(img)} bytes, writer={writer_kind}, files={len(esp_files)})")
 
 
 def main() -> None:
@@ -662,18 +1144,41 @@ impl MemRegion {
     }
 }
 
-/// Firmware handoff block passed directly to `abanto_universal_main`.
-/// Contains zero hardcoded addresses: every pointer originates from firmware.
+pub const MAX_BOOT_MODULES: usize = 8;
+
+/// Preloaded boot module descriptor populated by Limine (`abanto-os.aos`, `.adm`, `.aui`, `hardware.profile`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BootModule {
+    pub addr: u64,
+    pub size: u64,
+    pub kind: u8, // 1=abanto-os, 2=abanto-drivers, 3=asutra-gui, 4=hardware.profile
+    pub _pad: [u8; 7],
+}
+
+impl BootModule {
+    pub const fn empty() -> Self {
+        Self { addr: 0, size: 0, kind: 0, _pad: [0; 7] }
+    }
+}
+
+/// Firmware/Limine handoff block passed directly to `abanto_universal_main`.
+/// Contains zero hardcoded addresses: every pointer originates from firmware or Limine.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct BootHandoff {
     pub isa: IsaKind,
-    pub _pad: [u8; 7],
+    pub serial_addr_space: u8, // 0=none, 1=MMIO, 2=port-io (from ACPI SPCR / DTB)
+    pub _pad: [u8; 6],
+    pub hhdm_offset: u64,
     pub rsdp_phys: u64,
     pub dtb_phys: u64,
+    pub serial_base: u64,
     pub fb: FbInfo,
     pub region_count: usize,
     pub regions: [MemRegion; 16],
+    pub module_count: usize,
+    pub modules: [BootModule; MAX_BOOT_MODULES],
     pub boot_profile_phys: u64,
     pub boot_profile_len: usize,
 }
@@ -925,8 +1430,15 @@ license.workspace = true
 abanto-abi = { path = "../abanto-abi" }
 
 [lib]
+name = "abanto_kernel"
 path = "src/lib.rs"
-crate-type = ["staticlib", "rlib"]
+crate-type = ["rlib"]
+
+[[bin]]
+name = "abanto-kernel"
+path = "src/main.rs"
+test = false
+bench = false
 """,
 )
 
@@ -949,10 +1461,28 @@ pub mod ipc;
 pub mod memory;
 pub mod profile;
 pub mod scheduler;
+""",
+)
 
+reg(
+    "crates/abanto-kernel/src/main.rs",
+    """
+#![no_std]
+#![no_main]
+#![deny(unsafe_op_in_unsafe_fn)]
+
+//! Real ELF64 kernel executable entry point linked via `rust-lld` and
+//! `linker/abanto_universal*.ld` for the Limine Boot Protocol.
+
+use abanto_kernel::hal;
 use core::panic::PanicInfo;
 
-#[cfg(not(test))]
+pub use abanto_kernel::bootstrap::{
+    abanto_limine_entry, AKB9_IMAGE_HEADER, LIMINE_BASE_REV, LIMINE_DTB_REQ, LIMINE_FB_REQ,
+    LIMINE_HHDM_REQ, LIMINE_MEMMAP_REQ, LIMINE_MODULE_REQ, LIMINE_REQ_END, LIMINE_REQ_START,
+    LIMINE_RSDP_REQ,
+};
+
 #[panic_handler]
 fn abanto_panic(_info: &PanicInfo<'_>) -> ! {
     loop {
@@ -965,14 +1495,20 @@ fn abanto_panic(_info: &PanicInfo<'_>) -> ! {
 reg(
     "crates/abanto-kernel/src/bootstrap.rs",
     """
-//! Polyglot Multi-ISA Entry Header (`AKB9`), Instant ISA Auto-Detect Trampoline,
-//! UEFI Boot Handoff ABI, and Unified `abanto_universal_main` entry point.
+//! Pure `#![no_std]` Limine Boot Protocol integration + `AKB9` header.
+//! Zero external crates, zero hardcoded MMIO/port addresses.
+//! Supports x86_64 (BIOS/UEFI), ARM64 (UEFI/DTB), and RISC-V 64 via Limine.
 
 use crate::{capability, discovery, hal, hotplug, ipc, memory, profile, scheduler};
-use abanto_abi::{Akb9Header, BootHandoff, IsaKind, AKB9_MAGIC};
+use abanto_abi::{
+    Akb9Header, BootHandoff, BootModule, FbInfo, IsaKind, MemRegion, AKB9_MAGIC, MAX_BOOT_MODULES,
+};
+use core::cell::UnsafeCell;
+use core::ptr::write_volatile;
 
-/// Embedded `AKB9` header placed in `.akb_header` at offset 0 of the kernel image.
+/// Embedded `AKB9` header placed in `.akb_header` (exact 64 bytes).
 #[no_mangle]
+#[used]
 #[link_section = ".akb_header"]
 pub static AKB9_IMAGE_HEADER: Akb9Header = Akb9Header {
     magic: AKB9_MAGIC,
@@ -982,30 +1518,262 @@ pub static AKB9_IMAGE_HEADER: Akb9Header = Akb9Header {
     x86_64_entry_offset: 0x0040,
     aarch64_entry_offset: 0x0080,
     riscv64_entry_offset: 0x00C0,
-    reloc_base_hint: 0x0020_0000,
+    reloc_base_hint: 0xFFFF_FFFF_8000_0000,
     payload_crc32: 0,
     reserved: 0,
     signature: *b"ABANTO90",
 };
 
-/// Minimal UEFI System Table prefix (zero external crates).
-#[repr(C)]
-pub struct EfiTableHeader {
-    pub signature: u64,
-    pub revision: u32,
-    pub header_size: u32,
-    pub crc32: u32,
-    pub reserved: u32,
+// ---------------------------------------------------------------------------
+// Pure `#![no_std]` Limine Boot Protocol Request & Response ABI
+// ---------------------------------------------------------------------------
+
+const LIMINE_COMMON_MAGIC_0: u64 = 0xc7b1_dd30_df4c_8b88;
+const LIMINE_COMMON_MAGIC_1: u64 = 0x0a82_e883_a194_f07b;
+
+#[repr(transparent)]
+pub struct LimineSlot<T>(UnsafeCell<T>);
+
+// SAFETY: Limine populates response pointers before transferring control to the kernel.
+unsafe impl<T> Sync for LimineSlot<T> {}
+
+impl<T> LimineSlot<T> {
+    pub const fn new(val: T) -> Self {
+        Self(UnsafeCell::new(val))
+    }
+
+    #[inline]
+    pub fn get(&self) -> *const T {
+        self.0.get()
+    }
 }
 
 #[repr(C)]
-pub struct EfiConfigurationTable {
-    pub vendor_guid: [u8; 16],
-    pub vendor_table: u64,
+pub struct LimineMarkersStart([u64; 4]);
+
+#[repr(C)]
+pub struct LimineMarkersEnd([u64; 2]);
+
+#[repr(C)]
+pub struct LimineBaseRevision([u64; 3]);
+
+#[repr(C)]
+pub struct LimineFile {
+    pub revision: u64,
+    pub address: *mut u8,
+    pub size: u64,
+    pub path: *const u8,
+    pub cmdline: *const u8,
+    pub media_type: u32,
+    pub unused: u32,
+    pub tftp_ip: u32,
+    pub tftp_port: u32,
+    pub partition_index: u32,
+    pub mbr_disk_id: u32,
+    pub gpt_disk_uuid: [u64; 2],
+    pub gpt_part_uuid: [u64; 2],
+    pub part_uuid: [u64; 2],
 }
 
-/// Instant ISA auto-detect: resolves host architecture via compile-time slice
-/// and runtime CPU state verification.
+#[repr(C)]
+pub struct LimineFramebuffer {
+    pub address: *mut u8,
+    pub width: u64,
+    pub height: u64,
+    pub pitch: u64,
+    pub bpp: u16,
+    pub memory_model: u8,
+    pub red_mask_size: u8,
+    pub red_mask_shift: u8,
+    pub green_mask_size: u8,
+    pub green_mask_shift: u8,
+    pub blue_mask_size: u8,
+    pub blue_mask_shift: u8,
+    pub unused: [u8; 7],
+    pub edid_size: u64,
+    pub edid: *const u8,
+}
+
+#[repr(C)]
+pub struct LimineFramebufferResponse {
+    pub revision: u64,
+    pub framebuffer_count: u64,
+    pub framebuffers: *const *const LimineFramebuffer,
+}
+
+#[repr(C)]
+pub struct LimineFramebufferRequest {
+    pub id: [u64; 4],
+    pub revision: u64,
+    pub response: *const LimineFramebufferResponse,
+}
+
+#[repr(C)]
+pub struct LimineMemmapEntry {
+    pub base: u64,
+    pub length: u64,
+    pub entry_type: u64,
+}
+
+#[repr(C)]
+pub struct LimineMemmapResponse {
+    pub revision: u64,
+    pub entry_count: u64,
+    pub entries: *const *const LimineMemmapEntry,
+}
+
+#[repr(C)]
+pub struct LimineMemmapRequest {
+    pub id: [u64; 4],
+    pub revision: u64,
+    pub response: *const LimineMemmapResponse,
+}
+
+#[repr(C)]
+pub struct LimineHhdmResponse {
+    pub revision: u64,
+    pub offset: u64,
+}
+
+#[repr(C)]
+pub struct LimineHhdmRequest {
+    pub id: [u64; 4],
+    pub revision: u64,
+    pub response: *const LimineHhdmResponse,
+}
+
+#[repr(C)]
+pub struct LimineRsdpResponse {
+    pub revision: u64,
+    pub address: *const u8,
+}
+
+#[repr(C)]
+pub struct LimineRsdpRequest {
+    pub id: [u64; 4],
+    pub revision: u64,
+    pub response: *const LimineRsdpResponse,
+}
+
+#[repr(C)]
+pub struct LimineDtbResponse {
+    pub revision: u64,
+    pub dtb_ptr: *const u8,
+}
+
+#[repr(C)]
+pub struct LimineDtbRequest {
+    pub id: [u64; 4],
+    pub revision: u64,
+    pub response: *const LimineDtbResponse,
+}
+
+#[repr(C)]
+pub struct LimineModuleResponse {
+    pub revision: u64,
+    pub module_count: u64,
+    pub modules: *const *const LimineFile,
+}
+
+#[repr(C)]
+pub struct LimineModuleRequest {
+    pub id: [u64; 4],
+    pub revision: u64,
+    pub response: *const LimineModuleResponse,
+    pub internal_module_count: u64,
+    pub internal_modules: *const u8,
+}
+
+#[no_mangle]
+#[used]
+#[link_section = ".limine_reqs_start"]
+pub static LIMINE_REQ_START: LimineMarkersStart = LimineMarkersStart([
+    0xf6b8_f4b3_9de7_d1ae,
+    0xfab9_1a69_40fc_b9cf,
+    0x785c_6ed0_15d3_e316,
+    0x181e_920a_7852_b9d9,
+]);
+
+#[no_mangle]
+#[used]
+#[link_section = ".limine_reqs"]
+pub static LIMINE_BASE_REV: LimineSlot<LimineBaseRevision> = LimineSlot::new(LimineBaseRevision([
+    0xf956_2b2d_5c95_a6c8,
+    0x6a7b_3849_4453_6bdc,
+    2,
+]));
+
+#[no_mangle]
+#[used]
+#[link_section = ".limine_reqs"]
+pub static LIMINE_FB_REQ: LimineSlot<LimineFramebufferRequest> =
+    LimineSlot::new(LimineFramebufferRequest {
+        id: [LIMINE_COMMON_MAGIC_0, LIMINE_COMMON_MAGIC_1, 0x9d58_27dc_d881_dd75, 0xa314_8604_f6fa_b11b],
+        revision: 0,
+        response: core::ptr::null(),
+    });
+
+#[no_mangle]
+#[used]
+#[link_section = ".limine_reqs"]
+pub static LIMINE_MEMMAP_REQ: LimineSlot<LimineMemmapRequest> =
+    LimineSlot::new(LimineMemmapRequest {
+        id: [LIMINE_COMMON_MAGIC_0, LIMINE_COMMON_MAGIC_1, 0x67cf_3d9d_378a_806f, 0xe304_acdf_c50c_3c62],
+        revision: 0,
+        response: core::ptr::null(),
+    });
+
+#[no_mangle]
+#[used]
+#[link_section = ".limine_reqs"]
+pub static LIMINE_HHDM_REQ: LimineSlot<LimineHhdmRequest> =
+    LimineSlot::new(LimineHhdmRequest {
+        id: [LIMINE_COMMON_MAGIC_0, LIMINE_COMMON_MAGIC_1, 0x48dc_f1cb_8ad2_b852, 0x6398_4e95_9a98_244b],
+        revision: 0,
+        response: core::ptr::null(),
+    });
+
+#[no_mangle]
+#[used]
+#[link_section = ".limine_reqs"]
+pub static LIMINE_RSDP_REQ: LimineSlot<LimineRsdpRequest> =
+    LimineSlot::new(LimineRsdpRequest {
+        id: [LIMINE_COMMON_MAGIC_0, LIMINE_COMMON_MAGIC_1, 0xc5e7_7b6b_397e_7b43, 0x2763_7845_accd_cf3c],
+        revision: 0,
+        response: core::ptr::null(),
+    });
+
+#[no_mangle]
+#[used]
+#[link_section = ".limine_reqs"]
+pub static LIMINE_DTB_REQ: LimineSlot<LimineDtbRequest> =
+    LimineSlot::new(LimineDtbRequest {
+        id: [LIMINE_COMMON_MAGIC_0, LIMINE_COMMON_MAGIC_1, 0xb40d_db48_fb54_bac7, 0x5450_8149_3f81_ffb7],
+        revision: 0,
+        response: core::ptr::null(),
+    });
+
+#[no_mangle]
+#[used]
+#[link_section = ".limine_reqs"]
+pub static LIMINE_MODULE_REQ: LimineSlot<LimineModuleRequest> =
+    LimineSlot::new(LimineModuleRequest {
+        id: [LIMINE_COMMON_MAGIC_0, LIMINE_COMMON_MAGIC_1, 0x3e7e_2797_02be_32af, 0xca1c_4f3b_d128_0cee],
+        revision: 0,
+        response: core::ptr::null(),
+        internal_module_count: 0,
+        internal_modules: core::ptr::null(),
+    });
+
+#[no_mangle]
+#[used]
+#[link_section = ".limine_reqs_end"]
+pub static LIMINE_REQ_END: LimineMarkersEnd = LimineMarkersEnd([
+    0xadc0_e053_1bb1_0d03,
+    0x9572_709f_3176_4c62,
+]);
+
+/// Instant ISA auto-detect: resolves host architecture cleanly.
 #[inline]
 pub fn detect_isa() -> IsaKind {
     #[cfg(target_arch = "x86_64")]
@@ -1026,37 +1794,259 @@ pub fn detect_isa() -> IsaKind {
     }
 }
 
-/// Polyglot bootstrap trampoline routed to by the firmware loader.
+fn cstr_contains(ptr: *const u8, needle: &[u8]) -> bool {
+    if ptr.is_null() || needle.is_empty() {
+        return false;
+    }
+    let mut len = 0usize;
+    while len < 256 {
+        // SAFETY: Limine guarantees module paths and cmdlines are NUL-terminated.
+        if unsafe { *ptr.add(len) } == 0 {
+            break;
+        }
+        len += 1;
+    }
+    if len < needle.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i + needle.len() <= len {
+        let mut matched = true;
+        let mut j = 0;
+        while j < needle.len() {
+            // SAFETY: Bounded by scanned NUL length above.
+            if unsafe { *ptr.add(i + j) } != needle[j] {
+                matched = false;
+                break;
+            }
+            j += 1;
+        }
+        if matched {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Collects all Limine boot responses into a zero-heap `BootHandoff`.
+fn collect_limine_handoff() -> BootHandoff {
+    let mut bh = BootHandoff {
+        isa: detect_isa(),
+        serial_addr_space: 0,
+        _pad: [0; 6],
+        hhdm_offset: 0,
+        rsdp_phys: 0,
+        dtb_phys: 0,
+        serial_base: 0,
+        fb: FbInfo::empty(),
+        region_count: 0,
+        regions: [MemRegion::empty(); 16],
+        module_count: 0,
+        modules: [BootModule::empty(); MAX_BOOT_MODULES],
+        boot_profile_phys: 0,
+        boot_profile_len: 0,
+    };
+
+    // SAFETY: Reading Limine request slots populated before kernel entry.
+    unsafe {
+        let hhdm_resp = core::ptr::read_volatile(&(*LIMINE_HHDM_REQ.get()).response);
+        if !hhdm_resp.is_null() {
+            bh.hhdm_offset = (*hhdm_resp).offset;
+        }
+
+        let rsdp_resp = core::ptr::read_volatile(&(*LIMINE_RSDP_REQ.get()).response);
+        if !rsdp_resp.is_null() && !(*rsdp_resp).address.is_null() {
+            let addr = (*rsdp_resp).address as u64;
+            bh.rsdp_phys = if bh.hhdm_offset != 0 && addr >= bh.hhdm_offset {
+                addr - bh.hhdm_offset
+            } else {
+                addr
+            };
+        }
+
+        let dtb_resp = core::ptr::read_volatile(&(*LIMINE_DTB_REQ.get()).response);
+        if !dtb_resp.is_null() && !(*dtb_resp).dtb_ptr.is_null() {
+            let addr = (*dtb_resp).dtb_ptr as u64;
+            bh.dtb_phys = if bh.hhdm_offset != 0 && addr >= bh.hhdm_offset {
+                addr - bh.hhdm_offset
+            } else {
+                addr
+            };
+        }
+
+        let fb_resp = core::ptr::read_volatile(&(*LIMINE_FB_REQ.get()).response);
+        if !fb_resp.is_null() && (*fb_resp).framebuffer_count > 0 && !(*fb_resp).framebuffers.is_null() {
+            let fb_ptr = *(*fb_resp).framebuffers;
+            if !fb_ptr.is_null() {
+                let fb = &*fb_ptr;
+                let stride_px = (fb.pitch / 4) as u32;
+                bh.fb = FbInfo {
+                    phys_addr: fb.address as u64,
+                    size_bytes: fb.pitch.saturating_mul(fb.height),
+                    width: fb.width as u32,
+                    height: fb.height as u32,
+                    stride_pixels: stride_px,
+                    pixel_format: fb.bpp as u32,
+                };
+            }
+        }
+
+        let mm_resp = core::ptr::read_volatile(&(*LIMINE_MEMMAP_REQ.get()).response);
+        if !mm_resp.is_null() && !(*mm_resp).entries.is_null() {
+            let count = (*mm_resp).entry_count as usize;
+            let mut i = 0;
+            while i < count && bh.region_count < bh.regions.len() {
+                let entry_ptr = *(*mm_resp).entries.add(i);
+                if !entry_ptr.is_null() {
+                    let e = &*entry_ptr;
+                    let kind = match e.entry_type {
+                        0 => 1, // usable RAM
+                        4 => 3, // bootloader reclaimable
+                        _ => 2, // reserved / MMIO / framebuffer
+                    };
+                    if kind == 1 || kind == 3 {
+                        bh.regions[bh.region_count] = MemRegion {
+                            base: e.base,
+                            length: e.length,
+                            kind,
+                            _pad: 0,
+                        };
+                        bh.region_count += 1;
+                    }
+                }
+                i += 1;
+            }
+        }
+
+        let mod_resp = core::ptr::read_volatile(&(*LIMINE_MODULE_REQ.get()).response);
+        if !mod_resp.is_null() && !(*mod_resp).modules.is_null() {
+            let count = (*mod_resp).module_count as usize;
+            let mut i = 0;
+            while i < count && bh.module_count < MAX_BOOT_MODULES {
+                let file_ptr = *(*mod_resp).modules.add(i);
+                if !file_ptr.is_null() {
+                    let f = &*file_ptr;
+                    let kind = if cstr_contains(f.path, b"abanto-os") {
+                        1
+                    } else if cstr_contains(f.path, b"abanto-drivers") {
+                        2
+                    } else if cstr_contains(f.path, b"asutra-gui") {
+                        3
+                    } else if cstr_contains(f.path, b"hardware.profile") {
+                        bh.boot_profile_phys = f.address as u64;
+                        bh.boot_profile_len = f.size as usize;
+                        4
+                    } else {
+                        0
+                    };
+                    bh.modules[bh.module_count] = BootModule {
+                        addr: f.address as u64,
+                        size: f.size,
+                        kind,
+                        _pad: [0; 7],
+                    };
+                    bh.module_count += 1;
+                }
+                i += 1;
+            }
+        }
+    }
+
+    if bh.rsdp_phys != 0 {
+        let (space, base) = discovery::discover_spcr_serial(bh.rsdp_phys, bh.hhdm_offset);
+        bh.serial_addr_space = space;
+        bh.serial_base = base;
+    }
+
+    bh
+}
+
+/// Paints a visual boot status band onto the Limine framebuffer (zero hardcoded addresses).
+fn render_boot_banner(fb: &FbInfo, ok: bool) {
+    if fb.phys_addr == 0 || fb.width == 0 || fb.height == 0 || fb.stride_pixels == 0 {
+        return;
+    }
+    let bar_h = fb.height.min(18);
+    let color: u32 = if ok { 0x000E_A5E9 } else { 0x00EF_4444 };
+    let base = fb.phys_addr as *mut u32;
+    let max_px = (fb.size_bytes / 4) as usize;
+    let mut y = 0u32;
+    while y < bar_h {
+        let mut x = 0u32;
+        while x < fb.width {
+            let idx = (y as usize) * (fb.stride_pixels as usize) + (x as usize);
+            if idx < max_px {
+                // SAFETY: Bounded by `max_px` from Limine framebuffer pitch * height.
+                unsafe { write_volatile(base.add(idx), color) };
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+/// Emits a zero-hardcoded-address boot message to ACPI SPCR / DTB-discovered UART if present.
+fn emit_dynamic_serial(addr_space: u8, base: u64, hhdm_offset: u64, msg: &[u8]) {
+    if addr_space == 0 || base == 0 {
+        return;
+    }
+    if addr_space == 1 {
+        let virt = base.wrapping_add(hhdm_offset);
+        for &b in msg {
+            // SAFETY: `base` originates dynamically from ACPI SPCR or DTB, mapped via HHDM.
+            unsafe { write_volatile(virt as *mut u8, b) };
+        }
+    } else if addr_space == 2 {
+        #[cfg(target_arch = "x86_64")]
+        for &b in msg {
+            let port = base as u16;
+            // SAFETY: Port number came dynamically from ACPI SPCR table (never hardcoded).
+            unsafe {
+                core::arch::asm!(
+                    "out dx, al",
+                    in("dx") port,
+                    in("al") b,
+                    options(nomem, nostack, preserves_flags),
+                );
+            }
+        }
+    }
+}
+
+/// Primary Limine ELF64 entry point referenced by `ENTRY(abanto_limine_entry)`.
 #[no_mangle]
 #[link_section = ".text.boot"]
-pub extern "C" fn abanto_polyglot_entry(handoff: *const BootHandoff) -> ! {
-    if handoff.is_null() {
+pub extern "C" fn abanto_limine_entry() -> ! {
+    // SAFETY: Limine clears base revision word 2 to 0 when the requested revision is supported.
+    let rev = unsafe { core::ptr::read_volatile(&(*LIMINE_BASE_REV.get()).0[2]) };
+    if rev != 0 {
         loop {
             hal::cpu_relax_wait();
         }
     }
-    // SAFETY: Bootloader guarantees `handoff` points to a valid BootHandoff struct.
-    let bh = unsafe { *handoff };
-    abanto_universal_main(bh);
+    let handoff = collect_limine_handoff();
+    abanto_universal_main(handoff);
 }
 
 /// Single unified Rust core entered across x86_64, ARM64, and RISC-V 64.
 #[no_mangle]
 pub extern "Rust" fn abanto_universal_main(mut handoff: BootHandoff) -> ! {
-    // 1. Auto-detect ISA if firmware did not populate it explicitly.
     if handoff.isa == IsaKind::Unknown {
         handoff.isa = detect_isa();
     }
 
-    // 2. Initialize static frame allocator from firmware memory map.
+    render_boot_banner(&handoff.fb, true);
+
+    // 1. Initialize static frame allocator from Limine memory map.
     memory::init_from_handoff(&handoff);
 
-    // 3. Reset zero-trust capability table, IPC rings, and scheduler.
+    // 2. Reset zero-trust capability table, IPC rings, and scheduler.
     capability::init_table();
     ipc::init_channels();
     scheduler::init_scheduler();
 
-    // 4. First-boot full zero-knowledge hardware scan OR fast-boot from saved profile.
+    // 3. First-boot full zero-knowledge hardware scan OR fast-boot from saved profile.
     if let Some(loaded) = profile::try_fast_boot_load(&handoff) {
         profile::install_active_profile(loaded);
     } else {
@@ -1068,9 +2058,19 @@ pub extern "Rust" fn abanto_universal_main(mut handoff: BootHandoff) -> ! {
         profile::mark_persist_dirty();
     }
 
-    // 5. Initialize interrupt controller & timer strictly from discovered dynamic bases.
+    // 4. Emit boot status to dynamically discovered ACPI SPCR / DTB UART (if present).
+    emit_dynamic_serial(
+        handoff.serial_addr_space,
+        handoff.serial_base,
+        handoff.hhdm_offset,
+        b"[ABANTO-KERNEL v9.0] Limine boot OK; dynamic discovery complete.\\r\\n",
+    );
+
+    // 5. Initialize interrupt controller & timer via HHDM-translated dynamic bases.
     let active = profile::snapshot();
-    hal::init_platform(active.isa, active.intc_base, active.timer_base);
+    let intc_virt = if active.intc_base != 0 { active.intc_base + handoff.hhdm_offset } else { 0 };
+    let timer_virt = if active.timer_base != 0 { active.timer_base + handoff.hhdm_offset } else { 0 };
+    hal::init_platform(active.isa, intc_virt, timer_virt);
 
     // 6. Start live hot-plug monitor loop and dispatch Ring-3 scheduler ticks.
     hotplug::init_monitor();
@@ -1605,20 +2605,27 @@ const FDT_PROP: u32 = 3;
 const FDT_NOP: u32 = 4;
 const FDT_END: u32 = 9;
 
+/// Helper converting a physical address into HHDM virtual address under Limine.
+#[inline]
+fn phys_to_virt(phys: u64, hhdm_offset: u64) -> u64 {
+    if phys == 0 { 0 } else { phys.wrapping_add(hhdm_offset) }
+}
+
 /// Executes a cold-boot full scan using firmware-supplied ACPI RSDP or DTB pointers.
 pub fn perform_full_scan(handoff: &BootHandoff) -> SavedHardwareProfile {
     let mut profile = SavedHardwareProfile::empty();
     profile.isa = handoff.isa;
     profile.fb = handoff.fb;
+    let hhdm = handoff.hhdm_offset;
 
     if handoff.rsdp_phys != 0 {
-        parse_acpi(handoff.rsdp_phys, &mut profile);
+        parse_acpi(handoff.rsdp_phys, hhdm, &mut profile);
     }
     if handoff.dtb_phys != 0 {
-        parse_fdt(handoff.dtb_phys, &mut profile);
+        parse_fdt(phys_to_virt(handoff.dtb_phys, hhdm), &mut profile);
     }
 
-    // If firmware provided a GOP/simplefb display surface, record it as a Display node.
+    // If firmware provided a GOP/Limine framebuffer surface, record it as a Display node.
     if profile.fb.phys_addr != 0 && (profile.node_count as usize) < MAX_HARDWARE_NODES {
         let idx = profile.node_count as usize;
         let mut node = HardwareNode::empty();
@@ -1648,7 +2655,7 @@ pub fn perform_full_scan(handoff: &BootHandoff) -> SavedHardwareProfile {
     }
 
     if profile.ecam_base != 0 {
-        scan_pcie_ecam(profile.ecam_base, 0, 15, &mut profile);
+        scan_pcie_ecam(phys_to_virt(profile.ecam_base, hhdm), 0, 15, &mut profile);
     }
 
     profile
@@ -1665,9 +2672,9 @@ fn verify_acpi_checksum(ptr: *const u8, len: usize) -> bool {
     sum == 0
 }
 
-fn parse_acpi(rsdp_phys: u64, profile: &mut SavedHardwareProfile) {
-    let rsdp_ptr = rsdp_phys as *const AcpiRsdp;
-    // SAFETY: `rsdp_phys` comes directly from UEFI ConfigurationTable.
+fn parse_acpi(rsdp_phys: u64, hhdm: u64, profile: &mut SavedHardwareProfile) {
+    let rsdp_ptr = phys_to_virt(rsdp_phys, hhdm) as *const AcpiRsdp;
+    // SAFETY: `rsdp_phys` comes directly from Limine RSDP response mapped via HHDM.
     let rsdp = unsafe { core::ptr::read_unaligned(rsdp_ptr) };
     if &rsdp.signature != b"RSD PTR " {
         return;
@@ -1686,8 +2693,9 @@ fn parse_acpi(rsdp_phys: u64, profile: &mut SavedHardwareProfile) {
     }
 
     let entry_size: usize = if rsdp.revision >= 2 && rsdp.xsdt_addr != 0 { 8 } else { 4 };
-    let hdr_ptr = xsdt_phys as *const AcpiSdtHeader;
-    // SAFETY: Firmware-supplied XSDT/RSDT pointer.
+    let xsdt_virt = phys_to_virt(xsdt_phys, hhdm);
+    let hdr_ptr = xsdt_virt as *const AcpiSdtHeader;
+    // SAFETY: Firmware-supplied XSDT/RSDT pointer translated via HHDM.
     let hdr = unsafe { core::ptr::read_unaligned(hdr_ptr) };
     let total_len = hdr.length as usize;
     if total_len < core::mem::size_of::<AcpiSdtHeader>() {
@@ -1695,7 +2703,7 @@ fn parse_acpi(rsdp_phys: u64, profile: &mut SavedHardwareProfile) {
     }
     let table_bytes = total_len - core::mem::size_of::<AcpiSdtHeader>();
     let count = table_bytes / entry_size;
-    let base_entries = (xsdt_phys as usize + core::mem::size_of::<AcpiSdtHeader>()) as *const u8;
+    let base_entries = (xsdt_virt as usize + core::mem::size_of::<AcpiSdtHeader>()) as *const u8;
 
     let mut idx = 0;
     while idx < count {
@@ -1707,15 +2715,15 @@ fn parse_acpi(rsdp_phys: u64, profile: &mut SavedHardwareProfile) {
             unsafe { core::ptr::read_unaligned(base_entries.add(idx * 4).cast::<u32>()) as u64 }
         };
         if entry_phys != 0 {
-            inspect_acpi_table(entry_phys, profile);
+            inspect_acpi_table(phys_to_virt(entry_phys, hhdm), profile);
         }
         idx += 1;
     }
 }
 
-fn inspect_acpi_table(table_phys: u64, profile: &mut SavedHardwareProfile) {
-    let hdr_ptr = table_phys as *const AcpiSdtHeader;
-    // SAFETY: Table pointer came from validated XSDT/RSDT entry.
+fn inspect_acpi_table(table_virt: u64, profile: &mut SavedHardwareProfile) {
+    let hdr_ptr = table_virt as *const AcpiSdtHeader;
+    // SAFETY: Table pointer came from validated XSDT/RSDT entry mapped via HHDM.
     let hdr = unsafe { core::ptr::read_unaligned(hdr_ptr) };
     let hdr_sz = core::mem::size_of::<AcpiSdtHeader>();
     let len = hdr.length as usize;
@@ -1724,29 +2732,80 @@ fn inspect_acpi_table(table_phys: u64, profile: &mut SavedHardwareProfile) {
     }
 
     if &hdr.signature == b"MCFG" && len >= hdr_sz + 8 + core::mem::size_of::<McfgEntry>() {
-        let entry_ptr = (table_phys as usize + hdr_sz + 8) as *const McfgEntry;
+        let entry_ptr = (table_virt as usize + hdr_sz + 8) as *const McfgEntry;
         // SAFETY: Checked table length above.
         let entry = unsafe { core::ptr::read_unaligned(entry_ptr) };
         if profile.ecam_base == 0 {
             profile.ecam_base = entry.base_address;
         }
     } else if &hdr.signature == b"APIC" && len >= hdr_sz + 8 {
-        // MADT Local Interrupt Controller Address sits at hdr_sz + 0 (u32).
-        let lapic_ptr = (table_phys as usize + hdr_sz) as *const u32;
+        let lapic_ptr = (table_virt as usize + hdr_sz) as *const u32;
         // SAFETY: Checked table length above.
         let lapic = unsafe { core::ptr::read_unaligned(lapic_ptr) } as u64;
         if profile.intc_base == 0 && lapic != 0 {
             profile.intc_base = lapic;
         }
     } else if &hdr.signature == b"HPET" && len >= hdr_sz + 20 {
-        // Generic Address Structure address sits at offset hdr_sz + 8 (u64).
-        let hpet_ptr = (table_phys as usize + hdr_sz + 8) as *const u64;
+        let hpet_ptr = (table_virt as usize + hdr_sz + 8) as *const u64;
         // SAFETY: Checked table length above.
         let hpet = unsafe { core::ptr::read_unaligned(hpet_ptr) };
         if profile.timer_base == 0 && hpet != 0 {
             profile.timer_base = hpet;
         }
     }
+}
+
+/// Optional dynamic serial console discovery via ACPI SPCR (zero hardcoded UART address).
+pub fn discover_spcr_serial(rsdp_phys: u64, hhdm: u64) -> (u8, u64) {
+    if rsdp_phys == 0 {
+        return (0, 0);
+    }
+    let rsdp_ptr = phys_to_virt(rsdp_phys, hhdm) as *const AcpiRsdp;
+    // SAFETY: Validated RSDP from Limine.
+    let rsdp = unsafe { core::ptr::read_unaligned(rsdp_ptr) };
+    if &rsdp.signature != b"RSD PTR " || !verify_acpi_checksum(rsdp_ptr.cast::<u8>(), 20) {
+        return (0, 0);
+    }
+    let xsdt_phys = if rsdp.revision >= 2 && rsdp.xsdt_addr != 0 { rsdp.xsdt_addr } else { rsdp.rsdt_addr as u64 };
+    if xsdt_phys == 0 {
+        return (0, 0);
+    }
+    let entry_size: usize = if rsdp.revision >= 2 && rsdp.xsdt_addr != 0 { 8 } else { 4 };
+    let xsdt_virt = phys_to_virt(xsdt_phys, hhdm);
+    // SAFETY: Reading XSDT header via HHDM.
+    let hdr = unsafe { core::ptr::read_unaligned(xsdt_virt as *const AcpiSdtHeader) };
+    let hdr_sz = core::mem::size_of::<AcpiSdtHeader>();
+    if (hdr.length as usize) < hdr_sz {
+        return (0, 0);
+    }
+    let count = (hdr.length as usize - hdr_sz) / entry_size;
+    let entries = (xsdt_virt as usize + hdr_sz) as *const u8;
+    let mut i = 0;
+    while i < count {
+        let ep = if entry_size == 8 {
+            // SAFETY: Bounded by `count`.
+            unsafe { core::ptr::read_unaligned(entries.add(i * 8).cast::<u64>()) }
+        } else {
+            // SAFETY: Bounded by `count`.
+            unsafe { core::ptr::read_unaligned(entries.add(i * 4).cast::<u32>()) as u64 }
+        };
+        if ep != 0 {
+            let tv = phys_to_virt(ep, hhdm);
+            // SAFETY: Valid ACPI table entry.
+            let th = unsafe { core::ptr::read_unaligned(tv as *const AcpiSdtHeader) };
+            if &th.signature == b"SPCR" && (th.length as usize) >= 52 {
+                // GAS structure starts at byte 40 (addr_space=40, address=44..52).
+                // SAFETY: Checked table length >= 52.
+                let space = unsafe { *((tv as usize + 40) as *const u8) };
+                let addr = unsafe { core::ptr::read_unaligned((tv as usize + 44) as *const u64) };
+                if addr != 0 {
+                    return (if space == 0 { 1 } else { 2 }, addr);
+                }
+            }
+        }
+        i += 1;
+    }
+    (0, 0)
 }
 
 /// Big-endian Flattened Device Tree (DTB) scanner for ARM64 & RISC-V 64.
