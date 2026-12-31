@@ -4005,6 +4005,7 @@ fn op_init_mmu_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
 
             // Dynamically map every 1 GiB slot reported by UEFI GetMemoryMap(), critical code ranges,
             // stack, runtime context, page tables, peripherals, and the GOP framebuffer.
+            let l1_addr = (l1 as *const PtPage) as u64;
             let mut map_gb_slot = |gb_slot: usize, is_dev: bool| {
                 if gb_slot >= 512 {
                     return;
@@ -4055,7 +4056,7 @@ fn op_init_mmu_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
             let cur_sp: u64;
             core::arch::asm!("mov {}, sp", out(reg) cur_sp, options(nomem, nostack));
             map_dyn_range(cur_sp.saturating_sub(0x20_0000), 0x40_0000, false);
-            map_dyn_range((l1 as *const PtPage) as u64, core::mem::size_of::<PtPage>() as u64, false);
+            map_dyn_range(l1_addr, core::mem::size_of::<PtPage>() as u64, false);
             map_dyn_range(ctx_ptr as u64, core::mem::size_of::<SynthRuntimeCtx>() as u64, false);
             if ctx.profile.intc_base != 0 {
                 map_dyn_range(ctx.profile.intc_base, 0x10_0000, true);
@@ -4183,6 +4184,7 @@ fn op_init_mmu_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
                 false
             };
 
+            let root_addr = (root as *const PtPage) as u64;
             let mut map_rv64_range = |base: u64, size: u64, is_dev: bool| {
                 if size == 0 {
                     return;
@@ -4231,7 +4233,7 @@ fn op_init_mmu_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
             let cur_sp: u64;
             core::arch::asm!("mv {}, sp", out(reg) cur_sp, options(nomem, nostack));
             map_rv64_range(cur_sp.saturating_sub(0x20_0000), 0x40_0000, false);
-            map_rv64_range((root as *const PtPage) as u64, core::mem::size_of::<PtPage>() as u64, false);
+            map_rv64_range(root_addr, core::mem::size_of::<PtPage>() as u64, false);
             map_rv64_range(ctx_ptr as u64, core::mem::size_of::<SynthRuntimeCtx>() as u64, false);
             if ctx.profile.intc_base != 0 {
                 map_rv64_range(ctx.profile.intc_base, 0x40_0000, true);
