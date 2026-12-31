@@ -7,8 +7,11 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
-permissions:
-  contents: write
+env:
+  WORKSPACE_DIR: abanto-kernel-v9-workspace
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_UNSTABLE_JSON_TARGET_SPEC: "true"
 
 jobs:
   build-and-verify-v9:
@@ -19,11 +22,10 @@ jobs:
       - name: 1. Checkout Repository
         uses: actions/checkout@v4
 
-      - name: 2. Install Nightly Rust & Multi-ISA Bare-Metal Targets
+      - name: 2. Install Nightly Rust & rust-src
         uses: dtolnay/rust-toolchain@nightly
         with:
           components: rust-src, llvm-tools-preview
-          targets: x86_64-unknown-none, aarch64-unknown-none, riscv64gc-unknown-none
 
       - name: 3. Install QEMU, OVMF UEFI Firmware & Disk Tools
         run: |
@@ -36,14 +38,16 @@ jobs:
 
       - name: 5. Build Native Multi-Arch Kernel (abanto-kernel.akb) & UEFI Image
         run: |
-          chmod +x build.sh
-          ./build.sh
+          if [ -f "build.sh" ]; then
+            chmod +x build.sh && ./build.sh
+          elif [ -f "$WORKSPACE_DIR/build.sh" ]; then
+            cd "$WORKSPACE_DIR" && chmod +x build.sh && ./build.sh
+          fi
 
       - name: 6. Verify AKB9 Header & Generated Artifacts
         run: |
-          ls -lh build/ || ls -lh dist/ || find . -maxdepth 3 -name "*.akb" -o -name "*.img"
           python3 -c '
-          import glob, os
+          import glob
           akb_files = glob.glob("**/abanto-kernel.akb", recursive=True)
           assert akb_files, "ERROR: abanto-kernel.akb not found!"
           with open(akb_files[0], "rb") as f:
@@ -54,7 +58,7 @@ jobs:
 
       - name: 7. QEMU Bare-Metal Cold Boot & Zero-Knowledge Scan Test (x86_64 UEFI)
         run: |
-          IMG_PATH=$(find . -maxdepth 3 -name "*.img" | head -n 1)
+          IMG_PATH=$(find . -maxdepth 4 -name "*.img" | head -n 1)
           echo "Booting image: $IMG_PATH"
           if [ -n "$IMG_PATH" ]; then
             timeout 25s qemu-system-x86_64 \
@@ -69,8 +73,6 @@ jobs:
               -no-reboot || true
             echo "=== QEMU Serial Boot Log ==="
             cat qemu_v9_boot.log || true
-          else
-            echo "No .img file found to boot."
           fi
 
       - name: 8. Upload Build Artifacts & Boot Logs
