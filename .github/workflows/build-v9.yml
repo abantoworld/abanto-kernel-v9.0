@@ -36,15 +36,15 @@ jobs:
         run: |
           python3 abanto-kernel-v9.py
 
-      - name: 4.5. Fetch Official Limine UEFI Bootloaders (x86_64, ARM64, RISC-V 64)
+      -      - name: 4.5. Fetch Official Limine UEFI Bootloaders (x86_64, ARM64, RISC-V 64)
         run: |
-          mkdir -p "$WORKSPACE_DIR/efi/BOOT" limine-dist
-          curl -fsSL https://github.com -o limine-binary.tar.gz
-          tar -xzf limine-binary.tar.gz -C limine-dist --strip-components=1
+          mkdir -p "$WORKSPACE_DIR/efi/BOOT"
+          git clone --depth=1 --branch v8.x-binary https://github.com limine-dist
           cp limine-dist/BOOTX64.EFI "$WORKSPACE_DIR/efi/BOOT/"
           cp limine-dist/BOOTAA64.EFI "$WORKSPACE_DIR/efi/BOOT/"
           cp limine-dist/BOOTRISCV64.EFI "$WORKSPACE_DIR/efi/BOOT/"
           ls -lh "$WORKSPACE_DIR/efi/BOOT/"
+
 
       - name: 5. Build Native Multi-Arch Kernel (abanto-kernel.akb) & UEFI Image
         run: |
