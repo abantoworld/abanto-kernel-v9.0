@@ -2,18 +2,35 @@
 #![no_main]
 #![deny(unsafe_op_in_unsafe_fn)]
 
-//! ASUTRA GUI v9.0 (asutra-gui.aui) — Independent Core 03.
-//! Self-contained 2D/3D Compositor, embedded 8x8 bitmap font, HID SPSC event consumer,
-//! and AEP8 App Loader. Communicates with `abanto-kernel.akb` exclusively via GUI ABI.
+//! ASUTRA GUI v9.0 (`asutra-gui.aui`) — Independent Core 03.
+//!
+//! Full v8.0 feature port strictly isolated to `abanto-abi` + `core`:
+//! - 2D/3D lock-free `SpscRing` GPU command compositor + ASBC shader bytecode
+//! - Window manager with 4 virtual workspaces, Master-Stack auto-tiling, Aero Snap,
+//!   Z-order occlusion culling, damage tracking, Q16.16 animations, & `Ctrl+K` palette
+//! - Switchable shell paradigms (`macOS Dock`, `Windows 11 Bar`, `Hyprland Tile`)
+//! - Zero-heap declarative XML UI & live theme engine (`COSMIC`, `LIGHT`, `NEON`, `EMERALD`)
+//! - Zero-heap 30-day Recycle Bin (`abanto://trash`, `TRSH` + IEEE CRC32)
+//! - Sandboxed `AEP8` app package & surface descriptor loader
+//!
+//! Zero direct syscalls (`int 0x80` / `syscall` / `svc` / `ecall`), zero MMIO/port I/O,
+//! zero heap allocation, zero SIMD intrinsics, zero floating-point math (`softfloat`-safe).
 
 pub mod aep_loader;
 pub mod compositor;
+pub mod core_util;
 pub mod font8x8;
+pub mod layout;
+pub mod personalize;
+pub mod trash;
+pub mod window;
+pub mod xml_ui;
 
 use abanto_abi::{CapPerm, GuiAbiHandshake, GUI_ABI_VERSION};
 use core::panic::PanicInfo;
 
-/// Capability-gated ABI entry point invoked after synthesizing `AKB9-IR`.
+/// Capability-gated ABI entry point matching `abanto_abi::GuiAbiEntryFn`.
+/// Invoked strictly through the `abanto-abi` boundary with zero direct kernel linkage.
 #[no_mangle]
 #[link_section = ".text.entry"]
 pub extern "C" fn asutra_gui_abi_entry(handshake: *const GuiAbiHandshake) -> i32 {
@@ -28,6 +45,13 @@ pub extern "C" fn asutra_gui_abi_entry(handshake: *const GuiAbiHandshake) -> i32
     // Zero-trust gate: refuse to touch framebuffer memory without `CapPerm::FB_PRESENT`.
     if !hs.surface.cap.has_perm(CapPerm::FB_PRESENT) {
         return -3;
+    }
+    if hs.surface.fb.phys_addr == 0
+        || hs.surface.fb.width == 0
+        || hs.surface.fb.height == 0
+        || hs.surface.fb.stride_pixels < hs.surface.fb.width
+    {
+        return -4;
     }
 
     if !compositor::is_initialized() || hs.frame_seq == 0 {

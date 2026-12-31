@@ -1,3 +1,5 @@
+#![deny(unsafe_op_in_unsafe_fn)]
+
 //! Pure `#![no_std]`, zero-heap embedded 8x8 ASCII bitmap font (0x20..=0x7E).
 //! Owned exclusively by `asutra-gui.aui` — never linked into `abanto-kernel.akb`.
 
@@ -105,5 +107,32 @@ pub fn glyph(ch: u8) -> [u8; 8] {
         FONT8X8_ASCII[(ch - 0x20) as usize]
     } else {
         FONT8X8_ASCII[0]
+    }
+}
+
+#[inline]
+pub fn glyph_bits(ch: u8) -> [u8; 8] {
+    glyph(ch)
+}
+
+/// Computes exact horizontal pixel width of `bytes` at integer scale `scale`.
+#[inline]
+pub fn measure_text_px(bytes: &[u8], scale: i32) -> i32 {
+    let s = scale.max(1);
+    (bytes.len() as i32).saturating_mul(8).saturating_mul(s)
+}
+
+/// Clips `bytes` so rendered width never exceeds `max_px_w`.
+#[inline]
+pub fn clip_text_fit<'a>(bytes: &'a [u8], max_px_w: i32, scale: i32) -> &'a [u8] {
+    if max_px_w <= 0 {
+        return b"";
+    }
+    let adv = 8 * scale.max(1);
+    let max_chars = (max_px_w / adv).max(0) as usize;
+    if bytes.len() <= max_chars {
+        bytes
+    } else {
+        &bytes[..max_chars]
     }
 }
