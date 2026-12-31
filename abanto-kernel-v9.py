@@ -12530,19 +12530,28 @@ fn draw_telemetry_window(fb: &FbInfo, win: &Window, tel: &KernelTelemetryView, s
 
     fill_rect_raw(fb, Rect::new(lx, y, max_w.max(20), 36), 0xFF0C_4A6E, 230);
     stroke_rect_raw(fb, Rect::new(lx, y, max_w.max(20), 36), COL_SKY);
-    draw_text_fit(fb, lx + 8, y + 6, max_w - 12, b"KERNEL: AKB9-IR  |  GUI: ASUTRA-GUI v9 (ABANTO-ABI ONLY)", COL_WHITE);
+    draw_text_fit(fb, lx + 8, y + 6, max_w - 12, b"KERNEL: AKB9-IR (ZERO PRE-COMPILED MACHINE CODE)", COL_WHITE);
     lf.clear();
-    lf.push_bytes(b"SYNTHESIS: ");
+    lf.push_bytes(b"CODE SYNTHESIS: LIVE JIT/AOT EMITTED FOR ");
     lf.push_bytes(isa_label(tel.isa));
-    lf.push_bytes(b"  |  ZERO SYSCALL / ZERO HEAP");
     draw_text_fit(fb, lx + 8, y + 20, max_w - 12, lf.as_bytes(), COL_EMERALD);
     y += 44;
 
     lf.clear();
-    lf.push_bytes(b"SYNTH BYTES: ");
+    lf.push_bytes(b"SYNTHESIZED BYTES: ");
     lf.push_u64(tel.synthesized_bytes as u64);
-    lf.push_bytes(b" B   CACHE: ");
-    lf.push_bytes(match tel.cache_status { 2 => b"HIT (AKNC9)", 1 => b"READY", _ => b"BYPASS" });
+    lf.push_bytes(b" B  |  ");
+    lf.push_bytes(if tel.kernel_is_ir != 0 { b"IR-ONLY" } else { b"STATIC" });
+    draw_text_fit(fb, lx, y, max_w, lf.as_bytes(), COL_EMERALD);
+    y += 14;
+
+    lf.clear();
+    lf.push_bytes(b"NATIVE CACHE: ");
+    lf.push_bytes(match tel.cache_status {
+        2 => b"HIT (AKNC9)",
+        1 => b"READY (AKNC9)",
+        _ => b"BYPASS",
+    });
     draw_text_fit(fb, lx, y, max_w, lf.as_bytes(), COL_EMERALD);
     y += 14;
 
