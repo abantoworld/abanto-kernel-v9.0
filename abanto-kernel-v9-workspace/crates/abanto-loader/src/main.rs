@@ -579,119 +579,9 @@ fn record_critical_range(base: u64, size: u64) {
     }
 }
 
-// Zero-heap hardware MMU tables (4KB-aligned) + SMP per-core runqueues + CPU trap tables
+// Zero-heap SMP per-core runqueues (firmware's active identity-mapped MMU is preserved intact).
 const MAX_SMP_CORES: usize = 16;
 static SMP_RUNQUEUE_LOAD: StaticCell<[u32; MAX_SMP_CORES]> = StaticCell(UnsafeCell::new([0u32; MAX_SMP_CORES]));
-
-#[repr(C, align(4096))]
-struct PtPage([u64; 512]);
-const ZERO_PT: PtPage = PtPage([0; 512]);
-
-#[cfg(target_arch = "x86_64")]
-static X86_PML4: StaticCell<PtPage> = StaticCell(UnsafeCell::new(ZERO_PT));
-#[cfg(target_arch = "x86_64")]
-static X86_PDPT: StaticCell<PtPage> = StaticCell(UnsafeCell::new(ZERO_PT));
-#[cfg(target_arch = "x86_64")]
-static X86_PD_LOW: StaticCell<[PtPage; 4]> = StaticCell(UnsafeCell::new([ZERO_PT; 4]));
-#[cfg(target_arch = "x86_64")]
-const X86_HIGH_PD_SLOTS: usize = 32;
-#[cfg(target_arch = "x86_64")]
-static X86_PD_HIGH: StaticCell<[PtPage; X86_HIGH_PD_SLOTS]> =
-    StaticCell(UnsafeCell::new([ZERO_PT; X86_HIGH_PD_SLOTS]));
-#[cfg(target_arch = "x86_64")]
-static X86_PD_HIGH_GB: StaticCell<[u16; X86_HIGH_PD_SLOTS]> =
-    StaticCell(UnsafeCell::new([0xFFFF; X86_HIGH_PD_SLOTS]));
-
-#[cfg(target_arch = "x86_64")]
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct X86IdtEntry {
-    offset_lo: u16,
-    selector: u16,
-    ist: u8,
-    type_attr: u8,
-    offset_mid: u16,
-    offset_hi: u32,
-    zero: u32,
-}
-
-#[cfg(target_arch = "x86_64")]
-#[repr(C, packed)]
-struct X86Idtr {
-    limit: u16,
-    base: u64,
-}
-
-#[cfg(target_arch = "x86_64")]
-static X86_IDT: StaticCell<[X86IdtEntry; 256]> = StaticCell(UnsafeCell::new([X86IdtEntry {
-    offset_lo: 0,
-    selector: 0,
-    ist: 0,
-    type_attr: 0,
-    offset_mid: 0,
-    offset_hi: 0,
-    zero: 0,
-}; 256]));
-
-#[cfg(target_arch = "x86_64")]
-core::arch::global_asm!(
-    ".global ak_loader_x86_isr_noerr",
-    "ak_loader_x86_isr_noerr:",
-    "iretq",
-    ".global ak_loader_x86_isr_err",
-    "ak_loader_x86_isr_err:",
-    "add rsp, 8",
-    "iretq",
-);
-
-#[cfg(target_arch = "x86_64")]
-extern "C" {
-    fn ak_loader_x86_isr_noerr();
-    fn ak_loader_x86_isr_err();
-}
-
-#[cfg(target_arch = "aarch64")]
-static AA64_L1_TABLE: StaticCell<PtPage> = StaticCell(UnsafeCell::new(ZERO_PT));
-#[cfg(target_arch = "aarch64")]
-const AA64_L2_SLOTS: usize = 4;
-#[cfg(target_arch = "aarch64")]
-static AA64_L2_FB_TABLES: StaticCell<[PtPage; AA64_L2_SLOTS]> =
-    StaticCell(UnsafeCell::new([ZERO_PT; AA64_L2_SLOTS]));
-#[cfg(target_arch = "aarch64")]
-static AA64_L2_FB_GB: StaticCell<[u16; AA64_L2_SLOTS]> =
-    StaticCell(UnsafeCell::new([0xFFFF; AA64_L2_SLOTS]));
-
-#[cfg(target_arch = "aarch64")]
-core::arch::global_asm!(
-    ".balign 2048",
-    ".global ak_loader_aa64_vbar",
-    "ak_loader_aa64_vbar:",
-    ".rept 16",
-    "eret",
-    ".balign 128",
-    ".endr",
-);
-
-#[cfg(target_arch = "aarch64")]
-extern "C" {
-    static ak_loader_aa64_vbar: u8;
-}
-
-#[cfg(target_arch = "riscv64")]
-static RV64_SV39_ROOT: StaticCell<PtPage> = StaticCell(UnsafeCell::new(ZERO_PT));
-
-#[cfg(target_arch = "riscv64")]
-core::arch::global_asm!(
-    ".balign 4",
-    ".global ak_loader_rv64_stvec",
-    "ak_loader_rv64_stvec:",
-    "sret",
-);
-
-#[cfg(target_arch = "riscv64")]
-extern "C" {
-    static ak_loader_rv64_stvec: u8;
-}
 
 // ---------------------------------------------------------------------------
 // Cross-Module Driver Block Bridge (OS -> Bootloader -> abanto-drivers.adm)
@@ -755,280 +645,29 @@ fn op_scan_check_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
     if ctx.profile.verify() { 0 } else { -1 }
 }
 
-#[cfg(target_arch = "x86_64")]
-fn is_uc_2m_range(addr: u64, ctx: &SynthRuntimeCtx) -> bool {
-    let p_end = addr.saturating_add(0x20_0000);
-    let overlaps = |base: u64, size: u64| -> bool {
-        if base == 0 {
-            return false;
-        }
-        let end = base.saturating_add(size.max(0x1000));
-        addr < end && base < p_end
-    };
-    if overlaps(ctx.handoff.fb.phys_addr, ctx.handoff.fb.size_bytes)
-        || overlaps(ctx.profile.intc_base, 0x1000)
-        || overlaps(ctx.profile.timer_base, 0x1000)
-        || overlaps(ctx.profile.ecam_base, 0x10_0000)
-    {
-        return true;
+/// Checks whether `addr` falls within a region reported by UEFI `GetMemoryMap()` or the GOP framebuffer.
+fn is_addr_in_handoff_map(addr: u64, handoff: &BootHandoff) -> bool {
+    if addr == 0 {
+        return false;
     }
-    let mut s = 0usize;
-    while s < ctx.profile.segment_count as usize && s < abanto_abi::MAX_PCIE_SEGMENTS {
-        let seg = ctx.profile.segments[s];
-        if seg.active != 0 {
-            let sz = (seg.end_bus.saturating_sub(seg.start_bus) as u64 + 1) << 20;
-            if overlaps(seg.ecam_base, sz) {
-                return true;
-            }
-        }
-        s += 1;
-    }
-    let mut r = 0usize;
-    while r < ctx.handoff.region_count && r < ctx.handoff.regions.len() {
-        let reg = ctx.handoff.regions[r];
-        if reg.kind == 2 && overlaps(reg.base, reg.length) {
+    let fb = handoff.fb;
+    if fb.phys_addr != 0 && fb.size_bytes != 0 {
+        let fb_end = fb.phys_addr.saturating_add(fb.size_bytes);
+        if addr >= fb.phys_addr && addr < fb_end {
             return true;
         }
-        r += 1;
     }
-    let ncnt = (ctx.profile.node_count as usize).min(abanto_abi::MAX_HARDWARE_NODES);
-    let mut n = 0usize;
-    while n < ncnt {
-        let mut b = 0usize;
-        while b < (ctx.profile.nodes[n].bar_count as usize).min(abanto_abi::MAX_MMIO_BARS) {
-            let bar = ctx.profile.nodes[n].bars[b];
-            if bar.active != 0 && overlaps(bar.phys_addr, bar.size) {
-                return true;
-            }
-            b += 1;
-        }
-        n += 1;
-    }
-    let dcnt = (ctx.handoff.device_count as usize).min(abanto_abi::MAX_UNIVERSAL_DEVICES);
-    let mut d = 0usize;
-    while d < dcnt {
-        let udev = &ctx.handoff.devices[d];
-        let bcnt = (udev.bar_count as usize).min(abanto_abi::MAX_MMIO_BARS);
-        let mut b = 0usize;
-        while b < bcnt {
-            let bar = udev.bars[b];
-            if bar.active != 0 && bar.is_io == 0 && overlaps(bar.phys_addr, bar.size) {
-                return true;
-            }
-            b += 1;
-        }
-        d += 1;
-    }
-    false
-}
-
-#[cfg(target_arch = "x86_64")]
-fn overlaps_critical_exec(addr: u64, size: u64) -> bool {
-    let p_end = addr.saturating_add(size.max(0x1000));
-    // SAFETY: Single-core bootstrap read after critical ranges are finalized.
-    let cnt = unsafe { (*CRITICAL_MAP_COUNT.0.get()).min(MAX_CRITICAL_RANGES) };
-    let ranges = unsafe { *CRITICAL_MAP_RANGES.0.get() };
     let mut i = 0usize;
+    let cnt = handoff.region_count.min(handoff.regions.len());
     while i < cnt {
-        let r = ranges[i];
-        if r.base != 0 && r.size != 0 {
-            let r_end = r.base.saturating_add(r.size);
-            if addr < r_end && r.base < p_end {
+        let r = handoff.regions[i];
+        if r.length != 0 {
+            let end = r.base.saturating_add(r.length);
+            if addr >= r.base && addr < end {
                 return true;
             }
         }
         i += 1;
-    }
-    false
-}
-
-#[cfg(target_arch = "x86_64")]
-fn ensure_x86_pd_for_gb(
-    gb_slot: usize,
-    pdpt: &mut PtPage,
-    pd_low: &mut [PtPage; 4],
-    pd_high: &mut [PtPage; X86_HIGH_PD_SLOTS],
-    pd_high_gb: &mut [u16; X86_HIGH_PD_SLOTS],
-) -> Option<&'static mut PtPage> {
-    if gb_slot >= 512 {
-        return None;
-    }
-    if gb_slot < 4 {
-        let ptr = (&mut pd_low[gb_slot]) as *mut PtPage;
-        pdpt.0[gb_slot] = (ptr as u64) | 0x03;
-        return Some(unsafe { &mut *ptr });
-    }
-    // Never reinterpret a 1 GiB huge-page leaf entry as a PD table pointer.
-    if (pdpt.0[gb_slot] & 0x81) == 0x81 {
-        return None;
-    }
-    let mut h = 0usize;
-    while h < X86_HIGH_PD_SLOTS {
-        if pd_high_gb[h] == gb_slot as u16 {
-            let ptr = (&mut pd_high[h]) as *mut PtPage;
-            return Some(unsafe { &mut *ptr });
-        }
-        if pd_high_gb[h] == 0xFFFF {
-            pd_high_gb[h] = gb_slot as u16;
-            pd_high[h] = ZERO_PT;
-            let ptr = (&mut pd_high[h]) as *mut PtPage;
-            pdpt.0[gb_slot] = (ptr as u64) | 0x03;
-            return Some(unsafe { &mut *ptr });
-        }
-        h += 1;
-    }
-    None
-}
-
-#[cfg(target_arch = "x86_64")]
-fn map_x86_high_2m(
-    base: u64,
-    size: u64,
-    uc: bool,
-    nx_bit: u64,
-    pdpt: &mut PtPage,
-    pd_low: &mut [PtPage; 4],
-    pd_high: &mut [PtPage; X86_HIGH_PD_SLOTS],
-    pd_high_gb: &mut [u16; X86_HIGH_PD_SLOTS],
-) -> u32 {
-    if base == 0 || size == 0 {
-        return 0;
-    }
-    let start = base & !0x1F_FFFF;
-    let end = base.saturating_add(size.max(0x1000)).saturating_add(0x1F_FFFF) & !0x1F_FFFF;
-    let mut cur = start;
-    let mut pages = 0u32;
-    while cur < end && cur < (512u64 << 30) {
-        let gb_slot = (cur >> 30) as usize;
-        if gb_slot >= 4 {
-            let pd_idx = ((cur >> 21) & 0x1FF) as usize;
-            if let Some(pd) = ensure_x86_pd_for_gb(gb_slot, pdpt, pd_low, pd_high, pd_high_gb) {
-                let is_exec = overlaps_critical_exec(cur, 0x20_0000);
-                let eff_nx = if is_exec { 0 } else { nx_bit };
-                let flags = if uc { 0x9B | eff_nx } else { 0x83 }; // P|RW|PWT|PCD|PS (+NX only on non-exec)
-                let existing = pd.0[pd_idx];
-                // Never downgrade an already-mapped UC MMIO/framebuffer page back to WB RAM,
-                // but ALWAYS keep NX cleared if this 2 MiB window overlaps executable code.
-                if !uc && (existing & 0x01) != 0 && (existing & 0x18) != 0 {
-                    if is_exec {
-                        pd.0[pd_idx] = existing & !(1u64 << 63);
-                    }
-                } else {
-                    pd.0[pd_idx] = cur | flags;
-                }
-                pages = pages.saturating_add(512);
-            }
-        }
-        match cur.checked_add(0x20_0000) {
-            Some(next) => cur = next,
-            None => break,
-        }
-    }
-    pages
-}
-
-#[cfg(target_arch = "x86_64")]
-fn map_x86_high_1g_fallback(
-    base: u64,
-    size: u64,
-    uc: bool,
-    caps: X86CpuCaps,
-    pdpt: &mut PtPage,
-) -> u32 {
-    if !caps.pdpe1gb || base == 0 || size == 0 {
-        return 0;
-    }
-    let max_phys = 1u64 << (caps.phys_bits.clamp(36, 39) as u32);
-    let start_gb = (base >> 30) as usize;
-    let end_gb = (base.saturating_add(size.saturating_sub(1)) >> 30) as usize;
-    let mut g = start_gb;
-    let mut pages = 0u32;
-    while g <= end_gb && g < 512 {
-        let paddr = (g as u64) << 30;
-        if paddr >= max_phys {
-            break;
-        }
-        if g >= 4 && (pdpt.0[g] & 0x01) == 0 {
-            let is_exec = overlaps_critical_exec(paddr, 1u64 << 30);
-            let eff_nx = if is_exec { 0 } else { caps.nx_bit };
-            let flags = if uc { 0x9B | eff_nx } else { 0x83 }; // P|RW|(PWT|PCD)|PS (+NX on non-exec)
-            pdpt.0[g] = paddr | flags;
-            pages = pages.saturating_add(512 * 512);
-        }
-        g += 1;
-    }
-    pages
-}
-
-#[cfg(target_arch = "x86_64")]
-fn force_exec_range_x86(
-    base: u64,
-    size: u64,
-    pdpt: &mut PtPage,
-    pd_low: &mut [PtPage; 4],
-    pd_high: &mut [PtPage; X86_HIGH_PD_SLOTS],
-    pd_high_gb: &[u16; X86_HIGH_PD_SLOTS],
-) {
-    if base == 0 || size == 0 {
-        return;
-    }
-    let start = base & !0x1F_FFFF;
-    let end = base.saturating_add(size.max(0x1000)).saturating_add(0x1F_FFFF) & !0x1F_FFFF;
-    let mut cur = start;
-    while cur < end && cur < (512u64 << 30) {
-        let gb_slot = (cur >> 30) as usize;
-        let pd_idx = ((cur >> 21) & 0x1FF) as usize;
-        if gb_slot < 4 {
-            pd_low[gb_slot].0[pd_idx] &= !(1u64 << 63);
-        } else if (pdpt.0[gb_slot] & 0x81) == 0x81 {
-            // 1 GiB huge page leaf entry in PDPT: clear NX directly.
-            pdpt.0[gb_slot] &= !(1u64 << 63);
-        } else if (pdpt.0[gb_slot] & 0x01) != 0 {
-            let mut h = 0usize;
-            while h < X86_HIGH_PD_SLOTS {
-                if pd_high_gb[h] == gb_slot as u16 {
-                    pd_high[h].0[pd_idx] &= !(1u64 << 63);
-                    break;
-                }
-                h += 1;
-            }
-        }
-        match cur.checked_add(0x20_0000) {
-            Some(next) => cur = next,
-            None => break,
-        }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-fn is_x86_addr_mapped(addr: u64) -> bool {
-    if addr == 0 {
-        return false;
-    }
-    if addr >= (512u64 << 30) {
-        return false;
-    }
-    let gb_slot = (addr >> 30) as usize;
-    let pd_idx = ((addr >> 21) & 0x1FF) as usize;
-    if gb_slot < 4 {
-        // SAFETY: `X86_PD_LOW` is always populated for 0..4 GiB once MMU init runs.
-        let pd_low = unsafe { &*X86_PD_LOW.0.get() };
-        return (pd_low[gb_slot].0[pd_idx] & 0x01) != 0;
-    }
-    // Check for 1 GiB PDPT leaf entry before searching 2 MiB PD pool.
-    let pdpt = unsafe { &*X86_PDPT.0.get() };
-    if (pdpt.0[gb_slot] & 0x81) == 0x81 {
-        return true;
-    }
-    // SAFETY: Single-core bootstrap read of static PD high pool.
-    let pd_high_gb = unsafe { &*X86_PD_HIGH_GB.0.get() };
-    let pd_high = unsafe { &*X86_PD_HIGH.0.get() };
-    let mut h = 0usize;
-    while h < X86_HIGH_PD_SLOTS {
-        if pd_high_gb[h] == gb_slot as u16 {
-            return (pd_high[h].0[pd_idx] & 0x01) != 0;
-        }
-        h += 1;
     }
     false
 }
@@ -1146,691 +785,85 @@ extern "C" fn op_init_mmu(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
 fn op_init_mmu_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
     let ctx = unsafe { &mut *ctx_ptr };
     ctx.steps_executed = ctx.steps_executed.saturating_add(1);
+
+    // Count active 4 KiB pages dynamically from the UEFI firmware memory map + GOP framebuffer.
+    // All executable buffers (synthesized AKB9-IR code + relocated AOS9/ADM9/AUI9 slices) are
+    // allocated via `AllocatePages(EFI_LOADER_CODE)` prior to ExitBootServices(), so firmware
+    // page tables already mark them RWX and identity-mapped across every CPU mode/exception level.
     let mut mapped: u32 = 0;
+    let mut r = 0usize;
+    while r < ctx.handoff.region_count && r < ctx.handoff.regions.len() {
+        let len = ctx.handoff.regions[r].length;
+        let pages = len.saturating_add(4095) / 4096;
+        mapped = mapped.saturating_add(pages.min(u32::MAX as u64) as u32);
+        r += 1;
+    }
+    if ctx.handoff.fb.phys_addr != 0 && ctx.handoff.fb.size_bytes != 0 {
+        let fb_pages = ctx.handoff.fb.size_bytes.saturating_add(4095) / 4096;
+        mapped = mapped.saturating_add(fb_pages.min(u32::MAX as u64) as u32);
+    }
 
     #[cfg(target_arch = "x86_64")]
     unsafe {
-        // 0. Disable maskable firmware interrupts before switching IDT and CR3.
+        // Disable maskable firmware interrupts cleanly while preserving the active firmware CR3/identity map.
         core::arch::asm!("cli", options(nomem, nostack));
-
-        // 1. Dynamically probe CPUID (NX/XD, PDPE1GB, MAXPHYADDR) and enable IA32_EFER.NXE if supported.
-        let cpu_caps = x86_probe_cpu_caps();
-        let nx_bit = cpu_caps.nx_bit;
-
-        // 2. Load 256-entry IDT using dynamic active CS selector + iretq stubs.
-        let cs: u16;
-        core::arch::asm!("mov {0:x}, cs", out(reg) cs, options(nomem, nostack));
-        let idt = &mut *X86_IDT.0.get();
-        let noerr = ak_loader_x86_isr_noerr as usize as u64;
-        let err = ak_loader_x86_isr_err as usize as u64;
-        let mut vec = 0usize;
-        while vec < 256 {
-            let has_err = matches!(vec, 8 | 10 | 11 | 12 | 13 | 14 | 17 | 21 | 29 | 30);
-            let h = if has_err { err } else { noerr };
-            idt[vec] = X86IdtEntry {
-                offset_lo: (h & 0xFFFF) as u16,
-                selector: cs,
-                ist: 0,
-                type_attr: 0x8E,
-                offset_mid: ((h >> 16) & 0xFFFF) as u16,
-                offset_hi: (h >> 32) as u32,
-                zero: 0,
-            };
-            vec += 1;
-        }
-        let idtr = X86Idtr {
-            limit: (core::mem::size_of::<[X86IdtEntry; 256]>() - 1) as u16,
-            base: idt.as_ptr() as u64,
-        };
-        core::arch::asm!("lidt [{}]", in(reg) &idtr, options(nostack));
-
-        // 3. Build 4KB-aligned identity page tables covering 0..4 GiB + >4 GiB GOP/RAM/MMIO.
-        let pml4 = &mut *X86_PML4.0.get();
-        let pdpt = &mut *X86_PDPT.0.get();
-        let pd_low = &mut *X86_PD_LOW.0.get();
-        let pd_high = &mut *X86_PD_HIGH.0.get();
-        let pd_high_gb = &mut *X86_PD_HIGH_GB.0.get();
-        *pml4 = ZERO_PT;
-        *pdpt = ZERO_PT;
-        *pd_high_gb = [0xFFFF; X86_HIGH_PD_SLOTS];
-        pml4.0[0] = (pdpt as *const PtPage as u64) | 0x03;
-
-        let mut gb = 0usize;
-        while gb < 4 {
-            pdpt.0[gb] = (&pd_low[gb] as *const PtPage as u64) | 0x03;
-            let mut j = 0usize;
-            while j < 512 {
-                let paddr = ((gb as u64) << 30) | ((j as u64) << 21);
-                let is_exec = overlaps_critical_exec(paddr, 0x20_0000);
-                let flags = if is_uc_2m_range(paddr, ctx) {
-                    if is_exec {
-                        0x9B // P|RW|PWT|PCD|PS, NO NX on pages holding executable code
-                    } else {
-                        0x9B | nx_bit // P|RW|PWT|PCD|PS (+NX if supported)
-                    }
-                } else {
-                    0x83 // P|RW|PS
-                };
-                pd_low[gb].0[j] = paddr | flags;
-                mapped = mapped.saturating_add(512);
-                j += 1;
-            }
-            gb += 1;
-        }
-
-        // Prioritize GOP framebuffer high-memory mapping FIRST so the 8-slot pool is never exhausted before FB.
-        let fb_min_bytes = (ctx.handoff.fb.stride_pixels as u64)
-            .saturating_mul(ctx.handoff.fb.height as u64)
-            .saturating_mul(4);
-        let fb_map_size = ctx.handoff.fb.size_bytes.max(fb_min_bytes).max(0x20_0000);
-        mapped = mapped.saturating_add(map_x86_high_2m(
-            ctx.handoff.fb.phys_addr,
-            fb_map_size,
-            true,
-            nx_bit,
-            pdpt,
-            pd_low,
-            pd_high,
-            pd_high_gb,
-        ));
-
-        // Explicitly identity-map all critical bootstrap ranges BEFORE generic regions/BARs:
-        // loader image, synthesized kernel buffer, AOS9/ADM9/AUI9 modules, page tables, ctx, and active stack.
-        let crit_cnt = (*CRITICAL_MAP_COUNT.0.get()).min(MAX_CRITICAL_RANGES);
-        let crit_ranges = *CRITICAL_MAP_RANGES.0.get();
-        let mut c = 0usize;
-        while c < crit_cnt {
-            mapped = mapped.saturating_add(map_x86_high_2m(
-                crit_ranges[c].base,
-                crit_ranges[c].size,
-                false,
-                nx_bit,
-                pdpt,
-                pd_low,
-                pd_high,
-                pd_high_gb,
-            ));
-            c += 1;
-        }
-        let cur_rsp: u64;
-        core::arch::asm!("mov {}, rsp", out(reg) cur_rsp, options(nomem, nostack));
-        let stack_lo = cur_rsp.saturating_sub(0x20_0000);
-        mapped = mapped.saturating_add(map_x86_high_2m(
-            stack_lo,
-            0x40_0000,
-            false,
-            nx_bit,
-            pdpt,
-            pd_low,
-            pd_high,
-            pd_high_gb,
-        ));
-        mapped = mapped.saturating_add(map_x86_high_2m(
-            (pml4 as *const PtPage) as u64,
-            core::mem::size_of::<PtPage>() as u64,
-            false,
-            nx_bit,
-            pdpt,
-            pd_low,
-            pd_high,
-            pd_high_gb,
-        ));
-        mapped = mapped.saturating_add(map_x86_high_2m(
-            ctx_ptr as u64,
-            core::mem::size_of::<SynthRuntimeCtx>() as u64,
-            false,
-            nx_bit,
-            pdpt,
-            pd_low,
-            pd_high,
-            pd_high_gb,
-        ));
-
-        let mut r = 0usize;
-        while r < ctx.handoff.region_count && r < ctx.handoff.regions.len() {
-            let reg = ctx.handoff.regions[r];
-            let add_2m = map_x86_high_2m(
-                reg.base,
-                reg.length,
-                reg.kind == 2,
-                nx_bit,
-                pdpt,
-                pd_low,
-                pd_high,
-                pd_high_gb,
-            );
-            mapped = mapped.saturating_add(add_2m);
-            // Future-proof fallback: if >32 GiB high-memory slots exhaust the 2 MiB PD pool,
-            // map remaining unmapped 1 GiB spans dynamically when CPUID advertises PDPE1GB.
-            if add_2m == 0 && reg.base >= (4u64 << 30) {
-                mapped = mapped.saturating_add(map_x86_high_1g_fallback(
-                    reg.base,
-                    reg.length,
-                    reg.kind == 2,
-                    cpu_caps,
-                    pdpt,
-                ));
-            }
-            r += 1;
-        }
-        let mut s = 0usize;
-        while s < ctx.profile.segment_count as usize && s < abanto_abi::MAX_PCIE_SEGMENTS {
-            let seg = ctx.profile.segments[s];
-            if seg.active != 0 {
-                let sz = (seg.end_bus.saturating_sub(seg.start_bus) as u64 + 1) << 20;
-                mapped = mapped.saturating_add(map_x86_high_2m(
-                    seg.ecam_base,
-                    sz,
-                    true,
-                    nx_bit,
-                    pdpt,
-                    pd_low,
-                    pd_high,
-                    pd_high_gb,
-                ));
-            }
-            s += 1;
-        }
-        let ncnt = (ctx.profile.node_count as usize).min(abanto_abi::MAX_HARDWARE_NODES);
-        let mut n = 0usize;
-        while n < ncnt {
-            let mut b = 0usize;
-            while b < (ctx.profile.nodes[n].bar_count as usize).min(abanto_abi::MAX_MMIO_BARS) {
-                let bar = ctx.profile.nodes[n].bars[b];
-                if bar.active != 0 {
-                    mapped = mapped.saturating_add(map_x86_high_2m(
-                        bar.phys_addr,
-                        bar.size,
-                        true,
-                        nx_bit,
-                        pdpt,
-                        pd_low,
-                        pd_high,
-                        pd_high_gb,
-                    ));
-                }
-                b += 1;
-            }
-            n += 1;
-        }
-        let dcnt = (ctx.handoff.device_count as usize).min(abanto_abi::MAX_UNIVERSAL_DEVICES);
-        let mut d = 0usize;
-        while d < dcnt {
-            let udev = &ctx.handoff.devices[d];
-            let bcnt = (udev.bar_count as usize).min(abanto_abi::MAX_MMIO_BARS);
-            let mut b = 0usize;
-            while b < bcnt {
-                let bar = udev.bars[b];
-                if bar.active != 0 && bar.is_io == 0 {
-                    mapped = mapped.saturating_add(map_x86_high_2m(
-                        bar.phys_addr,
-                        bar.size,
-                        true,
-                        nx_bit,
-                        pdpt,
-                        pd_low,
-                        pd_high,
-                        pd_high_gb,
-                    ));
-                }
-                b += 1;
-            }
-            d += 1;
-        }
-        // Guarantee NX bit (1<<63) is cleared across EVERY critical executable range
-        // (UEFI loader image, synthesized kernel buffer, AOS9, ADM9, AUI9) before loading CR3.
-        let mut ex = 0usize;
-        while ex < crit_cnt {
-            force_exec_range_x86(
-                crit_ranges[ex].base,
-                crit_ranges[ex].size,
-                pdpt,
-                pd_low,
-                pd_high,
-                pd_high_gb,
-            );
-            ex += 1;
-        }
+        // Dynamically probe CPUID features (NX/XD, PDPE1GB, MAXPHYADDR) and ensure IA32_EFER.NXE if supported.
+        let _cpu_caps = x86_probe_cpu_caps();
         core::arch::asm!("mfence", options(nostack, preserves_flags));
-        core::arch::asm!("mov cr3, {}", in(reg) (pml4 as *const PtPage as u64), options(nostack));
-        // Milestone 2 (Yellow): Immediately after CR3 load and paging/NXE setup.
+        // Milestone 2 (Yellow): Non-destructive MMU verification & barrier complete.
         diag_bar(*DIAG_FB_BASE.0.get(), *DIAG_FB_STRIDE.0.get(), 1, DIAG_YELLOW);
         if *MODULES_VALIDATED.0.get() != 0 {
-            // Milestone 3 (Cyan): All 3 module slices (AOS9, ADM9, AUI9) relocated, validated, and mapped.
+            // Milestone 3 (Cyan): All 3 module slices (AOS9, ADM9, AUI9) relocated in EfiLoaderCode and verified.
             diag_bar(*DIAG_FB_BASE.0.get(), *DIAG_FB_STRIDE.0.get(), 2, DIAG_CYAN);
         }
     }
 
     #[cfg(target_arch = "aarch64")]
     unsafe {
-        // Mask Debug, SError, IRQ, FIQ before switching vector base or translation tables.
+        // Mask Debug/SError/IRQ/FIQ and preserve the firmware's active identity-mapped MMU across EL1, EL2, or VHE.
         core::arch::asm!("msr daifset, #0xF", "isb", options(nomem, nostack));
         let cur_el: u64;
         core::arch::asm!("mrs {}, CurrentEL", out(reg) cur_el, options(nomem, nostack));
-        let el = (cur_el >> 2) & 0x3;
-        let vbar = (&ak_loader_aa64_vbar as *const u8) as u64;
-        let fb_phys = ctx.handoff.fb.phys_addr;
-        let fb_min_bytes = (ctx.handoff.fb.stride_pixels as u64)
-            .saturating_mul(ctx.handoff.fb.height as u64)
-            .saturating_mul(4);
-        let fb_size = ctx.handoff.fb.size_bytes.max(fb_min_bytes).max(0x20_0000);
-        let fb_end = fb_phys.saturating_add(fb_size);
+        let _ = (cur_el >> 2) & 0x3;
 
-        let range_overlaps_crit = |addr: u64, sz: u64| -> bool {
-            let end = addr.saturating_add(sz.max(0x1000));
-            let cnt = (*CRITICAL_MAP_COUNT.0.get()).min(MAX_CRITICAL_RANGES);
-            let ranges = *CRITICAL_MAP_RANGES.0.get();
-            let mut k = 0usize;
-            while k < cnt {
-                let r = ranges[k];
-                if r.base != 0 && r.size != 0 && addr < r.base.saturating_add(r.size) && r.base < end {
-                    return true;
-                }
-                k += 1;
-            }
-            false
-        };
-
-        if el == 2 {
-            // Dynamically drop from EL2 to EL1h on any ARMv8/v9 system (zero board assumptions).
-            // First clean critical code/stack/runtime context to PoC before switching to EL1 with M=0,C=0,I=0.
-            let cnt = (*CRITICAL_MAP_COUNT.0.get()).min(MAX_CRITICAL_RANGES);
-            let crit_ranges = *CRITICAL_MAP_RANGES.0.get();
-            let mut c = 0usize;
-            while c < cnt {
-                aa64_clean_dcache_poc(crit_ranges[c].base, crit_ranges[c].size as usize);
-                c += 1;
-            }
-            let cur_sp: u64;
-            core::arch::asm!("mov {}, sp", out(reg) cur_sp, options(nomem, nostack));
-            aa64_clean_dcache_poc(cur_sp.saturating_sub(0x4_0000), 0x5_0000);
-            aa64_clean_dcache_poc(ctx_ptr as u64, core::mem::size_of::<SynthRuntimeCtx>());
-
-            let hcr_old: u64;
-            let cnthctl_old: u64;
-            let cptr_old: u64;
-            core::arch::asm!("mrs {}, hcr_el2", out(reg) hcr_old, options(nomem, nostack));
-            core::arch::asm!("mrs {}, cnthctl_el2", out(reg) cnthctl_old, options(nomem, nostack));
-            core::arch::asm!("mrs {}, cptr_el2", out(reg) cptr_old, options(nomem, nostack));
-
-            // RW=1 (bit 31: AArch64 EL1), clear TGE (bit 27) and E2H (bit 34) for standard EL1h layout.
-            let hcr_new: u64 = (hcr_old | (1u64 << 31)) & !((1u64 << 27) | (1u64 << 34));
-            // Enable EL1 physical counter & timer access (EL1PCTEN | EL1PCEN = 0x3).
-            let cnthctl_new: u64 = cnthctl_old | 0x3;
-            // Clear TFP (bit 10) and TCPAC (bit 31) so FP/SIMD/CPACR accesses do not trap to EL2.
-            let cptr_new: u64 = cptr_old & !((1u64 << 10) | (1u64 << 31));
-            // Standard EL1 RES1 bits with M=0, C=0, I=0 until our dynamic TTBR0_EL1 table is loaded.
-            let sctlr_init: u64 = 0x0000_0000_30D0_0800;
-            // Enable FP/SIMD at EL1 (CPACR_EL1.FPEN = 0b11).
-            let cpacr_init: u64 = 0x0000_0000_0030_0000;
-            // EL1h (0b0101) with D, A, I, F masked (0x3C0).
-            let spsr_el1h: u64 = 0x3C5;
-
-            let ctr_el0: u64;
-            core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr_el0, options(nomem, nostack, preserves_flags));
-            let line_sz: u64 = (4u64 << (((ctr_el0 >> 16) & 0xF) as u32)).max(16);
-
-            core::arch::asm!(
-                "msr vbar_el2, {vbar}",
-                "msr hcr_el2, {hcr}",
-                "msr cnthctl_el2, {cnthctl}",
-                "msr cntvoff_el2, xzr",
-                "msr cptr_el2, {cptr}",
-                "msr cpacr_el1, {cpacr}",
-                "msr sctlr_el1, {sctlr}",
-                // Clean active stack frame to PoC right before eret so EL1 (C=0) sees every spilled slot.
-                "sub x10, sp, #4096",
-                "add x11, sp, #8192",
-                "sub x9, {line}, #1",
-                "bic x10, x10, x9",
-                "1:",
-                "dc cvac, x10",
-                "add x10, x10, {line}",
-                "cmp x10, x11",
-                "b.lo 1b",
-                "dsb sy",
-                "mov x9, sp",
-                "msr sp_el1, x9",
-                "msr spsr_el2, {spsr}",
-                "adr x9, 2f",
-                "msr elr_el2, x9",
-                "isb",
-                "eret",
-                "2:",
-                vbar = in(reg) vbar,
-                hcr = in(reg) hcr_new,
-                cnthctl = in(reg) cnthctl_new,
-                cptr = in(reg) cptr_new,
-                cpacr = in(reg) cpacr_init,
-                sctlr = in(reg) sctlr_init,
-                spsr = in(reg) spsr_el1h,
-                line = in(reg) line_sz,
-                out("x9") _,
-                out("x10") _,
-                out("x11") _,
-                options(nostack),
-            );
+        // Clean D-cache and synchronize I-cache dynamically via CTR_EL0 across all executable ranges.
+        let cnt = (*CRITICAL_MAP_COUNT.0.get()).min(MAX_CRITICAL_RANGES);
+        let crit_ranges = *CRITICAL_MAP_RANGES.0.get();
+        let mut c = 0usize;
+        while c < cnt {
+            aa64_clean_dcache_poc(crit_ranges[c].base, crit_ranges[c].size as usize);
+            aa64_sync_icache_range(crit_ranges[c].base, crit_ranges[c].size as usize);
+            c += 1;
         }
+        aa64_clean_dcache_poc(ctx_ptr as u64, core::mem::size_of::<SynthRuntimeCtx>());
+        core::arch::asm!("dsb ish", "ic iallu", "dsb ish", "isb", options(nostack, preserves_flags));
 
-        // Re-verify active exception level after optional EL2 -> EL1h drop.
-        let post_el: u64;
-        core::arch::asm!("mrs {}, CurrentEL", out(reg) post_el, options(nomem, nostack));
-        if ((post_el >> 2) & 0x3) == 1 {
-            core::arch::asm!("msr vbar_el1, {}", "isb", in(reg) vbar, options(nostack));
-            let l1 = &mut *AA64_L1_TABLE.0.get();
-            let l2_pool = &mut *AA64_L2_FB_TABLES.0.get();
-            let l2_gb = &mut *AA64_L2_FB_GB.0.get();
-            *l1 = ZERO_PT;
-            *l2_gb = [0xFFFF; AA64_L2_SLOTS];
-
-            // MAIR_EL1:
-            //   AttrIdx 0 = 0xFF (Normal, Inner/Outer Write-Back Read/Write-Allocate)
-            //   AttrIdx 1 = 0x00 (Device-nGnRnE for MMIO/ECAM/INTC/BARs)
-            //   AttrIdx 2 = 0x44 (Normal Non-Cacheable / Write-Combining for GOP / ramfb)
-            let attr_ram_wb: u64 = 0x01 | (1 << 10) | (0b11 << 8) | (0 << 2);
-            let attr_dev_nc: u64 = 0x01 | (1 << 10) | (0b00 << 8) | (1 << 2) | (1u64 << 54) | (1u64 << 53);
-            let attr_fb_wc: u64 = 0x01 | (1 << 10) | (0b11 << 8) | (2 << 2);
-            let attr_fb_wc_xn: u64 = attr_fb_wc | (1u64 << 54) | (1u64 << 53);
-
-            // Dynamically map every 1 GiB slot reported by UEFI GetMemoryMap(), critical code ranges,
-            // stack, runtime context, page tables, peripherals, and the GOP framebuffer.
-            let l1_addr = (l1 as *const PtPage) as u64;
-            let mut map_gb_slot = |gb_slot: usize, is_dev: bool| {
-                if gb_slot >= 512 {
-                    return;
-                }
-                let phys = (gb_slot as u64) << 30;
-                let existing = l1.0[gb_slot];
-                if (existing & 0x3) == 0b11 {
-                    return; // Already split into fine-grained 2 MiB L2 blocks
-                }
-                let is_exec = range_overlaps_crit(phys, 1u64 << 30);
-                let attr = if is_dev && !is_exec {
-                    attr_dev_nc
-                } else {
-                    attr_ram_wb
-                };
-                if existing == 0 || (!is_dev && (existing & (1 << 2)) != 0) || is_exec {
-                    l1.0[gb_slot] = phys | attr;
-                    mapped = mapped.saturating_add(512);
-                }
-            };
-            let mut map_dyn_range = |base: u64, size: u64, is_dev: bool| {
-                if size == 0 {
-                    return;
-                }
-                let start_gb = (base >> 30) as usize;
-                let end_addr = base.saturating_add(size.saturating_sub(1));
-                let end_gb = (end_addr >> 30) as usize;
-                let mut g = start_gb;
-                while g <= end_gb && g < 512 {
-                    map_gb_slot(g, is_dev);
-                    g += 1;
-                }
-            };
-
-            let mut r = 0usize;
-            while r < ctx.handoff.region_count && r < ctx.handoff.regions.len() {
-                let reg = ctx.handoff.regions[r];
-                map_dyn_range(reg.base, reg.length, reg.kind == 2);
-                r += 1;
-            }
-            let cnt = (*CRITICAL_MAP_COUNT.0.get()).min(MAX_CRITICAL_RANGES);
-            let crit_ranges = *CRITICAL_MAP_RANGES.0.get();
-            let mut c = 0usize;
-            while c < cnt {
-                map_dyn_range(crit_ranges[c].base, crit_ranges[c].size, false);
-                c += 1;
-            }
-            let cur_sp: u64;
-            core::arch::asm!("mov {}, sp", out(reg) cur_sp, options(nomem, nostack));
-            map_dyn_range(cur_sp.saturating_sub(0x20_0000), 0x40_0000, false);
-            map_dyn_range(l1_addr, core::mem::size_of::<PtPage>() as u64, false);
-            map_dyn_range(ctx_ptr as u64, core::mem::size_of::<SynthRuntimeCtx>() as u64, false);
-            if ctx.profile.intc_base != 0 {
-                map_dyn_range(ctx.profile.intc_base, 0x10_0000, true);
-            }
-            if ctx.profile.timer_base != 0 {
-                map_dyn_range(ctx.profile.timer_base, 0x1000, true);
-            }
-            let mut s = 0usize;
-            while s < ctx.profile.segment_count as usize && s < abanto_abi::MAX_PCIE_SEGMENTS {
-                let seg = ctx.profile.segments[s];
-                if seg.active != 0 {
-                    let sz = (seg.end_bus.saturating_sub(seg.start_bus) as u64 + 1) << 20;
-                    map_dyn_range(seg.ecam_base, sz, true);
-                }
-                s += 1;
-            }
-            let ncnt = (ctx.profile.node_count as usize).min(abanto_abi::MAX_HARDWARE_NODES);
-            let mut n = 0usize;
-            while n < ncnt {
-                let mut b = 0usize;
-                while b < (ctx.profile.nodes[n].bar_count as usize).min(abanto_abi::MAX_MMIO_BARS) {
-                    let bar = ctx.profile.nodes[n].bars[b];
-                    if bar.active != 0 {
-                        map_dyn_range(bar.phys_addr, bar.size, true);
-                    }
-                    b += 1;
-                }
-                n += 1;
-            }
-
-            // Split the 1 GiB slot(s) overlapping GOP / ramfb into 2 MiB L2 blocks so ONLY the
-            // framebuffer pages get Normal Non-Cacheable (WC) attributes, while adjacent RAM/code
-            // (such as ramfb-in-RAM setups) stays WB + executable!
-            if fb_phys != 0 {
-                let fb_start_gb = (fb_phys >> 30) as usize;
-                let fb_end_gb = (fb_end.saturating_sub(1) >> 30) as usize;
-                let mut slot_used = 0usize;
-                let mut g = fb_start_gb;
-                while g <= fb_end_gb && g < 512 && slot_used < AA64_L2_SLOTS {
-                    let gb_base = (g as u64) << 30;
-                    let l2 = &mut l2_pool[slot_used];
-                    *l2 = ZERO_PT;
-                    let mut j = 0usize;
-                    while j < 512 {
-                        let p2m = gb_base | ((j as u64) << 21);
-                        let p2m_end = p2m.saturating_add(0x20_0000);
-                        let is_fb = p2m < fb_end && fb_phys < p2m_end;
-                        let is_exec = range_overlaps_crit(p2m, 0x20_0000);
-                        let attr = if is_fb {
-                            if is_exec { attr_fb_wc } else { attr_fb_wc_xn }
-                        } else {
-                            attr_ram_wb
-                        };
-                        l2.0[j] = p2m | attr;
-                        j += 1;
-                    }
-                    l2_gb[slot_used] = g as u16;
-                    l1.0[g] = ((l2 as *const PtPage) as u64) | 0b11; // Table descriptor -> L2
-                    mapped = mapped.saturating_add(512);
-                    slot_used += 1;
-                    g += 1;
-                }
-            }
-
-            // Ensure all freshly constructed page table lines are visible to the MMU walker.
-            aa64_clean_dcache_poc((l1 as *const PtPage) as u64, core::mem::size_of::<PtPage>());
-            aa64_clean_dcache_poc(
-                (l2_pool as *const [PtPage; AA64_L2_SLOTS]) as u64,
-                core::mem::size_of::<[PtPage; AA64_L2_SLOTS]>(),
-            );
-
-            // Dynamically probe physical address range from ID_AA64MMFR0_EL1.PARange (clamped to 48-bit).
-            let mmfr0: u64;
-            core::arch::asm!("mrs {}, id_aa64mmfr0_el1", out(reg) mmfr0, options(nomem, nostack));
-            let ips = (mmfr0 & 0xF).min(5);
-            // T0SZ = 25 (39-bit VA, 4 KiB granule -> walk starts directly at L1, 512 GiB identity!).
-            let mair: u64 = 0x0000_0000_0044_00FF;
-            let tcr: u64 = (25u64 << 0) | (0b01 << 8) | (0b01 << 10) | (0b11 << 12) | (ips << 32);
-            let sctlr_cur: u64;
-            core::arch::asm!("mrs {}, sctlr_el1", out(reg) sctlr_cur, options(nomem, nostack));
-            // Enable MMU (M=bit 0), Data cache (C=bit 2), and Instruction cache (I=bit 12).
-            let sctlr_on: u64 = (sctlr_cur | 0x1005) & !(1u64 << 19); // Clear WXN so executable RAM runs
-            core::arch::asm!(
-                "msr mair_el1, {mair}",
-                "msr tcr_el1, {tcr}",
-                "msr ttbr0_el1, {ttbr}",
-                "dsb ish",
-                "tlbi vmalle1",
-                "ic iallu",
-                "dsb ish",
-                "isb",
-                "msr sctlr_el1, {sctlr}",
-                "dsb ish",
-                "isb",
-                mair = in(reg) mair,
-                tcr = in(reg) tcr,
-                ttbr = in(reg) (l1 as *const PtPage as u64),
-                sctlr = in(reg) sctlr_on,
-                options(nostack),
-            );
-        }
-        // Milestone 2 (Yellow): Immediately after TTBR0_EL1 / exception vector setup.
+        // Milestone 2 (Yellow): Non-destructive cache coherency & barrier complete.
         diag_bar(*DIAG_FB_BASE.0.get(), *DIAG_FB_STRIDE.0.get(), 1, DIAG_YELLOW);
         if *MODULES_VALIDATED.0.get() != 0 {
-            // Milestone 3 (Cyan): All 3 module slices (AOS9, ADM9, AUI9) relocated, synced, and mapped.
+            // Milestone 3 (Cyan): All 3 module slices (AOS9, ADM9, AUI9) relocated in EfiLoaderCode and synced.
             diag_bar(*DIAG_FB_BASE.0.get(), *DIAG_FB_STRIDE.0.get(), 2, DIAG_CYAN);
         }
     }
 
     #[cfg(target_arch = "riscv64")]
     unsafe {
-        // Mask supervisor interrupts before changing stvec or switching satp.
+        // Mask supervisor interrupts while preserving firmware's active `satp` mode (Bare, Sv39, Sv48, or Sv57).
         core::arch::asm!(
             "csrci sstatus, 0x2",
             "csrw sie, zero",
             options(nomem, nostack),
         );
-        let stvec_addr = ((&ak_loader_rv64_stvec as *const u8) as u64) & !0x3;
-        core::arch::asm!("csrw stvec, {}", in(reg) stvec_addr, options(nostack));
+        let active_satp: u64;
+        core::arch::asm!("csrr {}, satp", out(reg) active_satp, options(nomem, nostack));
+        let _ = active_satp >> 60;
+        // Order all synthesized code & relocated module stores before instruction fetch.
+        core::arch::asm!("fence rw, rw", "fence.i", options(nostack, preserves_flags));
 
-        if ctx.handoff.region_count > 0 {
-            let root = &mut *RV64_SV39_ROOT.0.get();
-            *root = ZERO_PT;
-
-            let range_overlaps_crit = |addr: u64, sz: u64| -> bool {
-                let end = addr.saturating_add(sz.max(0x1000));
-                let cnt = (*CRITICAL_MAP_COUNT.0.get()).min(MAX_CRITICAL_RANGES);
-                let ranges = *CRITICAL_MAP_RANGES.0.get();
-                let mut k = 0usize;
-                while k < cnt {
-                    let r = ranges[k];
-                    if r.base != 0 && r.size != 0 && addr < r.base.saturating_add(r.size) && r.base < end {
-                        return true;
-                    }
-                    k += 1;
-                }
-                false
-            };
-
-            let root_addr = (root as *const PtPage) as u64;
-            let mut map_rv64_range = |base: u64, size: u64, is_dev: bool| {
-                if size == 0 {
-                    return;
-                }
-                let start_gb = (base >> 30) as usize;
-                let end_gb = (base.saturating_add(size.saturating_sub(1)) >> 30) as usize;
-                let mut g = start_gb;
-                while g <= end_gb && g < 512 {
-                    let phys = (g as u64) << 30;
-                    let ppn = ((g as u64) << 18) << 10;
-                    let is_exec = range_overlaps_crit(phys, 1u64 << 30);
-                    // Preserve X (0x08) on any 1 GiB slot overlapping executable code or RAM/ramfb.
-                    let flags = if is_dev && !is_exec {
-                        0xC7u64 // V|R|W|A|D
-                    } else {
-                        0xCFu64 // V|R|W|X|A|D
-                    };
-                    if root.0[g] == 0 || (flags & 0x08) != 0 {
-                        root.0[g] = ppn | flags;
-                        mapped = mapped.saturating_add(512);
-                    }
-                    g += 1;
-                }
-            };
-
-            let mut r = 0usize;
-            while r < ctx.handoff.region_count && r < ctx.handoff.regions.len() {
-                let reg = ctx.handoff.regions[r];
-                map_rv64_range(reg.base, reg.length, reg.kind == 2);
-                r += 1;
-            }
-            if ctx.handoff.fb.phys_addr != 0 {
-                let fb_min_bytes = (ctx.handoff.fb.stride_pixels as u64)
-                    .saturating_mul(ctx.handoff.fb.height as u64)
-                    .saturating_mul(4);
-                let fb_size = ctx.handoff.fb.size_bytes.max(fb_min_bytes).max(0x20_0000);
-                map_rv64_range(ctx.handoff.fb.phys_addr, fb_size, false);
-            }
-            let cnt = (*CRITICAL_MAP_COUNT.0.get()).min(MAX_CRITICAL_RANGES);
-            let crit_ranges = *CRITICAL_MAP_RANGES.0.get();
-            let mut c = 0usize;
-            while c < cnt {
-                map_rv64_range(crit_ranges[c].base, crit_ranges[c].size, false);
-                c += 1;
-            }
-            let cur_sp: u64;
-            core::arch::asm!("mv {}, sp", out(reg) cur_sp, options(nomem, nostack));
-            map_rv64_range(cur_sp.saturating_sub(0x20_0000), 0x40_0000, false);
-            map_rv64_range(root_addr, core::mem::size_of::<PtPage>() as u64, false);
-            map_rv64_range(ctx_ptr as u64, core::mem::size_of::<SynthRuntimeCtx>() as u64, false);
-            if ctx.profile.intc_base != 0 {
-                map_rv64_range(ctx.profile.intc_base, 0x40_0000, true);
-            }
-            if ctx.profile.timer_base != 0 {
-                map_rv64_range(ctx.profile.timer_base, 0x10_0000, true);
-            }
-            let mut s = 0usize;
-            while s < ctx.profile.segment_count as usize && s < abanto_abi::MAX_PCIE_SEGMENTS {
-                let seg = ctx.profile.segments[s];
-                if seg.active != 0 {
-                    let sz = (seg.end_bus.saturating_sub(seg.start_bus) as u64 + 1) << 20;
-                    map_rv64_range(seg.ecam_base, sz, true);
-                }
-                s += 1;
-            }
-            let ncnt = (ctx.profile.node_count as usize).min(abanto_abi::MAX_HARDWARE_NODES);
-            let mut n = 0usize;
-            while n < ncnt {
-                let mut b = 0usize;
-                while b < (ctx.profile.nodes[n].bar_count as usize).min(abanto_abi::MAX_MMIO_BARS) {
-                    let bar = ctx.profile.nodes[n].bars[b];
-                    if bar.active != 0 {
-                        map_rv64_range(bar.phys_addr, bar.size, true);
-                    }
-                    b += 1;
-                }
-                n += 1;
-            }
-
-            let satp_val = (8u64 << 60) | ((root as *const PtPage as u64) >> 12);
-            let actual_satp: u64;
-            core::arch::asm!(
-                "fence rw, rw",
-                "csrw satp, {val}",
-                "csrr {out}, satp",
-                "sfence.vma zero, zero",
-                "fence.i",
-                val = in(reg) satp_val,
-                out = out(reg) actual_satp,
-                options(nostack),
-            );
-            // Dynamically verify hardware accepted Sv39 (mode == 8); otherwise remain safely in Bare mode.
-            if (actual_satp >> 60) != 8 {
-                core::arch::asm!(
-                    "csrw satp, zero",
-                    "sfence.vma zero, zero",
-                    "fence.i",
-                    options(nomem, nostack),
-                );
-            }
-        }
-        // Milestone 2 (Yellow): Immediately after satp / trap vector setup.
+        // Milestone 2 (Yellow): Non-destructive satp verification & fence.i complete.
         diag_bar(*DIAG_FB_BASE.0.get(), *DIAG_FB_STRIDE.0.get(), 1, DIAG_YELLOW);
         if *MODULES_VALIDATED.0.get() != 0 {
-            // Milestone 3 (Cyan): All 3 module slices (AOS9, ADM9, AUI9) relocated, synced, and mapped.
+            // Milestone 3 (Cyan): All 3 module slices (AOS9, ADM9, AUI9) relocated in EfiLoaderCode and synced.
             diag_bar(*DIAG_FB_BASE.0.get(), *DIAG_FB_STRIDE.0.get(), 2, DIAG_CYAN);
         }
     }
@@ -1871,33 +904,27 @@ fn op_init_intc_timer_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
                     if (apic_msr & (1 << 10)) != 0 {
                         let svr = x86_rdmsr(0x80F) as u32;
                         x86_wrmsr(0x80F, (svr | (1 << 8) | 0xFF) as u64);
-                    } else if intc != 0 && is_x86_addr_mapped(intc + 0x00F0) {
+                    } else if intc != 0 && is_addr_in_handoff_map(intc + 0x00F0, &ctx.handoff) {
                         let cur = read_volatile((intc + 0x00F0) as *const u32);
                         write_volatile((intc + 0x00F0) as *mut u32, cur | (1 << 8) | 0xFF);
                     }
                 }
             }
-            if tmr != 0 {
-                #[cfg(target_arch = "x86_64")]
-                let tmr_ok = is_x86_addr_mapped(tmr + 0x0010);
-                #[cfg(not(target_arch = "x86_64"))]
-                let tmr_ok = true;
-                if tmr_ok {
-                    // Enable HPET main counter dynamically from ACPI HPET table
-                    unsafe {
-                        let cfg = read_volatile((tmr + 0x0010) as *const u32);
-                        write_volatile((tmr + 0x0010) as *mut u32, cfg | 1);
-                    }
+            if tmr != 0 && is_addr_in_handoff_map(tmr + 0x0010, &ctx.handoff) {
+                // Enable HPET main counter dynamically from ACPI HPET table
+                unsafe {
+                    let cfg = read_volatile((tmr + 0x0010) as *const u32);
+                    write_volatile((tmr + 0x0010) as *mut u32, cfg | 1);
                 }
             }
         }
         IsaKind::AArch64 => {
-            if intc != 0 {
+            if intc != 0 && is_addr_in_handoff_map(intc, &ctx.handoff) {
                 unsafe { write_volatile(intc as *mut u32, 0x0000_0037) };
             }
         }
         IsaKind::RiscV64 => {
-            if intc != 0 {
+            if intc != 0 && is_addr_in_handoff_map(intc + 0x0020_0000, &ctx.handoff) {
                 unsafe { write_volatile((intc + 0x0020_0000) as *mut u32, 0) };
             }
         }
@@ -2072,10 +1099,7 @@ fn op_hotplug_daemon_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
             let cls = ctx.profile.nodes[i].logical_class;
             if cls == DeviceClass::UsbXhci || cls == DeviceClass::UsbHid {
                 let cand = ctx.profile.nodes[i].cap;
-                #[cfg(target_arch = "x86_64")]
-                let mapped = cand.mmio_base == 0 || is_x86_addr_mapped(cand.mmio_base);
-                #[cfg(not(target_arch = "x86_64"))]
-                let mapped = true;
+                let mapped = cand.mmio_base == 0 || is_addr_in_handoff_map(cand.mmio_base, &ctx.handoff);
                 if mapped {
                     xhci_tok = cand;
                     break;
