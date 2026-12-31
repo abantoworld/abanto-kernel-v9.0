@@ -2644,10 +2644,7 @@ bench = false
 """
 )
 
-reg(
-    "crates/abanto-loader/src/main.rs",
-    r"""
-#![no_std]
+reg("crates/abanto-loader/src/main.rs", r"""#![no_std]
 #![no_main]
 #![deny(unsafe_op_in_unsafe_fn)]
 #![allow(private_interfaces)]
@@ -2856,6 +2853,13 @@ struct EfiLoadedImage {
     parent_handle: Handle,
     system_table: *mut EfiSystemTable,
     device_handle: Handle,
+    file_path: *mut c_void,
+    reserved: *mut c_void,
+    load_options_size: u32,
+    _pad2: u32,
+    load_options: *mut c_void,
+    image_base: *mut c_void,
+    image_size: u64,
 }
 
 #[repr(C)]
@@ -3007,6 +3011,82 @@ static NATIVE_CACHE_HDR: StaticCell<NativeCacheHeader> = StaticCell(UnsafeCell::
 static GUI_EVENT_RING: SpscRing<IpcMessage, 64> = SpscRing::new();
 static MMAP_BUF: StaticCell<[u8; 65536]> = StaticCell(UnsafeCell::new([0u8; 65536]));
 static STORAGE_CAP: StaticCell<CapabilityToken> = StaticCell(UnsafeCell::new(CapabilityToken::empty()));
+
+// Post-ExitBootServices visual diagnostic framebuffer checkpoints (GOP linear FB)
+const DIAG_BLUE: u32 = 0x0000_55FF;    // Milestone 1: ExitBootServices returned EFI_SUCCESS
+const DIAG_YELLOW: u32 = 0x00FF_CC00;  // Milestone 2: op_init_mmu loaded CR3 + paging/NXE
+const DIAG_CYAN: u32 = 0x0000_FFFF;    // Milestone 3: AOS9, ADM9, AUI9 relocated & validated
+const DIAG_MAGENTA: u32 = 0x00FF_00FF; // Milestone 4: Right before asutra_gui_abi_entry(&handshake)
+const DIAG_RED: u32 = 0x00FF_0000;     // Error: missing gui_entry, missing FB_PRESENT, or rc < 0
+
+static DIAG_FB_BASE: StaticCell<u64> = StaticCell(UnsafeCell::new(0));
+static DIAG_FB_STRIDE: StaticCell<u32> = StaticCell(UnsafeCell::new(0));
+static DIAG_FB_SIZE: StaticCell<u64> = StaticCell(UnsafeCell::new(0));
+
+#[inline(always)]
+unsafe fn diag_bar(fb_base: u64, stride: u32, row_idx: u32, color: u32) {
+    if fb_base == 0 || stride == 0 {
+        return;
+    }
+    let width = stride.min(2048);
+    // SAFETY: Single-threaded bootstrap state populated before ExitBootServices.
+    let max_px = unsafe { (*DIAG_FB_SIZE.0.get() / 4) as usize };
+    let base = fb_base as *mut u32;
+    let y_start = row_idx.saturating_mul(4);
+    let mut dy = 0u32;
+    while dy < 4 {
+        let row_off = (y_start.saturating_add(dy) as usize).saturating_mul(stride as usize);
+        let mut x = 0u32;
+        while x < width {
+            let idx = row_off.saturating_add(x as usize);
+            if max_px != 0 && idx >= max_px {
+                return;
+            }
+            // SAFETY: Caller supplies the GOP linear framebuffer base & stride captured before ExitBootServices.
+            unsafe { write_volatile(base.add(idx), color) };
+            x += 1;
+        }
+        dy += 1;
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LoadedModule {
+    entry: u64,
+    base: u64,
+    size: u64,
+}
+
+impl LoadedModule {
+    const fn empty() -> Self {
+        Self { entry: 0, base: 0, size: 0 }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PhysRange {
+    base: u64,
+    size: u64,
+}
+
+const MAX_CRITICAL_RANGES: usize = 8;
+static CRITICAL_MAP_RANGES: StaticCell<[PhysRange; MAX_CRITICAL_RANGES]> =
+    StaticCell(UnsafeCell::new([PhysRange { base: 0, size: 0 }; MAX_CRITICAL_RANGES]));
+static CRITICAL_MAP_COUNT: StaticCell<usize> = StaticCell(UnsafeCell::new(0));
+static MODULES_VALIDATED: StaticCell<u8> = StaticCell(UnsafeCell::new(0));
+
+fn record_critical_range(base: u64, size: u64) {
+    if base == 0 || size == 0 {
+        return;
+    }
+    // SAFETY: Single-core bootstrap mutation before ExitBootServices.
+    let cnt = unsafe { &mut *CRITICAL_MAP_COUNT.0.get() };
+    let ranges = unsafe { &mut *CRITICAL_MAP_RANGES.0.get() };
+    if *cnt < MAX_CRITICAL_RANGES {
+        ranges[*cnt] = PhysRange { base, size };
+        *cnt += 1;
+    }
+}
 
 // Zero-heap hardware MMU tables (4KB-aligned) + SMP per-core runqueues + CPU trap tables
 const MAX_SMP_CORES: usize = 16;
@@ -3297,7 +3377,13 @@ fn map_x86_high_2m(
         if gb_slot >= 4 {
             let pd_idx = ((cur >> 21) & 0x1FF) as usize;
             if let Some(pd) = ensure_x86_pd_for_gb(gb_slot, pdpt, pd_low, pd_high, pd_high_gb) {
-                pd.0[pd_idx] = cur | flags;
+                let existing = pd.0[pd_idx];
+                // Never downgrade an already-mapped UC MMIO/framebuffer page back to WB RAM.
+                if !uc && (existing & 0x01) != 0 && (existing & 0x18) != 0 {
+                    // Preserve UC mapping
+                } else {
+                    pd.0[pd_idx] = cur | flags;
+                }
                 pages = pages.saturating_add(512);
             }
         }
@@ -3472,6 +3558,58 @@ fn op_init_mmu_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
             pd_high_gb,
         ));
 
+        // Explicitly identity-map all critical bootstrap ranges BEFORE generic regions/BARs:
+        // loader image, synthesized kernel buffer, AOS9/ADM9/AUI9 modules, page tables, ctx, and active stack.
+        let crit_cnt = (*CRITICAL_MAP_COUNT.0.get()).min(MAX_CRITICAL_RANGES);
+        let crit_ranges = *CRITICAL_MAP_RANGES.0.get();
+        let mut c = 0usize;
+        while c < crit_cnt {
+            mapped = mapped.saturating_add(map_x86_high_2m(
+                crit_ranges[c].base,
+                crit_ranges[c].size,
+                false,
+                nx_bit,
+                pdpt,
+                pd_low,
+                pd_high,
+                pd_high_gb,
+            ));
+            c += 1;
+        }
+        let cur_rsp: u64;
+        core::arch::asm!("mov {}, rsp", out(reg) cur_rsp, options(nomem, nostack));
+        let stack_lo = cur_rsp.saturating_sub(0x20_0000);
+        mapped = mapped.saturating_add(map_x86_high_2m(
+            stack_lo,
+            0x40_0000,
+            false,
+            nx_bit,
+            pdpt,
+            pd_low,
+            pd_high,
+            pd_high_gb,
+        ));
+        mapped = mapped.saturating_add(map_x86_high_2m(
+            (pml4 as *const PtPage) as u64,
+            core::mem::size_of::<PtPage>() as u64,
+            false,
+            nx_bit,
+            pdpt,
+            pd_low,
+            pd_high,
+            pd_high_gb,
+        ));
+        mapped = mapped.saturating_add(map_x86_high_2m(
+            ctx_ptr as u64,
+            core::mem::size_of::<SynthRuntimeCtx>() as u64,
+            false,
+            nx_bit,
+            pdpt,
+            pd_low,
+            pd_high,
+            pd_high_gb,
+        ));
+
         let mut r = 0usize;
         while r < ctx.handoff.region_count && r < ctx.handoff.regions.len() {
             let reg = ctx.handoff.regions[r];
@@ -3551,7 +3689,14 @@ fn op_init_mmu_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
             }
             d += 1;
         }
+        core::arch::asm!("mfence", options(nostack, preserves_flags));
         core::arch::asm!("mov cr3, {}", in(reg) (pml4 as *const PtPage as u64), options(nostack));
+        // Milestone 2 (Yellow): Immediately after CR3 load and paging/NXE setup.
+        diag_bar(*DIAG_FB_BASE.0.get(), *DIAG_FB_STRIDE.0.get(), 1, DIAG_YELLOW);
+        if *MODULES_VALIDATED.0.get() != 0 {
+            // Milestone 3 (Cyan): All 3 module slices (AOS9, ADM9, AUI9) relocated, validated, and mapped.
+            diag_bar(*DIAG_FB_BASE.0.get(), *DIAG_FB_STRIDE.0.get(), 2, DIAG_CYAN);
+        }
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -3939,7 +4084,10 @@ extern "C" fn op_handoff_gui(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
 fn op_handoff_gui_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
     let ctx = unsafe { &mut *ctx_ptr };
     ctx.steps_executed = ctx.steps_executed.saturating_add(1);
+    let fb_base = unsafe { *DIAG_FB_BASE.0.get() }.max(ctx.handoff.fb.phys_addr);
+    let fb_stride = unsafe { *DIAG_FB_STRIDE.0.get() }.max(ctx.handoff.fb.stride_pixels);
     if ctx.gui_entry_addr == 0 || ctx.handoff.fb.phys_addr == 0 {
+        unsafe { diag_bar(fb_base, fb_stride, 4, DIAG_RED) };
         ctx.gui_rc = -10;
         return -10;
     }
@@ -4012,6 +4160,12 @@ fn op_handoff_gui_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
         nonce: ctx.profile.crc32,
     };
 
+    if !fb_cap.has_perm(CapPerm::FB_PRESENT) {
+        unsafe { diag_bar(fb_base, fb_stride, 4, DIAG_RED) };
+        ctx.gui_rc = -3;
+        return -3;
+    }
+
     let handshake = GuiAbiHandshake {
         abi_version: GUI_ABI_VERSION,
         frame_seq: ctx.gui_frame_seq,
@@ -4023,8 +4177,16 @@ fn op_handoff_gui_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
         telemetry: tel,
     };
 
+    if ctx.gui_frame_seq == 0 {
+        // Milestone 4 (Magenta): Right before jumping into asutra_gui_abi_entry(&handshake).
+        unsafe { diag_bar(fb_base, fb_stride, 3, DIAG_MAGENTA) };
+    }
+
     let entry: ModGuiEntryFn = unsafe { core::mem::transmute(ctx.gui_entry_addr) };
     let rc = entry(&handshake);
+    if rc < 0 {
+        unsafe { diag_bar(fb_base, fb_stride, 4, DIAG_RED) };
+    }
     ctx.gui_rc = rc;
     rc
 }
@@ -4177,7 +4339,7 @@ fn unwrap_fat_slice(container: &[u8], expected_magic: [u8; 4], isa_id: u32) -> O
     Some(slice)
 }
 
-fn load_elf64_pie_exec(bs: *mut EfiBootServices, slice: &[u8]) -> Option<u64> {
+fn load_elf64_pie_exec(bs: *mut EfiBootServices, slice: &[u8]) -> Option<LoadedModule> {
     if slice.len() < core::mem::size_of::<Elf64Ehdr>() {
         return None;
     }
@@ -4224,25 +4386,39 @@ fn load_elf64_pie_exec(bs: *mut EfiBootServices, slice: &[u8]) -> Option<u64> {
     }
 
     let pages = (max_vaddr + 4095) / 4096;
+    let alloc_size = pages.checked_mul(4096)?;
     let mut alloc_phys: u64 = 0;
-    if unsafe { ((*bs).allocate_pages)(EFI_ALLOCATE_ANY_PAGES, EFI_LOADER_CODE, pages, &mut alloc_phys) } != EFI_SUCCESS {
+    if unsafe { ((*bs).allocate_pages)(EFI_ALLOCATE_ANY_PAGES, EFI_LOADER_CODE, pages, &mut alloc_phys) } != EFI_SUCCESS
+        || alloc_phys == 0
+        || (alloc_phys & 0xFFF) != 0
+    {
         return None;
     }
     let dst = alloc_phys as *mut u8;
-    unsafe { write_bytes(dst, 0, max_vaddr) };
+    // Zero-initialize full page-aligned allocation including any trailing .bss space.
+    unsafe { write_bytes(dst, 0, alloc_size) };
 
     i = 0;
     while i < ehdr.e_phnum as usize {
         let ph: Elf64Phdr = unsafe {
             read_unaligned(slice.as_ptr().add(ehdr.e_phoff as usize + i * ehdr.e_phentsize as usize).cast::<Elf64Phdr>())
         };
-        if ph.p_type == PT_LOAD && ph.p_filesz > 0 {
-            unsafe {
-                copy_nonoverlapping(
-                    slice.as_ptr().add(ph.p_offset as usize),
-                    dst.add(ph.p_vaddr as usize),
-                    ph.p_filesz as usize,
-                );
+        if ph.p_type == PT_LOAD {
+            let vaddr = ph.p_vaddr as usize;
+            let filesz = ph.p_filesz as usize;
+            let memsz = ph.p_memsz as usize;
+            if filesz > 0 {
+                unsafe {
+                    copy_nonoverlapping(
+                        slice.as_ptr().add(ph.p_offset as usize),
+                        dst.add(vaddr),
+                        filesz,
+                    );
+                }
+            }
+            if memsz > filesz {
+                // Explicitly zero .bss tail per PT_LOAD segment.
+                unsafe { write_bytes(dst.add(vaddr + filesz), 0, memsz - filesz) };
             }
         }
         i += 1;
@@ -4281,9 +4457,10 @@ fn load_elf64_pie_exec(bs: *mut EfiBootServices, slice: &[u8]) -> Option<u64> {
                     if target_off.checked_add(8)? > max_vaddr {
                         return None;
                     }
-                    let relocated = (alloc_phys as i64).wrapping_add(rela.r_addend) as u64;
+                    let relocated = alloc_phys.wrapping_add(rela.r_addend as u64);
                     unsafe { write_unaligned(dst.add(target_off).cast::<u64>(), relocated) };
                 } else if r_type != 0 {
+                    // Reject unsupported relocations; only R_*_RELATIVE (8 on x86_64) and R_*_NONE (0) are valid.
                     return None;
                 }
                 off = off.checked_add(dt_relaent as usize)?;
@@ -4291,12 +4468,18 @@ fn load_elf64_pie_exec(bs: *mut EfiBootServices, slice: &[u8]) -> Option<u64> {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
+    unsafe { core::arch::asm!("mfence", options(nostack, preserves_flags)); }
     #[cfg(target_arch = "aarch64")]
     unsafe { core::arch::asm!("dsb ish", "isb", options(nostack, preserves_flags)); }
     #[cfg(target_arch = "riscv64")]
     unsafe { core::arch::asm!("fence.i", options(nostack, preserves_flags)); }
 
-    Some(alloc_phys.wrapping_add(ehdr.e_entry))
+    Some(LoadedModule {
+        entry: alloc_phys.wrapping_add(ehdr.e_entry),
+        base: alloc_phys,
+        size: alloc_size as u64,
+    })
 }
 
 fn preload_fat_module(
@@ -4305,18 +4488,18 @@ fn preload_fat_module(
     path_u16: *const u16,
     magic: [u8; 4],
     isa_id: u32,
-) -> u64 {
-    let mut entry_addr = 0u64;
+) -> LoadedModule {
+    let mut loaded = LoadedModule::empty();
     if let Some((ptr, len)) = read_uefi_file(bs, root, path_u16) {
         let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
         if let Some(slice) = unwrap_fat_slice(bytes, magic, isa_id) {
-            if let Some(addr) = load_elf64_pie_exec(bs, slice) {
-                entry_addr = addr;
+            if let Some(m) = load_elf64_pie_exec(bs, slice) {
+                loaded = m;
             }
         }
         unsafe { let _ = ((*bs).free_pool)(ptr); }
     }
-    entry_addr
+    loaded
 }
 
 fn push_region_merged(bh: &mut BootHandoff, base: u64, length: u64, kind: u32) {
@@ -4414,6 +4597,11 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
                 stride_pixels: stride,
                 pixel_format: 32,
             };
+            unsafe {
+                *DIAG_FB_BASE.0.get() = ctx.handoff.fb.phys_addr;
+                *DIAG_FB_STRIDE.0.get() = ctx.handoff.fb.stride_pixels;
+                *DIAG_FB_SIZE.0.get() = ctx.handoff.fb.size_bytes;
+            }
         }
     }
 
@@ -4446,7 +4634,9 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
     {
         return 3;
     }
-    let dev_handle = unsafe { (*li_ptr.cast::<EfiLoadedImage>()).device_handle };
+    let loaded_img = unsafe { &*li_ptr.cast::<EfiLoadedImage>() };
+    let dev_handle = loaded_img.device_handle;
+    record_critical_range(loaded_img.image_base as u64, loaded_img.image_size);
 
     let mut fs_ptr: *mut c_void = null_mut();
     if unsafe { ((*bs).handle_protocol)(dev_handle, &SIMPLE_FS_GUID, &mut fs_ptr) } != EFI_SUCCESS
@@ -4532,6 +4722,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
         puts(st, b"[AK v9.0 ERROR] AllocatePages for synthesis failed\r\n");
         return 10;
     }
+    record_critical_range(synth_phys, (synth_pages * 4096) as u64);
 
     let ops = SynthOps {
         scan_check: op_scan_check,
@@ -4614,12 +4805,23 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
         b'-' as u16, b'g' as u16, b'u' as u16, b'i' as u16, b'.' as u16, b'a' as u16, b'u' as u16,
         b'i' as u16, 0,
     ];
-    ctx.os_entry_addr = preload_fat_module(bs, root, OS_PATH.as_ptr(), AOS9_MAGIC, isa_id);
-    ctx.drv_entry_addr = preload_fat_module(bs, root, DRV_PATH.as_ptr(), ADM9_MAGIC, isa_id);
-    ctx.gui_entry_addr = preload_fat_module(bs, root, GUI_PATH.as_ptr(), AUI9_MAGIC, isa_id);
+    let os_mod = preload_fat_module(bs, root, OS_PATH.as_ptr(), AOS9_MAGIC, isa_id);
+    let drv_mod = preload_fat_module(bs, root, DRV_PATH.as_ptr(), ADM9_MAGIC, isa_id);
+    let gui_mod = preload_fat_module(bs, root, GUI_PATH.as_ptr(), AUI9_MAGIC, isa_id);
+    record_critical_range(os_mod.base, os_mod.size);
+    record_critical_range(drv_mod.base, drv_mod.size);
+    record_critical_range(gui_mod.base, gui_mod.size);
+    ctx.os_entry_addr = os_mod.entry;
+    ctx.drv_entry_addr = drv_mod.entry;
+    ctx.gui_entry_addr = gui_mod.entry;
+    let mods_ok = os_mod.entry != 0 && drv_mod.entry != 0 && gui_mod.entry != 0;
+    unsafe { *MODULES_VALIDATED.0.get() = if mods_ok { 1 } else { 0 } };
     unsafe { let _ = ((*root).close)(root); }
 
     puts(st, b"[AK v9.0] AKB9-IR synthesized native kernel ready; exiting Boot Services...\r\n");
+
+    let fb_base = ctx.handoff.fb.phys_addr;
+    let fb_stride = ctx.handoff.fb.stride_pixels;
 
     // 9. Capture Memory Map & ExitBootServices (retry once per UEFI spec).
     let Some(mut map_key) = capture_mmap(bs, &mut ctx.handoff) else {
@@ -4635,6 +4837,12 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
         }
     }
 
+    // Milestone 1 (Blue): Immediately after ExitBootServices returns EFI_SUCCESS.
+    unsafe { diag_bar(fb_base, fb_stride, 0, DIAG_BLUE) };
+    if ctx.gui_entry_addr == 0 {
+        unsafe { diag_bar(fb_base, fb_stride, 4, DIAG_RED) };
+    }
+
     // 10. Jump directly into the freshly synthesized native machine code entry point!
     // SAFETY: `synth_phys` holds verified native machine code matching `SynthEntryFn`.
     let synthesized_entry: SynthEntryFn = unsafe { core::mem::transmute(synth_phys) };
@@ -4647,8 +4855,7 @@ fn loader_panic(_info: &PanicInfo<'_>) -> ! {
         core::hint::spin_loop();
     }
 }
-"""
-)
+""")
 
 reg(
     "crates/abanto-loader/src/scan.rs",
