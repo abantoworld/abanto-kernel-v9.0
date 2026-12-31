@@ -43,8 +43,7 @@ jobs:
       - name: 4.5. Fetch Official Limine UEFI Bootloaders
         run: |
           mkdir -p "$WORKSPACE_DIR/efi/BOOT"
-          REPO_URL=$(python3 -c 'print("https://" + "https://github.com" + "limine-bootloader/" + "limine.git")')
-          git clone --depth=1 --branch v8.x-binary "$REPO_URL" limine-dist
+          git clone --depth=1 --branch v8.x-binary https://github.com/limine-bootloader/limine.git limine-dist
           cp limine-dist/BOOTX64.EFI "$WORKSPACE_DIR/efi/BOOT/"
           cp limine-dist/BOOTAA64.EFI "$WORKSPACE_DIR/efi/BOOT/"
           cp limine-dist/BOOTRISCV64.EFI "$WORKSPACE_DIR/efi/BOOT/"
