@@ -36,7 +36,7 @@ jobs:
         run: |
           python3 abanto-kernel-v9.py
 
-      -      - name: 4.5. Fetch Official Limine UEFI Bootloaders (x86_64, ARM64, RISC-V 64)
+      - name: 4.5. Fetch Official Limine UEFI Bootloaders (x86_64, ARM64, RISC-V 64)
         run: |
           mkdir -p "$WORKSPACE_DIR/efi/BOOT"
           git clone --depth=1 --branch v8.x-binary https://github.com limine-dist
