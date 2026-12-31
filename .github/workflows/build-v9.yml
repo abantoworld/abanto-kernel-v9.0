@@ -35,9 +35,51 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y qemu-system-x86 qemu-system-arm qemu-system-misc ovmf mtools dosfstools gdisk curl tar python3 socat imagemagick
 
-      - name: 4. Generate ABANTO-KERNEL v9.0 (AKB9-IR) Workspace
+      - name: 4. Generate AK v9.0 Workspace & Patch RISC-V UEFI Target Spec
         run: |
           python3 abanto-kernel-v9.py
+          cat << 'EOF' > "$WORKSPACE_DIR/targets/riscv64-abanto-uefi.json"
+          {
+            "llvm-target": "riscv64-unknown-windows",
+            "data-layout": "e-m:e-p:64:64-i64:64-i128:128-n32:64-S128",
+            "arch": "riscv64",
+            "target-endian": "little",
+            "target-pointer-width": 64,
+            "target-c-int-width": 32,
+            "os": "uefi",
+            "binary-format": "coff",
+            "is-like-msvc": true,
+            "executables": true,
+            "exe-suffix": ".efi",
+            "linker-flavor": "msvc-lld",
+            "linker": "rust-lld",
+            "features": "+m,+a,+f,+d,+c",
+            "max-atomic-width": 64,
+            "panic-strategy": "abort",
+            "disable-redzone": true,
+            "emit-debug-gdb-scripts": false,
+            "singlethread": true,
+            "pre-link-args": {
+              "msvc-lld": ["/subsystem:efi_application", "/entry:efi_main"]
+            }
+          }
+          EOF
+          python3 -c '
+          from pathlib import Path
+          p = Path("abanto-kernel-v9-workspace/build.sh")
+          s = p.read_text()
+          assert "riscv64gc-unknown-uefi" in s, "Expected riscv64gc-unknown-uefi in build.sh"
+          s = s.replace("riscv64gc-unknown-uefi", "targets/riscv64-abanto-uefi.json")
+          s = s.replace(
+              "target/${uefi_target}/release/abanto-loader.efi",
+              "target/$(basename \"${uefi_target}\" .json)/release/abanto-loader.efi",
+          )
+          s = s.replace(
+              "--target \"${uefi_target}\"",
+              "-Z json-target-spec --target \"${uefi_target}\"",
+          )
+          p.write_text(s)
+          '
 
       - name: 5. Build AKB9-IR Kernel, Synthesizing UEFI Loaders & Independent Modules
         run: |
