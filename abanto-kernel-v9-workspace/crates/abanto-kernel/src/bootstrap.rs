@@ -340,7 +340,8 @@ fn collect_limine_handoff() -> BootHandoff {
     let mut bh = BootHandoff {
         isa: detect_isa(),
         serial_addr_space: 0,
-        _pad: [0; 6],
+        kaslr_active: 0,
+        _pad: [0; 5],
         hhdm_offset: 0,
         rsdp_phys: 0,
         dtb_phys: 0,
@@ -509,7 +510,11 @@ fn build_telemetry_view(handoff: &BootHandoff, active: &SavedHardwareProfile) ->
     }
 
     let req_runtime_addr = (&LIMINE_REQ_START as *const LimineMarkersStart) as u64;
-    let kaslr_active = if req_runtime_addr != 0xFFFF_FFFF_8000_0000 { 1u8 } else { 0u8 };
+    let kaslr_active = if handoff.kaslr_active != 0 || req_runtime_addr != 0xFFFF_FFFF_8000_0000 {
+        1u8
+    } else {
+        0u8
+    };
     let rsdp_or_dtb_phys = if handoff.rsdp_phys != 0 { handoff.rsdp_phys } else { handoff.dtb_phys };
 
     let mut view = KernelTelemetryView::empty();
@@ -586,9 +591,22 @@ fn dispatch_independent_gui(handoff: &BootHandoff, active: &SavedHardwareProfile
     entry_fn(&handshake)
 }
 
-/// Primary Limine ELF64 entry point referenced by `ENTRY(abanto_limine_entry)`.
+/// Direct Universal UEFI Loader entry point (`ENTRY(abanto_uefi_entry)`).
 #[no_mangle]
 #[link_section = ".text.boot"]
+pub extern "C" fn abanto_uefi_entry(handoff_ptr: *const BootHandoff) -> ! {
+    if handoff_ptr.is_null() {
+        loop {
+            hal::cpu_relax_wait();
+        }
+    }
+    // SAFETY: `abanto-loader` places `HANDOFF` in static memory before ExitBootServices.
+    let handoff = unsafe { *handoff_ptr };
+    abanto_universal_main(handoff);
+}
+
+/// Optional Limine ELF64 entry point preserved for multi-protocol compatibility.
+#[no_mangle]
 pub extern "C" fn abanto_limine_entry() -> ! {
     // SAFETY: Limine clears base revision word 2 to 0 when the requested revision is supported.
     let rev = unsafe { core::ptr::read_volatile(&(*LIMINE_BASE_REV.get()).0[2]) };
@@ -609,7 +627,14 @@ pub extern "Rust" fn abanto_universal_main(mut handoff: BootHandoff) -> ! {
         handoff.isa = detect_isa();
     }
 
-    // 1. Initialize static frame allocator from Limine memory map.
+    // Discover dynamic ACPI SPCR UART if booted directly from UEFI loader.
+    if handoff.serial_addr_space == 0 && handoff.rsdp_phys != 0 {
+        let (space, base) = discovery::discover_spcr_serial(handoff.rsdp_phys, handoff.hhdm_offset);
+        handoff.serial_addr_space = space;
+        handoff.serial_base = base;
+    }
+
+    // 1. Initialize static frame allocator from firmware memory map.
     memory::init_from_handoff(&handoff);
 
     // 2. Reset zero-trust capability table, IPC rings, and scheduler.
@@ -634,7 +659,7 @@ pub extern "Rust" fn abanto_universal_main(mut handoff: BootHandoff) -> ! {
         handoff.serial_addr_space,
         handoff.serial_base,
         handoff.hhdm_offset,
-        b"[ABANTO-KERNEL v9.0] Limine PIE/KASLR boot OK; zero-knowledge scan sealed.\r\n",
+        b"[ABANTO-KERNEL v9.0] Universal AKB9 (3-ISA Fat) boot OK; scan sealed.\r\n",
     );
 
     // 5. Initialize interrupt controller & timer via HHDM-translated dynamic bases.

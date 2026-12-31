@@ -68,7 +68,7 @@ pub fn init(fb: &FbInfo) {
     let pad: u32 = if fb.width >= 960 { 24 } else { 12 };
     let top_y: u32 = 44;
     let avail_w = fb.width.saturating_sub(pad * 3);
-    let left_w = (avail_w * 42) / 100;
+    let left_w = (avail_w * 36) / 100;
     let right_w = avail_w.saturating_sub(left_w);
     let win_h = fb.height.saturating_sub(top_y + 24);
 
@@ -214,9 +214,9 @@ fn push_hex(buf: &mut [u8], pos: &mut usize, val: u64, digits: usize) {
 
 fn isa_label(isa: IsaKind) -> &'static [u8] {
     match isa {
-        IsaKind::X86_64 => b"x86_64 (UEFI/Limine)",
-        IsaKind::AArch64 => b"AArch64 (UEFI/DTB)",
-        IsaKind::RiscV64 => b"RISC-V 64 (Limine)",
+        IsaKind::X86_64 => b"x86_64",
+        IsaKind::AArch64 => b"AArch64",
+        IsaKind::RiscV64 => b"RISC-V 64",
         IsaKind::Unknown => b"UNKNOWN",
     }
 }
@@ -291,7 +291,7 @@ fn draw_desktop_window(fb: &FbInfo, win: &WindowSurface, tel: &KernelTelemetryVi
     if y + 130 < win.y + win.h as i32 {
         fill_rect(fb, lx, y, inner_w, box_h, 0x000C_4A6E);
         stroke_rect(fb, lx, y, inner_w, box_h, COL_SKY);
-        draw_text(fb, lx + 10, y + 13, b"ASUTRA-GUI (.aui) - Ring-3 Renderer", COL_WHITE, 1);
+        draw_text(fb, lx + 10, y + 13, b"ASUTRA-GUI (.aui) - Isolated Module", COL_WHITE, 1);
         y += box_h as i32 + 8;
 
         fill_rect(fb, lx, y, inner_w, box_h, 0x0006_4E3B);
@@ -301,7 +301,9 @@ fn draw_desktop_window(fb: &FbInfo, win: &WindowSurface, tel: &KernelTelemetryVi
 
         fill_rect(fb, lx, y, inner_w, box_h, 0x001E_293B);
         stroke_rect(fb, lx, y, inner_w, box_h, COL_BORDER);
-        let klabel = if tel.kaslr_active != 0 {
+        let klabel = if tel.kernel_is_ir != 0 {
+            b"AKB9-IR -> LIVE SYNTHESIZED NATIVE".as_slice()
+        } else if tel.kaslr_active != 0 {
             b"AK v9.0 (.akb) UI-FREE + KASLR ON".as_slice()
         } else {
             b"AK v9.0 (.akb) UI-FREE + STATIC".as_slice()
@@ -313,12 +315,53 @@ fn draw_desktop_window(fb: &FbInfo, win: &WindowSurface, tel: &KernelTelemetryVi
 fn draw_telemetry_window(fb: &FbInfo, win: &WindowSurface, tel: &KernelTelemetryView) {
     draw_window_chrome(fb, win, b"AK v9.0 Hardware Telemetry");
 
-    let lx = win.x + 16;
-    let mut y = win.y + 44;
-    let max_y = win.y + win.h as i32 - 16;
-    let mut line = [0u8; 80];
+    let lx = win.x + 14;
+    let mut y = win.y + 40;
+    let max_y = win.y + win.h as i32 - 14;
+    let mut line = [0u8; 96];
+
+    fill_rect(fb, lx, y, win.w.saturating_sub(28), 38, 0x000C_4A6E);
+    stroke_rect(fb, lx, y, win.w.saturating_sub(28), 38, COL_SKY);
+    draw_text(
+        fb,
+        lx + 8,
+        y + 6,
+        b"KERNEL FORMAT: AKB9-IR (ZERO PRE-COMPILED MACHINE CODE)",
+        COL_WHITE,
+        1,
+    );
+    let mut synth_line = [0u8; 80];
+    let mut sn = 0usize;
+    push_bytes(&mut synth_line, &mut sn, b"CODE SYNTHESIS: LIVE JIT/AOT EMITTED FOR ");
+    push_bytes(&mut synth_line, &mut sn, isa_label(tel.isa));
+    draw_text(fb, lx + 8, y + 22, &synth_line[..sn], COL_EMERALD, 1);
+    y += 46;
 
     let mut n = 0usize;
+    push_bytes(&mut line, &mut n, b"SYNTHESIZED BYTES: ");
+    push_u64_dec(&mut line, &mut n, tel.synthesized_bytes as u64);
+    push_bytes(&mut line, &mut n, b" B   NATIVE CACHE: ");
+    push_bytes(
+        &mut line,
+        &mut n,
+        match tel.cache_status {
+            2 => b"HIT (AKNC9)",
+            1 => b"READY",
+            _ => b"BYPASS",
+        },
+    );
+    draw_text(fb, lx, y, &line[..n], COL_EMERALD, 1);
+    y += 16;
+
+    n = 0;
+    push_bytes(&mut line, &mut n, b"IR STREAM  : ");
+    push_u64_dec(&mut line, &mut n, tel.ir_inst_count as u64);
+    push_bytes(&mut line, &mut n, b" insts   IR CRC32: 0x");
+    push_hex(&mut line, &mut n, tel.ir_crc32 as u64, 8);
+    draw_text(fb, lx, y, &line[..n], COL_SKY, 1);
+    y += 16;
+
+    n = 0;
     push_bytes(&mut line, &mut n, b"ISA        : ");
     push_bytes(&mut line, &mut n, isa_label(tel.isa));
     draw_text(fb, lx, y, &line[..n], COL_WHITE, 1);
@@ -329,7 +372,7 @@ fn draw_telemetry_window(fb: &FbInfo, win: &WindowSurface, tel: &KernelTelemetry
     push_bytes(
         &mut line,
         &mut n,
-        if tel.kaslr_active != 0 { b"ACTIVE (PIE ELF64)" } else { b"DISABLED" },
+        if tel.kaslr_active != 0 { b"ACTIVE (LIVE SYNTH PAGES)" } else { b"DISABLED" },
     );
     draw_text(
         fb,

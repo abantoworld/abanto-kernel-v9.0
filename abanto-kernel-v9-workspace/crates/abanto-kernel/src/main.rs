@@ -9,9 +9,9 @@ use abanto_kernel::hal;
 use core::panic::PanicInfo;
 
 pub use abanto_kernel::bootstrap::{
-    abanto_limine_entry, AKB9_IMAGE_HEADER, LIMINE_BASE_REV, LIMINE_DTB_REQ, LIMINE_FB_REQ,
-    LIMINE_HHDM_REQ, LIMINE_MEMMAP_REQ, LIMINE_MODULE_REQ, LIMINE_REQ_END, LIMINE_REQ_START,
-    LIMINE_RSDP_REQ,
+    abanto_limine_entry, abanto_uefi_entry, AKB9_IMAGE_HEADER, LIMINE_BASE_REV, LIMINE_DTB_REQ,
+    LIMINE_FB_REQ, LIMINE_HHDM_REQ, LIMINE_MEMMAP_REQ, LIMINE_MODULE_REQ, LIMINE_REQ_END,
+    LIMINE_REQ_START, LIMINE_RSDP_REQ,
 };
 
 #[panic_handler]

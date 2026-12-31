@@ -182,9 +182,59 @@ fn make_arena_executable(_start_va: u64, _size: usize, _hhdm_offset: u64) -> boo
     false
 }
 
+/// Unwraps a matching architecture ELF64 slice when given a 3-ISA Fat container
+/// (`AUI9`/`AOS9`/`ADM9`/`AKB9`), or passes through a raw ELF64 slice directly.
+fn resolve_elf_slice(mod_addr: u64, mod_size: u64) -> Option<(u64, u64)> {
+    use abanto_abi::{
+        ieee_crc32, Akb9FatHeader, ADM9_MAGIC, AKB9_MAGIC, AOS9_MAGIC, AUI9_MAGIC,
+        ISA_AARCH64, ISA_RISCV64, ISA_X86_64,
+    };
+    if mod_addr == 0 || (mod_size as usize) < 64 {
+        return None;
+    }
+    let ptr = mod_addr as *const u8;
+    // SAFETY: Caller supplies a valid preloaded module buffer.
+    let magic = unsafe { read_unaligned(ptr.cast::<[u8; 4]>()) };
+    if magic == ELF_MAGIC {
+        return Some((mod_addr, mod_size));
+    }
+    if magic == AUI9_MAGIC || magic == AOS9_MAGIC || magic == ADM9_MAGIC || magic == AKB9_MAGIC {
+        if (mod_size as usize) < core::mem::size_of::<Akb9FatHeader>() {
+            return None;
+        }
+        let fat: Akb9FatHeader = unsafe { read_unaligned(ptr.cast::<Akb9FatHeader>()) };
+        if !fat.verify(magic, mod_size) {
+            return None;
+        }
+        #[cfg(target_arch = "x86_64")]
+        let isa_id = ISA_X86_64;
+        #[cfg(target_arch = "aarch64")]
+        let isa_id = ISA_AARCH64;
+        #[cfg(target_arch = "riscv64")]
+        let isa_id = ISA_RISCV64;
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")))]
+        let isa_id = 0u32;
+
+        let desc = fat.find_slice(isa_id)?;
+        let end = desc.offset.checked_add(desc.size)?;
+        if end > mod_size {
+            return None;
+        }
+        let slice_bytes = unsafe {
+            core::slice::from_raw_parts(ptr.add(desc.offset as usize), desc.size as usize)
+        };
+        if ieee_crc32(slice_bytes) != desc.crc32 {
+            return None;
+        }
+        return Some((mod_addr.wrapping_add(desc.offset), desc.size));
+    }
+    None
+}
+
 /// Validates, maps, relocates, and returns the entry address of a standalone
-/// position-independent ELF64 `ET_DYN` module preloaded by Limine.
+/// position-independent ELF64 `ET_DYN` module (or universal 3-ISA Fat container).
 pub fn load_elf64_module(mod_addr: u64, mod_size: u64, hhdm_offset: u64) -> Option<u64> {
+    let (mod_addr, mod_size) = resolve_elf_slice(mod_addr, mod_size)?;
     if mod_addr == 0 || (mod_size as usize) < core::mem::size_of::<Elf64Ehdr>() {
         return None;
     }

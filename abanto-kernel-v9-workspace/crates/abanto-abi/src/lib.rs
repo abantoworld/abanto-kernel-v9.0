@@ -9,9 +9,16 @@ use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 pub const AKB9_MAGIC: [u8; 4] = *b"AKB9";
+pub const AOS9_MAGIC: [u8; 4] = *b"AOS9";
+pub const ADM9_MAGIC: [u8; 4] = *b"ADM9";
+pub const AUI9_MAGIC: [u8; 4] = *b"AUI9";
 pub const ADM8_MAGIC: [u8; 4] = *b"ADM8";
 pub const AEP8_MAGIC: [u8; 4] = *b"AEP8";
 pub const AHWP9_MAGIC: [u8; 8] = *b"AHWP9\0\0\0";
+
+pub const ISA_X86_64: u32 = 1;
+pub const ISA_AARCH64: u32 = 2;
+pub const ISA_RISCV64: u32 = 3;
 
 pub const MAX_HARDWARE_NODES: usize = 64;
 pub const MAX_MMIO_BARS: usize = 6;
@@ -78,6 +85,168 @@ pub struct Akb9Header {
     pub payload_crc32: u32,
     pub reserved: u32,
     pub signature: [u8; 8],
+}
+
+/// Architecture slice descriptor inside a universal 3-ISA Fat container (exact 32 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Akb9ArchSlice {
+    pub isa_id: u32,
+    pub crc32: u32,
+    pub offset: u64,
+    pub size: u64,
+    pub entry_vaddr: u64,
+}
+
+impl Akb9ArchSlice {
+    pub const fn empty() -> Self {
+        Self { isa_id: 0, crc32: 0, offset: 0, size: 0, entry_vaddr: 0 }
+    }
+}
+
+/// Universal Multi-ISA Fat Binary header at offset `0x0000` of `abanto-kernel.akb`,
+/// `abanto-os.aos`, `abanto-drivers.adm`, and `asutra-gui.aui` (exact 128 bytes).
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+pub struct Akb9FatHeader {
+    pub magic: [u8; 4],
+    pub version: u32,
+    pub slice_count: u32,
+    pub header_size: u32,
+    pub slices: [Akb9ArchSlice; 3],
+    pub total_size: u64,
+    pub header_crc32: u32,
+    pub flags: u32,
+}
+
+impl Akb9FatHeader {
+    pub fn compute_header_crc32(&self) -> u32 {
+        let ptr = (self as *const Self).cast::<u8>();
+        // SAFETY: First 120 bytes precede `header_crc32` and `flags`.
+        let bytes = unsafe { core::slice::from_raw_parts(ptr, 120) };
+        ieee_crc32(bytes)
+    }
+
+    pub fn verify(&self, expected_magic: [u8; 4], file_len: u64) -> bool {
+        self.magic == expected_magic
+            && self.version == 9
+            && self.slice_count == 3
+            && self.header_size == 128
+            && self.total_size == file_len
+            && self.header_crc32 == self.compute_header_crc32()
+    }
+
+    pub fn find_slice(&self, isa_id: u32) -> Option<Akb9ArchSlice> {
+        let mut i = 0usize;
+        while i < 3 {
+            if self.slices[i].isa_id == isa_id && self.slices[i].size > 0 {
+                return Some(self.slices[i]);
+            }
+            i += 1;
+        }
+        None
+    }
+}
+
+pub const AKB9_IR_ISA_NEUTRAL: u16 = 0x0000;
+pub const AKNC9_MAGIC: [u8; 8] = *b"AKNC9\0\0\0";
+pub const CACHE_STATUS_NONE: u8 = 0;
+pub const CACHE_STATUS_READY: u8 = 1;
+pub const CACHE_STATUS_HIT: u8 = 2;
+
+/// Deterministic register-based `AKB9-IR` opcodes (zero pre-compiled machine code).
+#[allow(non_snake_case)]
+pub mod Akb9IrOp {
+    pub const NOP: u16 = 0x0000;
+    pub const INIT_MMU: u16 = 0x0001;
+    pub const MINT_CAPS: u16 = 0x0002;
+    pub const BIND_DRIVERS: u16 = 0x0003;
+    pub const HANDOFF_OS: u16 = 0x0004;
+    pub const HANDOFF_GUI: u16 = 0x0005;
+    pub const ENTER_IDLE_LOOP: u16 = 0x0006;
+    pub const EMIT_SERIAL: u16 = 0x0007;
+    pub const SCAN_CHECK: u16 = 0x0008;
+    pub const RET: u16 = 0x00FF;
+}
+
+/// Architecture-Neutral `AKB9-IR` Kernel Header (exact 64 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Akb9IrHeader {
+    pub magic: [u8; 4],
+    pub ir_isa: u16,
+    pub ir_version: u16,
+    pub ir_flags: u32,
+    pub header_size: u32,
+    pub ir_inst_count: u32,
+    pub ir_inst_bytes: u32,
+    pub ir_crc32: u32,
+    pub min_abi_version: u32,
+    pub profile_magic: [u8; 8],
+    pub reserved: [u8; 24],
+}
+
+impl Akb9IrHeader {
+    pub fn verify(&self, file_len: usize, stream: &[u8]) -> bool {
+        let expected_stream = (self.ir_inst_count as usize).saturating_mul(16);
+        self.magic == AKB9_MAGIC
+            && self.ir_isa == AKB9_IR_ISA_NEUTRAL
+            && self.ir_version == 9
+            && self.header_size == 64
+            && self.ir_inst_count > 0
+            && self.ir_inst_bytes as usize == expected_stream
+            && file_len == 64usize.saturating_add(expected_stream)
+            && stream.len() == expected_stream
+            && self.profile_magic == AHWP9_MAGIC
+            && ieee_crc32(stream) == self.ir_crc32
+    }
+}
+
+/// Fixed-width register-based `AKB9-IR` instruction (exact 16 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Akb9IrInst {
+    pub opcode: u16,
+    pub dst_reg: u8,
+    pub src_reg: u8,
+    pub flags: u32,
+    pub imm64: u64,
+}
+
+/// Persistent signature header for `abanto://system/native.cache` (`AKNC9`, exact 32 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NativeCacheHeader {
+    pub magic: [u8; 8],
+    pub isa_id: u32,
+    pub ir_crc32: u32,
+    pub profile_crc32: u32,
+    pub synth_bytes: u32,
+    pub flags: u32,
+    pub header_crc32: u32,
+}
+
+impl NativeCacheHeader {
+    pub fn compute_crc32(&self) -> u32 {
+        let ptr = (self as *const Self).cast::<u8>();
+        // SAFETY: First 28 bytes precede `header_crc32`.
+        let bytes = unsafe { core::slice::from_raw_parts(ptr, 28) };
+        ieee_crc32(bytes)
+    }
+
+    pub fn seal(&mut self) {
+        self.magic = AKNC9_MAGIC;
+        self.header_crc32 = self.compute_crc32();
+    }
+
+    pub fn verify(&self, isa_id: u32, ir_crc32: u32, profile_crc32: u32) -> bool {
+        self.magic == AKNC9_MAGIC
+            && self.isa_id == isa_id
+            && self.ir_crc32 == ir_crc32
+            && self.profile_crc32 == profile_crc32
+            && self.synth_bytes > 0
+            && self.header_crc32 == self.compute_crc32()
+    }
 }
 
 /// Hot-loadable universal driver module header (`ADM8`, exact 64 bytes).
@@ -240,7 +409,8 @@ impl BootModule {
 pub struct BootHandoff {
     pub isa: IsaKind,
     pub serial_addr_space: u8, // 0=none, 1=MMIO, 2=port-io (from ACPI SPCR / DTB)
-    pub _pad: [u8; 6],
+    pub kaslr_active: u8,
+    pub _pad: [u8; 5],
     pub hhdm_offset: u64,
     pub rsdp_phys: u64,
     pub dtb_phys: u64,
@@ -529,7 +699,8 @@ impl TelemetryNodeSummary {
 pub struct KernelTelemetryView {
     pub isa: IsaKind,
     pub kaslr_active: u8,
-    pub _pad0: [u8; 2],
+    pub cache_status: u8,
+    pub kernel_is_ir: u8,
     pub node_count: u32,
     pub total_ram_mb: u64,
     pub rsdp_or_dtb_phys: u64,
@@ -537,7 +708,9 @@ pub struct KernelTelemetryView {
     pub intc_base: u64,
     pub timer_base: u64,
     pub profile_crc32: u32,
-    pub _pad1: u32,
+    pub ir_inst_count: u32,
+    pub ir_crc32: u32,
+    pub synthesized_bytes: u32,
     pub nodes: [TelemetryNodeSummary; MAX_TELEMETRY_NODES],
 }
 
@@ -546,7 +719,8 @@ impl KernelTelemetryView {
         Self {
             isa: IsaKind::Unknown,
             kaslr_active: 0,
-            _pad0: [0; 2],
+            cache_status: 0,
+            kernel_is_ir: 0,
             node_count: 0,
             total_ram_mb: 0,
             rsdp_or_dtb_phys: 0,
@@ -554,7 +728,9 @@ impl KernelTelemetryView {
             intc_base: 0,
             timer_base: 0,
             profile_crc32: 0,
-            _pad1: 0,
+            ir_inst_count: 0,
+            ir_crc32: 0,
+            synthesized_bytes: 0,
             nodes: [TelemetryNodeSummary::empty(); MAX_TELEMETRY_NODES],
         }
     }

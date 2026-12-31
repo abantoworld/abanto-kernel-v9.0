@@ -1,26 +1,17 @@
 OUTPUT_FORMAT(elf64-littleriscv)
-ENTRY(abanto_limine_entry)
+ENTRY(abanto_uefi_entry)
 
 PHDRS
 {
-    limine_requests PT_LOAD    FLAGS(6);
-    text            PT_LOAD    FLAGS(5);
-    rodata          PT_LOAD    FLAGS(4);
-    data            PT_LOAD    FLAGS(6);
-    dynamic         PT_DYNAMIC FLAGS(4);
+    text    PT_LOAD    FLAGS(5);
+    rodata  PT_LOAD    FLAGS(4);
+    data    PT_LOAD    FLAGS(6);
+    dynamic PT_DYNAMIC FLAGS(4);
 }
 
 SECTIONS
 {
-    . = 0xffffffff80000000;
-
-    .limine_requests : ALIGN(CONSTANT(MAXPAGESIZE)) {
-        KEEP(*(.limine_reqs_start))
-        KEEP(*(.limine_reqs))
-        KEEP(*(.limine_reqs_end))
-    } :limine_requests
-
-    . = ALIGN(CONSTANT(MAXPAGESIZE));
+    . = 0x0;
 
     .text : ALIGN(CONSTANT(MAXPAGESIZE)) {
         KEEP(*(.text.boot))

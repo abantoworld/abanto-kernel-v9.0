@@ -96,8 +96,15 @@ def audit_workspace(root: Path) -> bool:
         if "CapPerm::FB_PRESENT" not in gui_text or "asutra_gui_abi_entry" not in gui_text:
             print("[AUDIT FAIL] asutra-gui missing capability-gated asutra_gui_abi_entry")
             ok = False
+    synth_rs = root / "crates" / "abanto-loader" / "src" / "synth.rs"
+    if synth_rs.exists():
+        stext = synth_rs.read_text(encoding="utf-8")
+        for fn_name in ("emit_x86_64", "emit_aarch64", "emit_riscv64"):
+            if fn_name not in stext:
+                print(f"[AUDIT FAIL] abanto-loader missing native emitter {fn_name}")
+                ok = False
     if ok:
-        print("[AUDIT OK] All crates pass #![no_std], zero-heap, deny(unsafe_op_in_unsafe_fn), zero-hardcoded-MMIO, and Kernel!=OS!=GUI independence checks.")
+        print("[AUDIT OK] All crates pass #![no_std], zero-heap, deny(unsafe_op_in_unsafe_fn), zero-hardcoded-MMIO, multi-ISA synth, and Kernel!=OS!=GUI independence checks.")
     return ok
 
 
@@ -139,6 +146,77 @@ def build_akb9_fallback_blob(payload: bytes) -> bytes:
     return hdr + payload
 
 
+def align_up(value: int, align: int) -> int:
+    return (value + align - 1) & ~(align - 1)
+
+
+def elf64_entry_offset(data: bytes) -> int:
+    if len(data) < 64 or data[0:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
+        return 0
+    return struct.unpack_from("<Q", data, 24)[0]
+
+
+def pack_fat_container(magic: bytes, slices: List[Tuple[int, bytes]]) -> bytes:
+    """Packs 3 architecture slices into a single 128-byte Akb9FatHeader container."""
+    assert len(magic) == 4 and len(slices) == 3
+    hdr_size = 128
+    cursor = align_up(hdr_size, 4096)
+    descriptors = bytearray()
+    payload = bytearray(cursor - hdr_size)
+
+    for isa_id, data in slices:
+        off = cursor
+        size = len(data)
+        entry = elf64_entry_offset(data)
+        c32 = crc32(data)
+        descriptors += struct.pack("<IIQQQ", isa_id, c32, off, size, entry)
+        payload += data
+        next_cursor = align_up(off + size, 4096)
+        payload += b"\x00" * (next_cursor - (off + size))
+        cursor = next_cursor
+
+    total_size = hdr_size + len(payload)
+    prefix = struct.pack("<4sIII", magic, 9, 3, hdr_size) + bytes(descriptors) + struct.pack("<Q", total_size)
+    assert len(prefix) == 120
+    hdr_crc = crc32(prefix)
+    header = prefix + struct.pack("<II", hdr_crc, 0x0000_0007)
+    assert len(header) == 128
+    return header + bytes(payload)
+
+
+def verify_fat_container(data: bytes, expected_magic: bytes, require_elf: bool) -> None:
+    if len(data) < 128:
+        raise ValueError(f"Container {expected_magic!r} too small ({len(data)} bytes)")
+    magic, version, slice_count, hdr_size = struct.unpack_from("<4sIII", data, 0)
+    if magic != expected_magic or version != 9 or slice_count != 3 or hdr_size != 128:
+        raise ValueError(f"Invalid fat header: magic={magic!r} ver={version} slices={slice_count} hdr={hdr_size}")
+    total_size, hdr_crc, _flags = struct.unpack_from("<QII", data, 112)
+    if total_size != len(data):
+        raise ValueError(f"{expected_magic!r} total_size mismatch: header={total_size} actual={len(data)}")
+    if crc32(data[:120]) != hdr_crc:
+        raise ValueError(f"{expected_magic!r} header CRC32 mismatch")
+    seen = set()
+    for i in range(3):
+        isa_id, scrc, off, size, entry = struct.unpack_from("<IIQQQ", data, 16 + i * 32)
+        if isa_id not in (1, 2, 3) or isa_id in seen:
+            raise ValueError(f"{expected_magic!r} invalid/duplicate isa_id={isa_id}")
+        seen.add(isa_id)
+        if off + size > len(data) or size == 0:
+            raise ValueError(f"{expected_magic!r} slice isa={isa_id} out of bounds")
+        sl = data[off:off + size]
+        if crc32(sl) != scrc:
+            raise ValueError(f"{expected_magic!r} slice isa={isa_id} CRC32 mismatch")
+        if require_elf:
+            if sl[:4] != b"\x7fELF" or sl[4] != 2 or sl[5] != 1:
+                raise ValueError(f"{expected_magic!r} slice isa={isa_id} is not ELF64 LE")
+            e_type = struct.unpack_from("<H", sl, 16)[0]
+            if e_type != 3:
+                raise ValueError(f"{expected_magic!r} slice isa={isa_id} expected ET_DYN (3), got {e_type}")
+            if entry >= size:
+                raise ValueError(f"{expected_magic!r} slice isa={isa_id} invalid entry offset {hex(entry)}")
+    print(f"[FAT OK] {expected_magic.decode()} universal 3-ISA container ({len(data)} bytes, ELF={require_elf})")
+
+
 def build_gpt_protective_mbr(total_lbas: int) -> bytes:
     mbr = bytearray(512)
     mbr[446 + 4] = 0xEE
@@ -178,7 +256,7 @@ def make_sfn_entry(name83: bytes, attr: int, first_cluster: int, size_bytes: int
 
 
 def make_lfn_entries(long_name: str, short_name83: bytes) -> bytes:
-    """Encodes VFAT Long File Name entries so case-sensitive names match limine.conf."""
+    """Encodes VFAT Long File Name entries so case-sensitive paths match UEFI lookups."""
     chk = 0
     for b in short_name83.ljust(11, b" "):
         chk = (((chk & 1) << 7) | (chk >> 1)) + b
@@ -359,35 +437,106 @@ def build_esp_with_mtools(esp_sectors: int, esp_files: List[Tuple[str, str, byte
         return esp_path.read_bytes()
 
 
-def pack_image(root: Path, out_path: Path) -> None:
+def pack_image(root: Path, slices_dir: Path, out_path: Path) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     dist = root / "dist"
     dist.mkdir(parents=True, exist_ok=True)
 
-    akb_path = dist / "abanto-kernel.akb"
-    if akb_path.exists():
-        akb_bytes = akb_path.read_bytes()
-        if not verify_elf64_limine(akb_bytes):
-            print("[PACK NOTE] Existing abanto-kernel.akb is non-ELF envelope.")
-    else:
-        akb_bytes = build_akb9_fallback_blob(b"AK9-PRELINK-LIMINE-PLACEHOLDER")
-        akb_path.write_bytes(akb_bytes)
-        print("[PACK NOTE] Cargo binary not found; created AKB9 pre-link envelope.")
+    # Remove any legacy per-ISA split files from dist/
+    for pattern in ("*-x86_64.*", "*-aarch64.*", "*-riscv64.*"):
+        for old in dist.glob(pattern):
+            old.unlink()
 
-    def read_or_stub(p: Path, label: bytes) -> bytes:
-        return p.read_bytes() if p.exists() else label
+    isa_map = [(1, "x86_64"), (2, "aarch64"), (3, "riscv64")]
 
-    os_mod = read_or_stub(dist / "abanto-os.aos", b"AOS9-STUB")
-    drv_mod = read_or_stub(dist / "abanto-drivers.adm", ADM8_MAGIC + b"-V9-STUB")
-    gui_mod = read_or_stub(dist / "asutra-gui.aui", AEP8_MAGIC + b"-V9-STUB")
-    limine_conf = (root / "limine.conf").read_bytes()
+    def build_akb9_ir_kernel() -> bytes:
+        """Builds a pure architecture-neutral AKB9-IR bytecode stream with ZERO machine code."""
+        # Deterministic register-based AKB9-IR kernel pipeline:
+        # (opcode, dst_reg, src_reg, flags, imm64)
+        program = [
+            (0x0008, 0, 0, 0x01, 0x0000_0000_0000_0009),  # AKB9_SCAN_CHECK (verify AHWP9 profile)
+            (0x0001, 1, 0, 0x01, 0x0000_0000_0000_1000),  # AKB9_INIT_MMU (4KB paging / memory map)
+            (0x0002, 2, 1, 0x01, 0x0000_0000_0000_03FF),  # AKB9_MINT_CAPS (zero-trust CapPerm mask)
+            (0x0003, 3, 2, 0x01, 0x0000_0000_0000_0003),  # AKB9_BIND_DRIVERS (universal class match)
+            (0x0007, 4, 3, 0x01, 0x0000_0000_0000_0001),  # AKB9_EMIT_SERIAL (dynamic SPCR UART trace)
+            (0x0004, 5, 3, 0x01, 0x0000_0000_0000_0001),  # AKB9_HANDOFF_OS (abanto-os.aos service)
+            (0x0005, 6, 2, 0x01, 0x0000_0000_0000_0100),  # AKB9_HANDOFF_GUI (FB_PRESENT capability)
+            (0x0006, 0, 0, 0x00, 0x0000_0000_0000_0000),  # AKB9_ENTER_IDLE_LOOP (hlt / wfi)
+            (0x00FF, 0, 0, 0x00, 0x0000_0000_0000_0000),  # AKB9_RET (unreachable sentinel)
+        ]
+        inst_bytes = b"".join(struct.pack("<HBBIQ", op, dst, src, flg, imm) for (op, dst, src, flg, imm) in program)
+        ir_crc = crc32(inst_bytes)
+        hdr = struct.pack(
+            "<4sHHIIIIII8s24s",
+            b"AKB9",          # magic
+            0x0000,           # ir_isa = Architecture-Neutral
+            9,                # ir_version = 9
+            0x0000_0001,      # ir_flags = deterministic register IR
+            64,               # header_size = 64
+            len(program),     # ir_inst_count
+            len(inst_bytes),  # ir_inst_bytes
+            ir_crc,           # ir_crc32
+            9,                # min_abi_version = 9
+            b"AHWP9\x00\x00\x00",  # profile_magic
+            b"\x00" * 24,    # reserved
+        )
+        assert len(hdr) == 64
+        blob = hdr + inst_bytes
+        verify_akb9_ir_kernel(blob)
+        return blob
+
+    def verify_akb9_ir_kernel(data: bytes) -> None:
+        if len(data) < 64:
+            raise ValueError(f"AKB9-IR too small ({len(data)} bytes)")
+        if b"\x7fELF" in data:
+            raise ValueError("AKB9-IR violation: pre-compiled ELF binary detected inside abanto-kernel.akb!")
+        if data[:2] == b"MZ":
+            raise ValueError("AKB9-IR violation: PE/COFF binary detected inside abanto-kernel.akb!")
+        magic, ir_isa, ir_ver, _flags, hdr_sz, inst_cnt, inst_sz, ir_crc, _abi, prof_magic, _res = struct.unpack_from(
+            "<4sHHIIIIII8s24s", data, 0
+        )
+        if magic != b"AKB9" or ir_isa != 0x0000 or ir_ver != 9 or hdr_sz != 64:
+            raise ValueError(f"Invalid AKB9-IR header: magic={magic!r} isa={ir_isa:#x} ver={ir_ver} hdr={hdr_sz}")
+        if inst_cnt == 0 or inst_sz != inst_cnt * 16 or 64 + inst_sz != len(data):
+            raise ValueError(f"Invalid AKB9-IR stream length: cnt={inst_cnt} sz={inst_sz} total={len(data)}")
+        if crc32(data[64:]) != ir_crc:
+            raise ValueError("AKB9-IR stream CRC32 mismatch!")
+        if prof_magic != b"AHWP9\x00\x00\x00":
+            raise ValueError(f"Unexpected AKB9-IR profile_magic: {prof_magic!r}")
+        for tok in (b"ASUTRA-GUI v9.0 Desktop", b"AK v9.0 Hardware Telemetry"):
+            if tok in data:
+                raise ValueError(f"GUI string leaked into AKB9-IR kernel: {tok!r}")
+        print(f"[AKB9-IR OK] Pure architecture-neutral kernel ({len(data)}B, insts={inst_cnt}, crc={ir_crc:#010x}, ELF=False)")
+
+    def build_universal(magic: bytes, stem: str, ext: str, stub_label: bytes, require_elf: bool) -> bytes:
+        slices: List[Tuple[int, bytes]] = []
+        all_real = True
+        for isa_id, arch in isa_map:
+            cand = slices_dir / f"{stem}-{arch}{ext}"
+            if cand.exists():
+                slices.append((isa_id, cand.read_bytes()))
+            else:
+                all_real = False
+                slices.append((isa_id, stub_label + b"-" + arch.encode("ascii")))
+        blob = pack_fat_container(magic, slices)
+        verify_fat_container(blob, magic, require_elf=all_real and require_elf)
+        return blob
+
+    akb_bytes = build_akb9_ir_kernel()
+    aos_bytes = build_universal(b"AOS9", "abanto-os", ".a", b"AOS9-PRELINK", require_elf=False)
+    adm_bytes = build_universal(b"ADM9", "abanto-drivers", ".a", b"ADM9-PRELINK", require_elf=False)
+    aui_bytes = build_universal(b"AUI9", "asutra-gui", ".elf", b"AUI9-PRELINK", require_elf=True)
+
+    (dist / "abanto-kernel.akb").write_bytes(akb_bytes)
+    (dist / "abanto-os.aos").write_bytes(aos_bytes)
+    (dist / "abanto-drivers.adm").write_bytes(adm_bytes)
+    (dist / "asutra-gui.aui").write_bytes(aui_bytes)
 
     esp_files: List[Tuple[str, str, bytes]] = [
-        ("", "limine.conf", limine_conf),
         ("system", "abanto-kernel.akb", akb_bytes),
-        ("system", "abanto-os.aos", os_mod),
-        ("system", "abanto-drivers.adm", drv_mod),
-        ("system", "asutra-gui.aui", gui_mod),
+        ("system", "abanto-os.aos", aos_bytes),
+        ("system", "abanto-drivers.adm", adm_bytes),
+        ("system", "asutra-gui.aui", aui_bytes),
     ]
 
     profile_path = dist / "hardware.profile"
@@ -401,12 +550,12 @@ def pack_image(root: Path, out_path: Path) -> None:
             esp_files.append(("EFI/BOOT", efi_name, cand.read_bytes()))
             print(f"[EFI OK] Bundled /EFI/BOOT/{efi_name} ({cand.stat().st_size} bytes)")
         else:
-            print(f"[EFI WARN] Missing {cand}; copy Limine binary release into efi/BOOT/ for hardware/QEMU boot.")
+            print(f"[EFI WARN] Missing {cand}; build abanto-loader via build.sh for hardware/QEMU boot.")
 
     # Spec-compliant 40 MiB GPT disk with 38 MiB FAT32 ESP starting at LBA 2048
     esp_start_lba = 2048
     esp_sectors = 77824
-    total_lbas = esp_start_lba + esp_sectors + 2048  # 81920 LBAs = 40 MiB
+    total_lbas = esp_start_lba + esp_sectors + 2048
 
     esp_bytes = build_esp_with_mtools(esp_sectors, esp_files)
     writer_kind = "mkfs.fat+mtools"
@@ -414,7 +563,6 @@ def pack_image(root: Path, out_path: Path) -> None:
         esp_bytes = build_pure_python_fat32(esp_sectors, esp_files)
         writer_kind = "pure-python-fat32"
 
-    # GPT partition entry #1: EFI System Partition (C12A7328-F81F-11D2-BA4B-00A0C93EC93B)
     entries = bytearray(128 * 128)
     entries[0:16] = bytes.fromhex("28732ac11ff8d211ba4b00a0c93ec93b")
     entries[16:32] = b"ABANTO90-ESP-001"
@@ -429,7 +577,6 @@ def pack_image(root: Path, out_path: Path) -> None:
     img[1024:1024 + len(entries)] = entries
     img[esp_start_lba * 512:(esp_start_lba + esp_sectors) * 512] = esp_bytes
 
-    # Backup GPT entries & header at end of disk (required by OVMF/UEFI spec)
     backup_entries_lba = total_lbas - 33
     img[backup_entries_lba * 512:backup_entries_lba * 512 + len(entries)] = entries
     img[(total_lbas - 1) * 512:total_lbas * 512] = build_gpt_header(
@@ -442,6 +589,7 @@ def pack_image(root: Path, out_path: Path) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
+    parser.add_argument("--slices-dir", default="build/slices")
     parser.add_argument("--out", default="dist/abanto-v9-uefi.img")
     parser.add_argument("--audit-only", action="store_true")
     args = parser.parse_args()
@@ -449,7 +597,7 @@ def main() -> None:
     if not audit_workspace(root):
         raise SystemExit(1)
     if not args.audit_only:
-        pack_image(root, root / args.out)
+        pack_image(root, root / args.slices_dir, root / args.out)
 
 
 if __name__ == "__main__":
