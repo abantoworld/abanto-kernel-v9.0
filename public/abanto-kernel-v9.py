@@ -93,10 +93,11 @@ reg(
   "linker-flavor": "gnu-lld",
   "linker": "rust-lld",
   "panic-strategy": "abort",
+  "rustc-abi": "x86-softfloat",
   "relocation-model": "static",
   "code-model": "kernel",
   "disable-redzone": true,
-  "features": "-mmx,-sse,-sse2,+soft-float",
+  "features": "-mmx,-sse,-sse2,-sse3,-ssse3,-sse4.1,-sse4.2,-avx,-avx2,+soft-float",
   "pre-link-args": {
     "gnu-lld": [
       "-Tlinker/abanto_universal.ld",
@@ -122,6 +123,7 @@ reg(
   "linker-flavor": "gnu-lld",
   "linker": "rust-lld",
   "panic-strategy": "abort",
+  "rustc-abi": "softfloat",
   "relocation-model": "static",
   "features": "+strict-align,-neon,-fp-armv8",
   "pre-link-args": {
@@ -149,6 +151,7 @@ reg(
   "linker-flavor": "gnu-lld",
   "linker": "rust-lld",
   "panic-strategy": "abort",
+  "llvm-abiname": "lp64",
   "relocation-model": "static",
   "code-model": "medium",
   "features": "+m,+a,+c,-f,-d",
