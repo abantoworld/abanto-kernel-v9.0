@@ -218,7 +218,7 @@ fn dispatch_all_drivers_power_state_change(action: u32, target_state: u32) -> u3
                 let _ = hook(ctx_ptr, driver_id, action, target_state);
                 notified = notified.saturating_add(1);
             } else if let Some(h) = DriverHandle::from_raw(driver_id) {
-                if let Some(info) = DRIVER_SLOTS.lookup(h) {
+                if let Ok(info) = DRIVER_SLOTS.resolve(h) {
                     if info.mod_entry != 0 {
                         let mut sub = DriverAbiRequest::empty();
                         sub.op = DriverAbiOp::OnPowerStateChange as u32;

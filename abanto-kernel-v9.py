@@ -14259,7 +14259,7 @@ crate-type = ["staticlib", "rlib"]
 )
 
 reg(
-    "crates/abanto-drivers/src/lib.rs",
+    'crates/abanto-drivers/src/lib.rs',
     r"""#![no_std]
 #![no_main]
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -14480,7 +14480,7 @@ fn dispatch_all_drivers_power_state_change(action: u32, target_state: u32) -> u3
                 let _ = hook(ctx_ptr, driver_id, action, target_state);
                 notified = notified.saturating_add(1);
             } else if let Some(h) = DriverHandle::from_raw(driver_id) {
-                if let Some(info) = DRIVER_SLOTS.lookup(h) {
+                if let Ok(info) = DRIVER_SLOTS.resolve(h) {
                     if info.mod_entry != 0 {
                         let mut sub = DriverAbiRequest::empty();
                         sub.op = DriverAbiOp::OnPowerStateChange as u32;
@@ -22552,7 +22552,6 @@ where
     F: FnMut(XmlDrawNode<'a>),
 {
     let mut stack = [LayoutFrame::EMPTY; MAX_XML_STACK];
-    let mut sp: usize = 0;
     stack[0] = LayoutFrame {
         tag: XmlTagKind::AsutraDesktop,
         rect: bounds,
@@ -22561,7 +22560,7 @@ where
         gap: 6,
         pad: 6,
     };
-    sp = 1;
+    let mut sp: usize = 1;
 
     let mut action_count = 0usize;
     let mut i = 0usize;

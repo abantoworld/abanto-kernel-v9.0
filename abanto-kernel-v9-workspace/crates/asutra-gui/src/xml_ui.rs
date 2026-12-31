@@ -782,7 +782,6 @@ where
     F: FnMut(XmlDrawNode<'a>),
 {
     let mut stack = [LayoutFrame::EMPTY; MAX_XML_STACK];
-    let mut sp: usize = 0;
     stack[0] = LayoutFrame {
         tag: XmlTagKind::AsutraDesktop,
         rect: bounds,
@@ -791,7 +790,7 @@ where
         gap: 6,
         pad: 6,
     };
-    sp = 1;
+    let mut sp: usize = 1;
 
     let mut action_count = 0usize;
     let mut i = 0usize;
