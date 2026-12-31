@@ -4090,7 +4090,7 @@ bench = false
 )
 
 reg(
-    "crates/abanto-loader/src/main.rs",
+    'crates/abanto-loader/src/main.rs',
     r"""#![no_std]
 #![no_main]
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -4881,7 +4881,7 @@ fn ksvc_register_subsystem_impl(kind: SubsystemKind, ops_ptr: *const c_void, ops
         return AbiStatus::NullPointer as i32;
     }
     match kind {
-        SubsystemKind::Block => {
+        SubsystemKind::Storage => {
             if (ops_size as usize) < core::mem::size_of::<BlockDeviceOps>() {
                 return AbiStatus::StructSizeMismatch as i32;
             }
