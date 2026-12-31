@@ -168,6 +168,58 @@ pub fn attach_surface(
     None
 }
 
+/// Updates an existing `pid` surface slot or allocates a new zero-copy `AEP8` pixel surface.
+pub fn attach_or_update_surface(
+    pid: u16,
+    workspace: u8,
+    width: u32,
+    height: u32,
+    stride_px: u32,
+    pixels_ptr: *const u32,
+    pixel_count: usize,
+    granted_caps: u32,
+) -> Option<usize> {
+    if (granted_caps & CapPerm::FB_PRESENT) == 0 || pixels_ptr.is_null() || pixel_count == 0 {
+        return None;
+    }
+    // SAFETY: Single GUI loader owner.
+    let st = unsafe { &mut *REGISTRY.0.get() };
+    let mut i = 0usize;
+    while i < MAX_AEP_SURFACES {
+        if st.surfaces[i].active && st.surfaces[i].pid == pid {
+            st.surfaces[i].width = width;
+            st.surfaces[i].height = height;
+            st.surfaces[i].stride_px = stride_px;
+            st.surfaces[i].pixels_ptr = pixels_ptr;
+            st.surfaces[i].pixel_count = pixel_count;
+            st.surfaces[i].granted_caps = granted_caps;
+            st.surfaces[i].dirty = 1;
+            return Some(i);
+        }
+        i += 1;
+    }
+    let mut name = [0u8; 28];
+    let lbl: &[u8] = match pid {
+        4 => b"firefox.aep",
+        5 => b"terminal.aep",
+        6 => b"filemanager.aep",
+        _ => b"app.aep",
+    };
+    let n = lbl.len().min(28);
+    name[..n].copy_from_slice(&lbl[..n]);
+    let hdr = Aep8Header {
+        magic: AEP8_MAGIC,
+        abi_version: 8,
+        required_caps: CapPerm::FB_PRESENT,
+        stack_pages: 8,
+        entry_offset: 0x1000,
+        code_size: 0,
+        crc32: 0,
+        name,
+    };
+    attach_surface(hdr, pid, workspace, width, height, stride_px, pixels_ptr, pixel_count, granted_caps)
+}
+
 fn make_name(src: &[u8]) -> [u8; 28] {
     let mut buf = [0u8; 28];
     let n = src.len().min(28);
@@ -196,7 +248,7 @@ pub fn register_builtin_manifests() {
         crc32: 0,
         name: make_name(b"terminal.aep"),
     };
-    let explorer = Aep8Header {
+    let filemanager = Aep8Header {
         magic: AEP8_MAGIC,
         abi_version: 8,
         required_caps: CapPerm::FB_PRESENT | CapPerm::FS_READ | CapPerm::FS_WRITE,
@@ -204,7 +256,7 @@ pub fn register_builtin_manifests() {
         entry_offset: 0x1000,
         code_size: 0,
         crc32: 0,
-        name: make_name(b"explorer.aep"),
+        name: make_name(b"filemanager.aep"),
     };
     let apm = Aep8Header {
         magic: AEP8_MAGIC,
@@ -221,7 +273,7 @@ pub fn register_builtin_manifests() {
     let st = unsafe { &mut *REGISTRY.0.get() };
     st.apps[0] = firefox;
     st.apps[1] = terminal;
-    st.apps[2] = explorer;
+    st.apps[2] = filemanager;
     st.apps[3] = apm;
     st.count = 4;
 
@@ -256,11 +308,11 @@ pub fn register_builtin_manifests() {
         pid: 6,
         workspace: 2,
         dirty: 1,
-        width: 420,
-        height: 280,
-        stride_px: 420,
-        granted_caps: explorer.required_caps,
-        header: explorer,
+        width: 460,
+        height: 240,
+        stride_px: 460,
+        granted_caps: filemanager.required_caps,
+        header: filemanager,
         pixels_ptr: core::ptr::null(),
         pixel_count: 0,
     };

@@ -5,6 +5,7 @@
 
 use abanto_abi::{
     ieee_crc32, BlockWriteFn, CapPerm, CapabilityToken, NativeCacheHeader, SavedHardwareProfile,
+    VfsDirEntry, VfsDirKind, VfsDirSnapshot, AFS9_SNAP_MAGIC, MAX_VFS_ENTRIES,
 };
 use core::cell::UnsafeCell;
 
@@ -179,4 +180,60 @@ pub fn load_verified_profile() -> Option<SavedHardwareProfile> {
         return Some(vol.backup);
     }
     None
+}
+
+fn make_vfs_entry(dir_kind: VfsDirKind, name: &[u8], tag: &[u8], size_bytes: u32, crc32: u32) -> VfsDirEntry {
+    let mut e = VfsDirEntry::empty();
+    e.dir_kind = dir_kind as u8;
+    e.entry_flags = 1;
+    let nlen = name.len().min(e.name.len());
+    e.name_len = nlen as u8;
+    e.name[..nlen].copy_from_slice(&name[..nlen]);
+    let tlen = tag.len().min(e.tag.len());
+    e.tag_len = tlen as u8;
+    e.tag[..tlen].copy_from_slice(&tag[..tlen]);
+    e.size_bytes = size_bytes;
+    e.crc32 = crc32;
+    e
+}
+
+/// Populates a zero-copy `VfsDirSnapshot` listing `/system`, `/driver`, and `/app`
+/// for `filemanager.aep` and `terminal.aep` without crossing into kernel internals.
+pub fn populate_vfs_snapshot(snap: &mut VfsDirSnapshot) {
+    // SAFETY: Read-only access to committed AFS24 superblock.
+    let vol = unsafe { &*VOLUME.0.get() };
+    *snap = VfsDirSnapshot::empty();
+    snap.magic = AFS9_SNAP_MAGIC;
+    snap.generation = (vol.superblock.commit_generation as u32).max(1);
+    snap.active_dir = VfsDirKind::System as u8;
+
+    let prof_size = core::mem::size_of::<SavedHardwareProfile>() as u32;
+    let cache_size = core::mem::size_of::<NativeCacheHeader>() as u32;
+    let prof_crc = vol.superblock.profile_crc32;
+    let cache_crc = vol.native_cache.header_crc32;
+
+    let items: [VfsDirEntry; 12] = [
+        // /system
+        make_vfs_entry(VfsDirKind::System, b"abanto-kernel.akb", b"AKB9-IR", 512, 0),
+        make_vfs_entry(VfsDirKind::System, b"abanto-os.aos", b"AOS9", 32768, 0),
+        make_vfs_entry(VfsDirKind::System, b"abanto-drivers.adm", b"ADM9", 24576, 0),
+        make_vfs_entry(VfsDirKind::System, b"asutra-gui.aui", b"AUI9", 65536, 0),
+        make_vfs_entry(VfsDirKind::System, b"hardware.profile", b"AHWP9", prof_size, prof_crc),
+        make_vfs_entry(VfsDirKind::System, b"native.cache", b"AKNC9", cache_size, cache_crc),
+        // /driver
+        make_vfs_entry(VfsDirKind::Driver, b"usb_xhci_hid.adm", b"ADM9-USB", 20480, 0),
+        make_vfs_entry(VfsDirKind::Driver, b"ps2_i8042.adm", b"ADM9-PS2", 16384, 0),
+        make_vfs_entry(VfsDirKind::Driver, b"i2c_touchpad.adm", b"ADM9-I2C", 18432, 0),
+        // /app
+        make_vfs_entry(VfsDirKind::App, b"terminal.aep", b"AEP9-CLI", 24576, 0),
+        make_vfs_entry(VfsDirKind::App, b"firefox.aep", b"AEP9-WEB", 28672, 0),
+        make_vfs_entry(VfsDirKind::App, b"filemanager.aep", b"AEP9-VFS", 24576, 0),
+    ];
+
+    let mut idx = 0usize;
+    while idx < items.len() && idx < MAX_VFS_ENTRIES {
+        snap.entries[idx] = items[idx];
+        idx += 1;
+    }
+    snap.count = idx as u32;
 }

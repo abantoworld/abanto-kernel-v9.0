@@ -12,6 +12,16 @@ GPT + FAT32 UEFI disk image containing:
   /system/abanto-drivers.adm
   /system/asutra-gui.aui
   /system/hardware.profile (optional, when present)
+  /driver/usb_xhci_hid.adm
+  /driver/ps2_i8042.adm
+  /driver/i2c_touchpad.adm
+  /driver/storage_nvme_ahci.adm
+  /driver/net_eth_wifi.adm
+  /driver/audio_hda.adm
+  /driver/gpu_display.adm
+  /app/terminal.aep
+  /app/firefox.aep
+  /app/filemanager.aep
 """
 
 from __future__ import annotations
@@ -60,7 +70,13 @@ def audit_workspace(root: Path) -> bool:
         "0x" + "FEC00000",
     ]
     ok = True
-    for rs in sorted((root / "crates").rglob("*.rs")):
+    scan_dirs = [root / "crates", root / "driver", root / "app"]
+    rs_files: List[Path] = []
+    for sdir in scan_dirs:
+        if sdir.exists():
+            rs_files.extend(sorted(sdir.rglob("*.rs")))
+
+    for rs in rs_files:
         text = rs.read_text(encoding="utf-8")
         if rs.name == "lib.rs":
             if "#![no_std]" not in text:
@@ -90,6 +106,55 @@ def audit_workspace(root: Path) -> bool:
                 if ui_tok in text:
                     print(f"[AUDIT FAIL] Kernel/GUI independence violated ({ui_tok!r}) in {rs}")
                     ok = False
+
+    for layer_dir in (root / "driver", root / "app"):
+        if layer_dir.exists():
+            for cargo in sorted(layer_dir.glob("*/Cargo.toml")):
+                ctext = cargo.read_text(encoding="utf-8")
+                for forbidden in ("abanto-kernel", "abanto-os", "abanto-drivers", "asutra-gui"):
+                    if forbidden in ctext:
+                        print(f"[AUDIT FAIL] Cross-layer coupling ({forbidden}) in {cargo}")
+                        ok = False
+
+    abi_lib = root / "crates" / "abanto-abi" / "src" / "lib.rs"
+    if abi_lib.exists():
+        atext = abi_lib.read_text(encoding="utf-8")
+        for req_tok in (
+            "ABANTO_ABI_VERSION",
+            "enum AbiStatus",
+            "offset_of!",
+            "size_of::<",
+            "KernelServiceVTable",
+            "BlockDeviceOps",
+            "UsbHostOps",
+            "HidInputOps",
+            "NetDeviceOps",
+            "AudioDeviceOps",
+            "DisplayDeviceOps",
+        ):
+            if req_tok not in atext:
+                print(f"[AUDIT FAIL] abanto-abi missing ABI stability guard {req_tok!r}")
+                ok = False
+
+    abi_mod_dirs = (
+        root / "driver",
+        root / "app",
+        root / "crates" / "abanto-drivers",
+        root / "crates" / "abanto-os",
+        root / "crates" / "asutra-gui",
+    )
+    unstable_c_abi_tokens = ("&str", "Vec<", "String", "Option<", "Result<", "&[")
+    for mdir in abi_mod_dirs:
+        if mdir.exists():
+            for rs in sorted(mdir.rglob("*.rs")):
+                mtext = rs.read_text(encoding="utf-8")
+                for m in re.finditer(r'extern\s+"C"\s+fn\s+[A-Za-z0-9_]+\s*\(([^)]*)\)\s*(?:->\s*([^{;]+))?[{;]', mtext, re.DOTALL):
+                    sig = m.group(0)
+                    for utok in unstable_c_abi_tokens:
+                        if utok in sig:
+                            print(f"[AUDIT FAIL] Rust-unstable type {utok!r} in extern \"C\" signature in {rs}")
+                            ok = False
+
     gui_lib = root / "crates" / "asutra-gui" / "src" / "lib.rs"
     if gui_lib.exists():
         gui_text = gui_lib.read_text(encoding="utf-8")
@@ -104,7 +169,7 @@ def audit_workspace(root: Path) -> bool:
                 print(f"[AUDIT FAIL] abanto-loader missing native emitter {fn_name}")
                 ok = False
     if ok:
-        print("[AUDIT OK] All crates pass #![no_std], zero-heap, deny(unsafe_op_in_unsafe_fn), zero-hardcoded-MMIO, multi-ISA synth, and Kernel!=OS!=GUI independence checks.")
+        print("[AUDIT OK] All crates, driver/*.adm, and app/*.aep pass #![no_std], zero-heap, deny(unsafe_op_in_unsafe_fn), zero-hardcoded-MMIO, multi-ISA synth, C-ABI freeze, and Kernel!=OS!=Drivers!=GUI!=Apps isolation checks.")
     return ok
 
 
@@ -291,7 +356,7 @@ def build_pure_python_fat32(esp_sectors: int, esp_files: List[Tuple[str, str, by
     Pure-Python spec-compliant FAT32 formatter (sectors_per_cluster = 1 so
     cluster count >= 65525 for OVMF/EDK2 compatibility).
     `esp_files` items: (folder_path, filename, content_bytes)
-      folder_path in ("", "EFI/BOOT", "system")
+      folder_path in ("", "EFI/BOOT", "system", "driver", "app")
     """
     bps = 512
     spc = 1
@@ -335,7 +400,7 @@ def build_pure_python_fat32(esp_sectors: int, esp_files: List[Tuple[str, str, by
     fsi[0:4] = b"RRaA"
     fsi[484:488] = b"rrAa"
     struct.pack_into("<I", fsi, 488, total_clusters - 16)
-    struct.pack_into("<I", fsi, 492, 6)
+    struct.pack_into("<I", fsi, 492, 8)
     fsi[510:512] = b"\x55\xAA"
     esp[512:1024] = fsi
     esp[7 * 512:8 * 512] = fsi
@@ -355,11 +420,11 @@ def build_pure_python_fat32(esp_sectors: int, esp_files: List[Tuple[str, str, by
     set_fat(0, 0x0FFFFFF8)
     set_fat(1, 0x0FFFFFFF)
 
-    # Reserve clusters for root(2), EFI(3), EFI/BOOT(4), system(5)
-    ROOT_C, EFI_C, BOOT_C, SYS_C = 2, 3, 4, 5
-    for c in (ROOT_C, EFI_C, BOOT_C, SYS_C):
+    # Reserve clusters for root(2), EFI(3), EFI/BOOT(4), system(5), driver(6), app(7)
+    ROOT_C, EFI_C, BOOT_C, SYS_C, DRV_C, APP_C = 2, 3, 4, 5, 6, 7
+    for c in (ROOT_C, EFI_C, BOOT_C, SYS_C, DRV_C, APP_C):
         set_fat(c, 0x0FFFFFFF)
-    next_cluster = 6
+    next_cluster = 8
 
     def write_chain(data: bytes) -> int:
         nonlocal next_cluster
@@ -376,10 +441,28 @@ def build_pure_python_fat32(esp_sectors: int, esp_files: List[Tuple[str, str, by
         next_cluster += n_clusters
         return start
 
+    def write_dir_chain(first_c: int, data: bytes) -> None:
+        nonlocal next_cluster
+        n_clusters = max(1, (len(data) + bps - 1) // bps)
+        cur = first_c
+        for i in range(n_clusters):
+            chunk = data[i * bps:(i + 1) * bps]
+            co = cluster_off(cur)
+            esp[co:co + len(chunk)] = chunk
+            if i + 1 < n_clusters:
+                nxt = next_cluster
+                next_cluster += 1
+                set_fat(cur, nxt)
+                cur = nxt
+            else:
+                set_fat(cur, 0x0FFFFFFF)
+
     root_dir = bytearray()
     root_dir.extend(make_sfn_entry(b"ABANTO-ESP ", 0x08, 0, 0))
     root_dir.extend(encode_dir_entry("EFI", b"EFI        ", 0x10, EFI_C, 0))
     root_dir.extend(encode_dir_entry("system", b"SYSTEM     ", 0x10, SYS_C, 0))
+    root_dir.extend(encode_dir_entry("driver", b"DRIVER     ", 0x10, DRV_C, 0))
+    root_dir.extend(encode_dir_entry("app", b"APP        ", 0x10, APP_C, 0))
 
     efi_dir = bytearray()
     efi_dir.extend(make_sfn_entry(b".          ", 0x10, EFI_C, 0))
@@ -393,6 +476,14 @@ def build_pure_python_fat32(esp_sectors: int, esp_files: List[Tuple[str, str, by
     sys_dir = bytearray()
     sys_dir.extend(make_sfn_entry(b".          ", 0x10, SYS_C, 0))
     sys_dir.extend(make_sfn_entry(b"..         ", 0x10, 0, 0))
+
+    drv_dir = bytearray()
+    drv_dir.extend(make_sfn_entry(b".          ", 0x10, DRV_C, 0))
+    drv_dir.extend(make_sfn_entry(b"..         ", 0x10, 0, 0))
+
+    app_dir = bytearray()
+    app_dir.extend(make_sfn_entry(b".          ", 0x10, APP_C, 0))
+    app_dir.extend(make_sfn_entry(b"..         ", 0x10, 0, 0))
 
     def to_sfn(name: str, idx: int) -> bytes:
         base, dot, ext = name.rpartition(".")
@@ -413,11 +504,17 @@ def build_pure_python_fat32(esp_sectors: int, esp_files: List[Tuple[str, str, by
             boot_dir.extend(ent)
         elif folder == "system":
             sys_dir.extend(ent)
+        elif folder == "driver":
+            drv_dir.extend(ent)
+        elif folder == "app":
+            app_dir.extend(ent)
 
-    esp[cluster_off(ROOT_C):cluster_off(ROOT_C) + min(len(root_dir), bps)] = root_dir[:bps]
-    esp[cluster_off(EFI_C):cluster_off(EFI_C) + min(len(efi_dir), bps)] = efi_dir[:bps]
-    esp[cluster_off(BOOT_C):cluster_off(BOOT_C) + min(len(boot_dir), bps)] = boot_dir[:bps]
-    esp[cluster_off(SYS_C):cluster_off(SYS_C) + min(len(sys_dir), bps)] = sys_dir[:bps]
+    write_dir_chain(ROOT_C, bytes(root_dir))
+    write_dir_chain(EFI_C, bytes(efi_dir))
+    write_dir_chain(BOOT_C, bytes(boot_dir))
+    write_dir_chain(SYS_C, bytes(sys_dir))
+    write_dir_chain(DRV_C, bytes(drv_dir))
+    write_dir_chain(APP_C, bytes(app_dir))
     return bytes(esp)
 
 
@@ -428,7 +525,7 @@ def build_esp_with_mtools(esp_sectors: int, esp_files: List[Tuple[str, str, byte
         esp_path = Path(tmp) / "esp.img"
         esp_path.write_bytes(b"\x00" * (esp_sectors * 512))
         subprocess.run(["mkfs.fat", "-F", "32", "-n", "ABANTO-ESP", str(esp_path)], check=True, stdout=subprocess.DEVNULL)
-        subprocess.run(["mmd", "-i", str(esp_path), "::/EFI", "::/EFI/BOOT", "::/system"], check=True)
+        subprocess.run(["mmd", "-i", str(esp_path), "::/EFI", "::/EFI/BOOT", "::/system", "::/driver", "::/app"], check=True)
         for folder, fname, content in esp_files:
             src = Path(tmp) / fname
             src.write_bytes(content)
@@ -441,6 +538,8 @@ def pack_image(root: Path, slices_dir: Path, out_path: Path) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     dist = root / "dist"
     dist.mkdir(parents=True, exist_ok=True)
+    (dist / "driver").mkdir(parents=True, exist_ok=True)
+    (dist / "app").mkdir(parents=True, exist_ok=True)
 
     # Remove any legacy per-ISA split files from dist/
     for pattern in ("*-x86_64.*", "*-aarch64.*", "*-riscv64.*"):
@@ -530,16 +629,48 @@ def pack_image(root: Path, slices_dir: Path, out_path: Path) -> None:
     adm_bytes = build_universal(b"ADM9", "abanto-drivers", ".elf", b"ADM9-PRELINK", require_elf=True)
     aui_bytes = build_universal(b"AUI9", "asutra-gui", ".elf", b"AUI9-PRELINK", require_elf=True)
 
+    drv_usb_bytes = build_universal(b"ADM9", "usb-xhci-hid", ".elf", b"ADM9-USB-XHCI", require_elf=True)
+    drv_ps2_bytes = build_universal(b"ADM9", "ps2-i8042", ".elf", b"ADM9-PS2-I8042", require_elf=True)
+    drv_i2c_bytes = build_universal(b"ADM9", "i2c-touchpad", ".elf", b"ADM9-I2C-TPAD", require_elf=True)
+    drv_stor_bytes = build_universal(b"ADM9", "storage-nvme-ahci", ".elf", b"ADM9-STORAGE", require_elf=True)
+    drv_net_bytes = build_universal(b"ADM9", "net-eth-wifi", ".elf", b"ADM9-NETWORK", require_elf=True)
+    drv_audio_bytes = build_universal(b"ADM9", "audio-hda", ".elf", b"ADM9-AUDIO", require_elf=True)
+    drv_gpu_bytes = build_universal(b"ADM9", "gpu-display", ".elf", b"ADM9-DISPLAY", require_elf=True)
+
+    app_term_bytes = build_universal(b"AEP9", "terminal", ".elf", b"AEP9-TERMINAL", require_elf=True)
+    app_ff_bytes = build_universal(b"AEP9", "firefox", ".elf", b"AEP9-FIREFOX", require_elf=True)
+    app_fm_bytes = build_universal(b"AEP9", "filemanager", ".elf", b"AEP9-FILEMGR", require_elf=True)
+
     (dist / "abanto-kernel.akb").write_bytes(akb_bytes)
     (dist / "abanto-os.aos").write_bytes(aos_bytes)
     (dist / "abanto-drivers.adm").write_bytes(adm_bytes)
     (dist / "asutra-gui.aui").write_bytes(aui_bytes)
+    (dist / "driver" / "usb_xhci_hid.adm").write_bytes(drv_usb_bytes)
+    (dist / "driver" / "ps2_i8042.adm").write_bytes(drv_ps2_bytes)
+    (dist / "driver" / "i2c_touchpad.adm").write_bytes(drv_i2c_bytes)
+    (dist / "driver" / "storage_nvme_ahci.adm").write_bytes(drv_stor_bytes)
+    (dist / "driver" / "net_eth_wifi.adm").write_bytes(drv_net_bytes)
+    (dist / "driver" / "audio_hda.adm").write_bytes(drv_audio_bytes)
+    (dist / "driver" / "gpu_display.adm").write_bytes(drv_gpu_bytes)
+    (dist / "app" / "terminal.aep").write_bytes(app_term_bytes)
+    (dist / "app" / "firefox.aep").write_bytes(app_ff_bytes)
+    (dist / "app" / "filemanager.aep").write_bytes(app_fm_bytes)
 
     esp_files: List[Tuple[str, str, bytes]] = [
         ("system", "abanto-kernel.akb", akb_bytes),
         ("system", "abanto-os.aos", aos_bytes),
         ("system", "abanto-drivers.adm", adm_bytes),
         ("system", "asutra-gui.aui", aui_bytes),
+        ("driver", "usb_xhci_hid.adm", drv_usb_bytes),
+        ("driver", "ps2_i8042.adm", drv_ps2_bytes),
+        ("driver", "i2c_touchpad.adm", drv_i2c_bytes),
+        ("driver", "storage_nvme_ahci.adm", drv_stor_bytes),
+        ("driver", "net_eth_wifi.adm", drv_net_bytes),
+        ("driver", "audio_hda.adm", drv_audio_bytes),
+        ("driver", "gpu_display.adm", drv_gpu_bytes),
+        ("app", "terminal.aep", app_term_bytes),
+        ("app", "firefox.aep", app_ff_bytes),
+        ("app", "filemanager.aep", app_fm_bytes),
     ]
 
     profile_path = dist / "hardware.profile"

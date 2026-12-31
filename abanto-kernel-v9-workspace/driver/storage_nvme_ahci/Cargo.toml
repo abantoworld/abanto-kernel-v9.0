@@ -1,0 +1,12 @@
+[package]
+name = "abanto-drv-storage-nvme-ahci"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+abanto-abi = { path = "../../crates/abanto-abi" }
+
+[lib]
+path = "src/lib.rs"
+crate-type = ["staticlib", "rlib"]

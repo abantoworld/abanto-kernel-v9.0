@@ -130,6 +130,10 @@ jobs:
           )
           verify_fat(dist / "abanto-os.aos", b"AOS9", require_elf=True)
           verify_fat(dist / "abanto-drivers.adm", b"ADM9", require_elf=True)
+          for drv_name in ("usb_xhci_hid.adm", "ps2_i8042.adm", "i2c_touchpad.adm", "storage_nvme_ahci.adm", "net_eth_wifi.adm", "audio_hda.adm", "gpu_display.adm"):
+              verify_fat(dist / "driver" / drv_name, b"ADM9", require_elf=True)
+          for app_name in ("terminal.aep", "firefox.aep", "filemanager.aep"):
+              verify_fat(dist / "app" / app_name, b"AEP9", require_elf=True)
 
           # 4. Verify all 3 pure #![no_std] synthesizing UEFI loaders
           for efi_name in ("BOOTX64.EFI", "BOOTAA64.EFI", "BOOTRISCV64.EFI"):
@@ -277,6 +281,8 @@ jobs:
             abanto-kernel-v9-workspace/dist/abanto-os.aos
             abanto-kernel-v9-workspace/dist/abanto-drivers.adm
             abanto-kernel-v9-workspace/dist/asutra-gui.aui
+            abanto-kernel-v9-workspace/dist/driver/*.adm
+            abanto-kernel-v9-workspace/dist/app/*.aep
             abanto-kernel-v9-workspace/dist/abanto-v9-uefi.img
             abanto-kernel-v9-workspace/efi/BOOT/BOOTX64.EFI
             abanto-kernel-v9-workspace/efi/BOOT/BOOTAA64.EFI

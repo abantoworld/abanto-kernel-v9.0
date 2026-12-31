@@ -26,7 +26,7 @@ pub mod trash;
 pub mod window;
 pub mod xml_ui;
 
-use abanto_abi::{CapPerm, GuiAbiHandshake, GUI_ABI_VERSION};
+use abanto_abi::{AbiStatus, GuiAbiHandshake};
 use core::panic::PanicInfo;
 
 #[inline(always)]
@@ -58,23 +58,20 @@ fn draw_entry_green_bar(fb: &abanto_abi::FbInfo) {
 #[link_section = ".text.entry"]
 pub extern "C" fn asutra_gui_abi_entry(handshake: *const GuiAbiHandshake) -> i32 {
     if handshake.is_null() {
-        return -1;
+        return AbiStatus::NullPointer as i32;
     }
     // SAFETY: Caller passes a valid 16-byte aligned `GuiAbiHandshake` across the C ABI boundary.
     let hs = unsafe { &*handshake };
-    if hs.abi_version != GUI_ABI_VERSION {
-        return -2;
-    }
-    // Zero-trust gate: refuse to touch framebuffer memory without `CapPerm::FB_PRESENT`.
-    if !hs.surface.cap.has_perm(CapPerm::FB_PRESENT) {
-        return -3;
+    let abi_rc = hs.verify_abi(core::mem::size_of::<GuiAbiHandshake>());
+    if abi_rc != AbiStatus::Ok as i32 {
+        return abi_rc;
     }
     if hs.surface.fb.phys_addr == 0
         || hs.surface.fb.width == 0
         || hs.surface.fb.height == 0
         || hs.surface.fb.stride_pixels < hs.surface.fb.width
     {
-        return -4;
+        return AbiStatus::InvalidRingOrStorage as i32;
     }
 
     // Immediate Green (0x0000FF00) checkpoint confirming execution entered `asutra_gui_abi_entry`.

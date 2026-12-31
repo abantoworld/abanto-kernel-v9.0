@@ -14,7 +14,41 @@ pub const ADM9_MAGIC: [u8; 4] = *b"ADM9";
 pub const AUI9_MAGIC: [u8; 4] = *b"AUI9";
 pub const ADM8_MAGIC: [u8; 4] = *b"ADM8";
 pub const AEP8_MAGIC: [u8; 4] = *b"AEP8";
+pub const AEP9_MAGIC: [u8; 4] = *b"AEP9";
 pub const AHWP9_MAGIC: [u8; 8] = *b"AHWP9\0\0\0";
+
+pub const ABANTO_ABI_MAJOR: u16 = 9;
+pub const ABANTO_ABI_MINOR: u16 = 0;
+pub const ABANTO_ABI_VERSION: u32 = 9;
+
+/// Stable C-ABI status codes returned across Kernel <-> Driver / OS / GUI / App boundaries.
+#[repr(i32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AbiStatus {
+    Ok = 0,
+    NullPointer = -1,
+    AbiVersionMismatch = -2,
+    MissingProfileOrCap = -3,
+    InvalidRingOrStorage = -4,
+    InvalidBuffer = -5,
+    ProfileInvalid = -6,
+    UnsupportedOp = -9,
+    StructSizeMismatch = -10,
+    DeviceNotFound = -11,
+    NotFound = -12,
+    StaleHandle = -13,
+}
+
+#[inline]
+pub const fn abi_check_version_and_size(abi_version: u32, struct_size: u32, min_size: usize) -> i32 {
+    if abi_version != ABANTO_ABI_VERSION {
+        return AbiStatus::AbiVersionMismatch as i32;
+    }
+    if struct_size == 0 || (struct_size as usize) < min_size {
+        return AbiStatus::StructSizeMismatch as i32;
+    }
+    AbiStatus::Ok as i32
+}
 
 pub const ISA_X86_64: u32 = 1;
 pub const ISA_AARCH64: u32 = 2;
@@ -750,6 +784,56 @@ impl SavedHardwareProfile {
     pub fn verify(&self) -> bool {
         self.magic == AHWP9_MAGIC && self.version == 9 && self.crc32 == self.compute_crc32()
     }
+
+    pub fn verify_abi(&self, reported_size: usize) -> i32 {
+        if reported_size < core::mem::size_of::<Self>() {
+            return AbiStatus::StructSizeMismatch as i32;
+        }
+        if self.version != ABANTO_ABI_VERSION {
+            return AbiStatus::AbiVersionMismatch as i32;
+        }
+        if self.magic != AHWP9_MAGIC || self.crc32 != self.compute_crc32() {
+            return AbiStatus::ProfileInvalid as i32;
+        }
+        AbiStatus::Ok as i32
+    }
+}
+
+impl BootHandoff {
+    pub fn verify_abi(&self, reported_size: usize) -> i32 {
+        if reported_size < core::mem::size_of::<Self>() {
+            return AbiStatus::StructSizeMismatch as i32;
+        }
+        AbiStatus::Ok as i32
+    }
+}
+
+/// Generic PCIe / ACPI / DTB class-code tuple matcher (`0xFF` acts as a wildcard).
+#[inline]
+pub const fn node_matches_class(
+    node: &HardwareNode,
+    class_code: u8,
+    subclass: u8,
+    prog_if: u8,
+) -> bool {
+    let cls_ok = class_code == 0xFF || node.class_code == class_code;
+    let sub_ok = subclass == 0xFF || node.subclass == subclass;
+    let pif_ok = prog_if == 0xFF || node.prog_if == prog_if;
+    node.present != 0 && cls_ok && sub_ok && pif_ok
+}
+
+/// Generic `UniversalDevice` PCIe / ACPI / DTB class-code tuple matcher (`0xFF` wildcard).
+#[inline]
+pub const fn udev_matches_class(
+    dev: &UniversalDevice,
+    class_code: u8,
+    subclass: u8,
+    prog_if: u8,
+) -> bool {
+    let cls_ok = class_code == 0xFF || dev.class_code == class_code;
+    let sub_ok = subclass == 0xFF || dev.subclass == subclass;
+    let pif_ok = prog_if == 0xFF || dev.prog_if == prog_if;
+    dev.present != 0 && cls_ok && sub_ok && pif_ok
 }
 
 /// Pure `#![no_std]` IEEE 802.3 CRC32 (no heap, no lookup table required).
@@ -930,11 +1014,155 @@ pub const HID_OP_KEY: u32 = 0x484B_0001;
 pub const HID_OP_MOUSE: u32 = 0x484D_0002;
 pub const HID_OP_HOTPLUG: u32 = 0x4850_0003;
 pub const HID_OP_HEARTBEAT: u32 = 0x4842_0004;
+pub const HID_OP_TOUCHPAD: u32 = 0x4854_0005;
+pub const HID_OP_SCROLL: u32 = 0x4853_0006;
+
+/// Out-of-band GUI & Ring-3 App coordination opcodes carried over `SpscRing<IpcMessage, 64>`.
+pub const ABI_OP_ATTACH_APP_SURFACE: u32 = 0x4145_5001;
+pub const APP_IPC_OP_THEME_CYCLE: u32 = 0x4150_0001;
+pub const APP_IPC_OP_VFS_SYNC: u32 = 0x4150_0002;
+pub const APP_IPC_OP_NAV_URL: u32 = 0x4150_0003;
+pub const ABI_OP_DEVICE_ADDED: u32 = 0x4445_0001;
+pub const ABI_OP_DEVICE_REMOVED: u32 = 0x4445_0002;
+
+/// Reserved invalid dynamic driver ID (`0` is never assigned by `DriverSlotTable`).
+pub const INVALID_DRIVER_ID: u32 = 0;
+pub const MAX_DRIVER_SLOTS: usize = 64;
+
+/// Generation-tagged dynamic driver handle: `(generation: u16 << 16) | (slot_index: u16)`.
+/// Valid handles always carry `generation >= 1` so `raw() != INVALID_DRIVER_ID`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DriverHandle(pub u32);
+
+impl DriverHandle {
+    pub const INVALID: Self = Self(INVALID_DRIVER_ID);
+
+    #[inline]
+    pub const fn encode(generation: u16, slot_index: u16) -> Option<Self> {
+        if generation == 0 {
+            return None;
+        }
+        let raw = ((generation as u32) << 16) | (slot_index as u32);
+        if raw == INVALID_DRIVER_ID {
+            None
+        } else {
+            Some(Self(raw))
+        }
+    }
+
+    #[inline]
+    pub const fn from_raw(raw: u32) -> Option<Self> {
+        if raw == INVALID_DRIVER_ID || ((raw >> 16) as u16) == 0 {
+            None
+        } else {
+            Some(Self(raw))
+        }
+    }
+
+    #[inline]
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+
+    #[inline]
+    pub const fn generation(self) -> u16 {
+        (self.0 >> 16) as u16
+    }
+
+    #[inline]
+    pub const fn slot_index(self) -> u16 {
+        (self.0 & 0xFFFF) as u16
+    }
+
+    #[inline]
+    pub const fn is_valid(self) -> bool {
+        self.0 != INVALID_DRIVER_ID && self.generation() != 0
+    }
+}
+
+/// Lightweight live hot-plug broadcast event shared with OS, GUI, and `.aep` apps.
+#[repr(C, u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceEvent {
+    Added { driver_id: u32, class_code: u8 } = 1,
+    Removed { driver_id: u32 } = 2,
+}
+
+impl DeviceEvent {
+    #[inline]
+    pub const fn driver_id(self) -> u32 {
+        match self {
+            Self::Added { driver_id, .. } => driver_id,
+            Self::Removed { driver_id } => driver_id,
+        }
+    }
+
+    #[inline]
+    pub const fn to_ipc_message(self, token: CapabilityToken) -> IpcMessage {
+        let mut msg = IpcMessage::empty();
+        msg.src_pid = 2;
+        msg.dst_pid = 3;
+        msg.cap_slot = token.slot_id;
+        msg.token = token;
+        match self {
+            Self::Added { driver_id, class_code } => {
+                msg.opcode = ABI_OP_DEVICE_ADDED;
+                msg.payload_crc = driver_id;
+                msg.arg0 = driver_id as u64;
+                msg.arg1 = class_code as u64;
+                msg.payload[0] = ((class_code as u64) << 32) | 1u64;
+            }
+            Self::Removed { driver_id } => {
+                msg.opcode = ABI_OP_DEVICE_REMOVED;
+                msg.payload_crc = driver_id;
+                msg.arg0 = driver_id as u64;
+                msg.arg1 = 0;
+                msg.payload[0] = 0;
+            }
+        }
+        msg
+    }
+
+    #[inline]
+    pub const fn from_ipc_message(msg: &IpcMessage) -> Option<Self> {
+        if msg.opcode == ABI_OP_DEVICE_ADDED {
+            let driver_id = msg.arg0 as u32;
+            if driver_id == INVALID_DRIVER_ID {
+                return None;
+            }
+            Some(Self::Added {
+                driver_id,
+                class_code: (msg.arg1 & 0xFF) as u8,
+            })
+        } else if msg.opcode == ABI_OP_DEVICE_REMOVED {
+            let driver_id = msg.arg0 as u32;
+            if driver_id == INVALID_DRIVER_ID {
+                return None;
+            }
+            Some(Self::Removed { driver_id })
+        } else {
+            None
+        }
+    }
+}
 
 /// Block-device atomic write-back function exported across `OS <-> Driver` boundary.
 pub type BlockWriteFn = extern "C" fn(*const CapabilityToken, u64, *const u8, usize) -> i32;
 
-/// Driver module (`abanto-drivers.adm`) ABI operations.
+/// Canonical C-ABI entry function pointer for standalone `.adm` drivers.
+pub type DriverAbiEntryFn = extern "C" fn(*mut DriverAbiRequest) -> i32;
+
+/// Canonical C-ABI hot-plug callback pointer for `.adm` drivers.
+pub type DriverHotplugFn = extern "C" fn(*const HotPlugEvent) -> i32;
+
+/// Canonical C-ABI clean device detach/cleanup callback pointer for `.adm` drivers.
+pub type DriverDetachFn = extern "C" fn(driver_id: u32) -> i32;
+
+/// Canonical C-ABI entry function pointer for standalone `abanto-os.aos`.
+pub type OsAbiEntryFn = extern "C" fn(*mut OsAbiRequest) -> i32;
+
+/// Driver module (`abanto-drivers.adm` / `/driver/*.adm`) ABI operations.
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DriverAbiOp {
@@ -942,9 +1170,13 @@ pub enum DriverAbiOp {
     HotPlug = 2,
     PollHid = 3,
     BlockWrite = 4,
+    InitWithServices = 5,
+    Detach = 6,
 }
 
-/// Request block passed to standalone `abanto-drivers.adm` (`ET_DYN` ELF64 PIE).
+/// Request block passed to standalone `.adm` driver modules (`ET_DYN` ELF64 PIE).
+/// Fields 0..144 are permanently frozen; extensions may only append after `_reserved`
+/// and increase `struct_size`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct DriverAbiRequest {
@@ -959,6 +1191,39 @@ pub struct DriverAbiRequest {
     pub profile_ptr: *const SavedHardwareProfile,
     pub hid_ring: *const SpscRing<IpcMessage, 64>,
     pub buf_ptr: *const u8,
+    pub struct_size: u32,
+    pub _reserved: u32,
+}
+
+impl DriverAbiRequest {
+    pub const fn empty() -> Self {
+        Self {
+            abi_version: ABANTO_ABI_VERSION,
+            op: 0,
+            result: 0,
+            bound_count: 0,
+            lba: 0,
+            buf_len: 0,
+            token: CapabilityToken::empty(),
+            hotplug: HotPlugEvent {
+                kind: HotPlugKind::PcieHotPlug,
+                attached: 0,
+                port_id: 0,
+                generation: 0,
+                token: CapabilityToken::empty(),
+            },
+            profile_ptr: core::ptr::null(),
+            hid_ring: core::ptr::null(),
+            buf_ptr: core::ptr::null(),
+            struct_size: core::mem::size_of::<Self>() as u32,
+            _reserved: 0,
+        }
+    }
+
+    #[inline]
+    pub const fn validate_abi(&self) -> i32 {
+        abi_check_version_and_size(self.abi_version, self.struct_size, core::mem::size_of::<Self>())
+    }
 }
 
 /// OS service (`abanto-os.aos`) ABI operations.
@@ -968,9 +1233,13 @@ pub enum OsAbiOp {
     InitSmp = 1,
     Afs24Persist = 2,
     SpawnAep = 3,
+    ListVfs = 4,
+    HotPlugNotify = 5,
 }
 
 /// Request block passed to standalone `abanto-os.aos` (`ET_DYN` ELF64 PIE).
+/// Fields 0..88 are permanently frozen; extensions may only append after `_reserved`
+/// and increase `struct_size`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct OsAbiRequest {
@@ -985,6 +1254,33 @@ pub struct OsAbiRequest {
     pub profile_ptr: *const SavedHardwareProfile,
     pub cache_ptr: *const NativeCacheHeader,
     pub block_write_addr: u64,
+    pub struct_size: u32,
+    pub _reserved: u32,
+}
+
+impl OsAbiRequest {
+    pub const fn empty() -> Self {
+        Self {
+            abi_version: ABANTO_ABI_VERSION,
+            op: 0,
+            smp_cpu_count: 1,
+            _pad: [0; 3],
+            result: 0,
+            afs24_generation: 0,
+            active_procs: 0,
+            storage_cap: CapabilityToken::empty(),
+            profile_ptr: core::ptr::null(),
+            cache_ptr: core::ptr::null(),
+            block_write_addr: 0,
+            struct_size: core::mem::size_of::<Self>() as u32,
+            _reserved: 0,
+        }
+    }
+
+    #[inline]
+    pub const fn validate_abi(&self) -> i32 {
+        abi_check_version_and_size(self.abi_version, self.struct_size, core::mem::size_of::<Self>())
+    }
 }
 
 /// Read-only hardware discovery telemetry exported across the `Kernel -> GUI` ABI.
@@ -1062,5 +1358,1351 @@ pub struct GuiAbiHandshake {
     pub telemetry: KernelTelemetryView,
 }
 
+impl GuiAbiHandshake {
+    #[inline]
+    pub fn verify_abi(&self, reported_size: usize) -> i32 {
+        if reported_size < core::mem::size_of::<Self>() {
+            return AbiStatus::StructSizeMismatch as i32;
+        }
+        if self.abi_version != ABANTO_ABI_VERSION {
+            return AbiStatus::AbiVersionMismatch as i32;
+        }
+        if !self.surface.cap.has_perm(CapPerm::FB_PRESENT) {
+            return AbiStatus::MissingProfileOrCap as i32;
+        }
+        AbiStatus::Ok as i32
+    }
+}
+
 /// Function pointer signature for the independent `asutra-gui.aui` module entry point.
 pub type GuiAbiEntryFn = extern "C" fn(*const GuiAbiHandshake) -> i32;
+
+// ---------------------------------------------------------------------------
+// Independent Ring-3 Application & VFS Snapshot ABI (`OS <-> GUI <-> Apps`)
+// ---------------------------------------------------------------------------
+
+pub const MAX_VFS_ENTRIES: usize = 24;
+pub const AFS9_SNAP_MAGIC: [u8; 4] = *b"AFS9";
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VfsDirKind {
+    System = 1,
+    Driver = 2,
+    App = 3,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VfsDirEntry {
+    pub dir_kind: u8,
+    pub entry_flags: u8, // bit 0: active, bit 1: directory
+    pub name_len: u8,
+    pub tag_len: u8,
+    pub size_bytes: u32,
+    pub crc32: u32,
+    pub tag: [u8; 12],
+    pub name: [u8; 24],
+}
+
+impl VfsDirEntry {
+    pub const fn empty() -> Self {
+        Self {
+            dir_kind: 0,
+            entry_flags: 0,
+            name_len: 0,
+            tag_len: 0,
+            size_bytes: 0,
+            crc32: 0,
+            tag: [0; 12],
+            name: [0; 24],
+        }
+    }
+
+    pub fn name_bytes(&self) -> &[u8] {
+        &self.name[..(self.name_len as usize).min(24)]
+    }
+
+    pub fn tag_bytes(&self) -> &[u8] {
+        &self.tag[..(self.tag_len as usize).min(12)]
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VfsDirSnapshot {
+    pub magic: [u8; 4],
+    pub generation: u32,
+    pub count: u32,
+    pub active_dir: u8,
+    pub _pad: [u8; 3],
+    pub entries: [VfsDirEntry; MAX_VFS_ENTRIES],
+}
+
+impl VfsDirSnapshot {
+    pub const fn empty() -> Self {
+        Self {
+            magic: AFS9_SNAP_MAGIC,
+            generation: 0,
+            count: 0,
+            active_dir: VfsDirKind::System as u8,
+            _pad: [0; 3],
+            entries: [VfsDirEntry::empty(); MAX_VFS_ENTRIES],
+        }
+    }
+}
+
+/// Capability-gated Ring-3 `.aep` surface and zero-copy IPC egress descriptor.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AppSurfaceGrant {
+    pub cap: CapabilityToken,
+    pub pid: u16,
+    pub active_dir: u8,
+    pub _pad0: u8,
+    pub width: u32,
+    pub height: u32,
+    pub stride_px: u32,
+    pub pixels_ptr: *mut u32,
+    pub pixel_count: usize,
+    pub tx_ring: *const SpscRing<IpcMessage, 64>,
+}
+
+impl AppSurfaceGrant {
+    pub const fn empty() -> Self {
+        Self {
+            cap: CapabilityToken::empty(),
+            pid: 0,
+            active_dir: 1,
+            _pad0: 0,
+            width: 0,
+            height: 0,
+            stride_px: 0,
+            pixels_ptr: core::ptr::null_mut(),
+            pixel_count: 0,
+            tx_ring: core::ptr::null(),
+        }
+    }
+}
+
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppAbiOp {
+    Init = 1,
+    TickAndRender = 2,
+    InputKey = 3,
+    InputPointer = 4,
+    VfsSync = 5,
+    DeviceHotPlug = 6,
+}
+
+/// Capability-gated C ABI request passed to standalone `.aep` application binaries.
+/// Fields 0..136 are permanently frozen; extensions may only append after `_reserved`
+/// and increase `struct_size`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AppAbiRequest {
+    pub abi_version: u32,
+    pub op: u32,
+    pub result: i32,
+    pub flags: u32,
+    pub key_char: u8,
+    pub key_mods: u8,
+    pub pointer_buttons: u8,
+    pub _pad0: u8,
+    pub pointer_x: i32,
+    pub pointer_y: i32,
+    pub scroll_dx: i16,
+    pub scroll_dy: i16,
+    pub theme_id: u32,
+    pub surface: AppSurfaceGrant,
+    pub telemetry: *const KernelTelemetryView,
+    pub vfs: *const VfsDirSnapshot,
+    pub struct_size: u32,
+    pub _reserved: u32,
+}
+
+impl AppAbiRequest {
+    pub const fn empty() -> Self {
+        Self {
+            abi_version: ABANTO_ABI_VERSION,
+            op: 0,
+            result: 0,
+            flags: 0,
+            key_char: 0,
+            key_mods: 0,
+            pointer_buttons: 0,
+            _pad0: 0,
+            pointer_x: 0,
+            pointer_y: 0,
+            scroll_dx: 0,
+            scroll_dy: 0,
+            theme_id: 0,
+            surface: AppSurfaceGrant::empty(),
+            telemetry: core::ptr::null(),
+            vfs: core::ptr::null(),
+            struct_size: core::mem::size_of::<Self>() as u32,
+            _reserved: 0,
+        }
+    }
+
+    #[inline]
+    pub const fn validate_abi(&self) -> i32 {
+        abi_check_version_and_size(self.abi_version, self.struct_size, core::mem::size_of::<Self>())
+    }
+}
+
+pub type AppAbiEntryFn = extern "C" fn(*mut AppAbiRequest) -> i32;
+
+/// Frozen C-ABI VTable binding all `extern "C"` module entry points and storage callbacks.
+/// Existing slots must never be reordered or modified; future slots append into `_reserved`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AbantoAbiVTable {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub driver_entry: DriverAbiEntryFn,
+    pub driver_hotplug: DriverHotplugFn,
+    pub os_entry: OsAbiEntryFn,
+    pub gui_entry: GuiAbiEntryFn,
+    pub app_entry: AppAbiEntryFn,
+    pub block_write: BlockWriteFn,
+    pub _reserved: [u64; 4],
+}
+
+impl AbantoAbiVTable {
+    #[inline]
+    pub const fn validate_abi(&self) -> i32 {
+        abi_check_version_and_size(self.abi_version, self.struct_size, core::mem::size_of::<Self>())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Universal PCI Class / Subclass / Prog-IF Matching & Driver Subsystem ABI
+// ---------------------------------------------------------------------------
+
+/// Standard PCI Configuration Space Class, Subclass, and Prog-IF constants
+/// (`0xFF` represents a wildcard for `node_matches_class`).
+#[allow(non_snake_case)]
+pub mod PciClass {
+    pub const WILDCARD: u8 = 0xFF;
+
+    pub const MASS_STORAGE: u8 = 0x01;
+    pub const STORAGE_SCSI_SUB: u8 = 0x00;
+    pub const STORAGE_AHCI_SUB: u8 = 0x06;
+    pub const STORAGE_AHCI_PIF: u8 = 0x01;
+    pub const STORAGE_NVME_SUB: u8 = 0x08;
+    pub const STORAGE_NVME_PIF: u8 = 0x02;
+    pub const STORAGE_UFS_SUB: u8 = 0x09;
+
+    pub const NETWORK: u8 = 0x02;
+    pub const NET_ETHERNET_SUB: u8 = 0x00;
+    pub const NET_WIFI_SUB: u8 = 0x80;
+
+    pub const DISPLAY: u8 = 0x03;
+    pub const DISPLAY_VGA_SUB: u8 = 0x00;
+    pub const DISPLAY_3D_SUB: u8 = 0x02;
+    pub const DISPLAY_OTHER_SUB: u8 = 0x80;
+
+    pub const MULTIMEDIA: u8 = 0x04;
+    pub const AUDIO_AC97_SUB: u8 = 0x01;
+    pub const AUDIO_HDA_SUB: u8 = 0x03;
+
+    pub const INPUT: u8 = 0x09;
+    pub const INPUT_KBD_SUB: u8 = 0x00;
+    pub const INPUT_MOUSE_SUB: u8 = 0x02;
+    pub const INPUT_DIGITIZER_SUB: u8 = 0x05;
+
+    pub const SERIAL_BUS: u8 = 0x0C;
+    pub const SERIAL_SMBUS_SUB: u8 = 0x05;
+    pub const SERIAL_USB_SUB: u8 = 0x03;
+    pub const USB_XHCI_PIF: u8 = 0x30;
+    pub const USB_EHCI_PIF: u8 = 0x20;
+    pub const SERIAL_I2C_SUB: u8 = 0x80;
+}
+
+/// Standardized subsystem categories under which `.adm` drivers register their C-ABI service ops.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubsystemKind {
+    Storage = 1,
+    UsbHost = 2,
+    HidInput = 3,
+    Network = 4,
+    Audio = 5,
+    Display = 6,
+}
+
+/// Log severity levels accepted by `KernelServiceVTable::klog`.
+#[allow(non_snake_case)]
+pub mod KlogLevel {
+    pub const INFO: u32 = 1;
+    pub const WARN: u32 = 2;
+    pub const ERROR: u32 = 3;
+}
+
+/// Canonical C-ABI IRQ handler callback registered via `KernelServiceVTable::register_irq`.
+pub type IrqHandlerFn = extern "C" fn(irq_vector: u32, ctx: *mut core::ffi::c_void) -> i32;
+
+/// Canonical C-ABI `.adm` universal module init entry point.
+pub type DriverModuleInitFn = extern "C" fn(
+    prof: *const SavedHardwareProfile,
+    svc: *const KernelServiceVTable,
+) -> i32;
+
+/// Kernel-provided runtime hardware I/O & DMA service VTable passed to standalone `.adm` drivers.
+/// Existing slots are permanently frozen; extensions only append into `_reserved` and grow `struct_size`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct KernelServiceVTable {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub alloc_dma: extern "C" fn(size: usize, align: usize, out_phys: *mut u64) -> *mut u8,
+    pub free_dma: extern "C" fn(virt_ptr: *mut u8, size: usize) -> i32,
+    pub map_mmio: extern "C" fn(token: *const CapabilityToken, out_virt: *mut u64) -> i32,
+    pub register_irq: extern "C" fn(
+        token: *const CapabilityToken,
+        irq_vector: u32,
+        handler: IrqHandlerFn,
+        ctx: *mut core::ffi::c_void,
+    ) -> i32,
+    pub sleep_ns: extern "C" fn(nanoseconds: u64) -> i32,
+    pub klog: extern "C" fn(level: u32, msg_ptr: *const u8, msg_len: usize) -> i32,
+    pub register_subsystem:
+        extern "C" fn(kind: SubsystemKind, ops_ptr: *const core::ffi::c_void, ops_size: u32) -> i32,
+    pub _reserved: [u64; 4],
+}
+
+impl KernelServiceVTable {
+    #[inline]
+    pub const fn validate_abi(&self) -> i32 {
+        abi_check_version_and_size(self.abi_version, self.struct_size, core::mem::size_of::<Self>())
+    }
+}
+
+/// Standardized Storage Driver VTable (`BlockDeviceOps`: NVMe, AHCI/SATA, UFS, VirtIO-Blk).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct BlockDeviceOps {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub sector_size: u32,
+    pub flags: u32,
+    pub capacity_sectors: u64,
+    pub read_sectors: extern "C" fn(
+        ctx: *mut core::ffi::c_void,
+        lba: u64,
+        count: u32,
+        buf_ptr: *mut u8,
+        buf_len: usize,
+    ) -> i32,
+    pub write_sectors: extern "C" fn(
+        ctx: *mut core::ffi::c_void,
+        lba: u64,
+        count: u32,
+        buf_ptr: *const u8,
+        buf_len: usize,
+    ) -> i32,
+    pub flush: extern "C" fn(ctx: *mut core::ffi::c_void) -> i32,
+    pub ctx: *mut core::ffi::c_void,
+    pub _reserved: [u64; 4],
+}
+
+impl BlockDeviceOps {
+    #[inline]
+    pub const fn validate_abi(&self) -> i32 {
+        abi_check_version_and_size(self.abi_version, self.struct_size, core::mem::size_of::<Self>())
+    }
+}
+
+/// Standardized USB Host Controller VTable (`UsbHostOps`: xHCI, EHCI, OHCI/UHCI).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct UsbHostOps {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub port_count: u32,
+    pub flags: u32,
+    pub init_controller:
+        extern "C" fn(ctx: *mut core::ffi::c_void, token: *const CapabilityToken) -> i32,
+    pub enumerate_ports: extern "C" fn(ctx: *mut core::ffi::c_void, out_bitmap: *mut u32) -> i32,
+    pub submit_transfer: extern "C" fn(
+        ctx: *mut core::ffi::c_void,
+        slot_id: u8,
+        ep_id: u8,
+        buf_ptr: *mut u8,
+        buf_len: usize,
+    ) -> i32,
+    pub ctx: *mut core::ffi::c_void,
+    pub _reserved: [u64; 4],
+}
+
+impl UsbHostOps {
+    #[inline]
+    pub const fn validate_abi(&self) -> i32 {
+        abi_check_version_and_size(self.abi_version, self.struct_size, core::mem::size_of::<Self>())
+    }
+}
+
+/// Standardized HID Input VTable (`HidInputOps`: USB HID, PS/2 i8042, I2C Precision Touchpad).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HidInputOps {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub hid_kind_mask: u32,
+    pub flags: u32,
+    pub bind_device:
+        extern "C" fn(ctx: *mut core::ffi::c_void, token: *const CapabilityToken) -> i32,
+    pub poll_events: extern "C" fn(
+        ctx: *mut core::ffi::c_void,
+        token: *const CapabilityToken,
+        ring: *const SpscRing<IpcMessage, 64>,
+        generation: u32,
+    ) -> i32,
+    pub ctx: *mut core::ffi::c_void,
+    pub _reserved: [u64; 4],
+}
+
+impl HidInputOps {
+    #[inline]
+    pub const fn validate_abi(&self) -> i32 {
+        abi_check_version_and_size(self.abi_version, self.struct_size, core::mem::size_of::<Self>())
+    }
+}
+
+/// Standardized Network Interface VTable (`NetDeviceOps`: e1000/igb, RTL8139/8168, VirtIO-Net, Wi-Fi).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NetDeviceOps {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub mac_addr: [u8; 6],
+    pub link_up: u8,
+    pub is_wireless: u8,
+    pub mtu: u32,
+    pub flags: u32,
+    pub get_link_status: extern "C" fn(ctx: *mut core::ffi::c_void, out_up: *mut u32) -> i32,
+    pub tx_packet:
+        extern "C" fn(ctx: *mut core::ffi::c_void, pkt_ptr: *const u8, pkt_len: usize) -> i32,
+    pub rx_packet: extern "C" fn(
+        ctx: *mut core::ffi::c_void,
+        pkt_ptr: *mut u8,
+        max_len: usize,
+        out_len: *mut usize,
+    ) -> i32,
+    pub ctx: *mut core::ffi::c_void,
+    pub _reserved: [u64; 4],
+}
+
+impl NetDeviceOps {
+    #[inline]
+    pub const fn validate_abi(&self) -> i32 {
+        abi_check_version_and_size(self.abi_version, self.struct_size, core::mem::size_of::<Self>())
+    }
+}
+
+/// Standardized Audio Device VTable (`AudioDeviceOps`: Intel HDA, AC'97, VirtIO-Sound).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AudioDeviceOps {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub sample_rate: u32,
+    pub channels: u8,
+    pub bits_per_sample: u8,
+    pub flags: u16,
+    pub configure_pcm: extern "C" fn(
+        ctx: *mut core::ffi::c_void,
+        sample_rate: u32,
+        channels: u8,
+        bits_per_sample: u8,
+    ) -> i32,
+    pub submit_dma_period:
+        extern "C" fn(ctx: *mut core::ffi::c_void, buf_phys: u64, frames: u32) -> i32,
+    pub capture_dma_period:
+        extern "C" fn(ctx: *mut core::ffi::c_void, buf_phys: u64, frames: u32) -> i32,
+    pub set_playback_state: extern "C" fn(ctx: *mut core::ffi::c_void, running: u8) -> i32,
+    pub ctx: *mut core::ffi::c_void,
+    pub _reserved: [u64; 4],
+}
+
+impl AudioDeviceOps {
+    #[inline]
+    pub const fn validate_abi(&self) -> i32 {
+        abi_check_version_and_size(self.abi_version, self.struct_size, core::mem::size_of::<Self>())
+    }
+}
+
+/// Standardized Display / GPU VTable (`DisplayDeviceOps`: GOP Framebuffer, VirtIO-GPU, Modesetting).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DisplayDeviceOps {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub width: u32,
+    pub height: u32,
+    pub stride_pixels: u32,
+    pub pixel_format: u32,
+    pub fb_phys_addr: u64,
+    pub fb_size_bytes: u64,
+    pub get_scanout: extern "C" fn(ctx: *mut core::ffi::c_void, out_fb: *mut FbInfo) -> i32,
+    pub modeset:
+        extern "C" fn(ctx: *mut core::ffi::c_void, width: u32, height: u32, bpp: u32) -> i32,
+    pub submit_cmd_buf:
+        extern "C" fn(ctx: *mut core::ffi::c_void, cmd_ptr: *const u8, cmd_len: usize) -> i32,
+    pub ctx: *mut core::ffi::c_void,
+    pub _reserved: [u64; 4],
+}
+
+impl DisplayDeviceOps {
+    #[inline]
+    pub const fn validate_abi(&self) -> i32 {
+        abi_check_version_and_size(self.abi_version, self.struct_size, core::mem::size_of::<Self>())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reusable Driver Base Helpers (`ak-driver-base` inside `abanto-abi`)
+// ---------------------------------------------------------------------------
+
+pub mod driver_base {
+    use super::{
+        AbiStatus, CapPerm, CapabilityToken, DriverHandle, IrqHandlerFn, KernelServiceVTable,
+        SubsystemKind,
+    };
+    use core::alloc::{GlobalAlloc, Layout};
+    use core::cell::UnsafeCell;
+    use core::ffi::c_void;
+    use core::ptr::{null_mut, read_volatile, write_volatile};
+    use core::sync::atomic::{AtomicPtr, AtomicU16, AtomicU8, AtomicUsize, Ordering};
+
+    /// Capability-validated, bounds-checked MMIO BAR window helper (`read_volatile`/`write_volatile`).
+    #[derive(Clone, Copy)]
+    pub struct MmioRegion {
+        base: u64,
+        size: u64,
+        perms: u32,
+    }
+
+    impl MmioRegion {
+        #[inline]
+        pub const fn empty() -> Self {
+            Self { base: 0, size: 0, perms: 0 }
+        }
+
+        #[inline]
+        pub const fn from_token(token: &CapabilityToken, mapped_virt: u64) -> Self {
+            let base = if mapped_virt != 0 { mapped_virt } else { token.mmio_base };
+            Self {
+                base,
+                size: token.mmio_size,
+                perms: token.perms,
+            }
+        }
+
+        #[inline]
+        pub const fn is_valid(&self) -> bool {
+            self.base != 0 && self.size > 0
+        }
+
+        #[inline]
+        pub const fn base(&self) -> u64 {
+            self.base
+        }
+
+        #[inline]
+        pub const fn size(&self) -> u64 {
+            self.size
+        }
+
+        #[inline]
+        fn check_read(&self, offset: u64, width: u64) -> Option<*const u8> {
+            if self.base == 0 || (self.perms & CapPerm::MMIO_READ) == 0 {
+                return None;
+            }
+            let end = offset.checked_add(width)?;
+            if end > self.size {
+                return None;
+            }
+            Some(self.base.wrapping_add(offset) as *const u8)
+        }
+
+        #[inline]
+        fn check_write(&self, offset: u64, width: u64) -> Option<*mut u8> {
+            if self.base == 0 || (self.perms & CapPerm::MMIO_WRITE) == 0 {
+                return None;
+            }
+            let end = offset.checked_add(width)?;
+            if end > self.size {
+                return None;
+            }
+            Some(self.base.wrapping_add(offset) as *mut u8)
+        }
+
+        #[inline]
+        pub fn read_u8(&self, offset: u64) -> Option<u8> {
+            let ptr = self.check_read(offset, 1)?.cast::<u8>();
+            // SAFETY: Offset and `CapPerm::MMIO_READ` verified against capability BAR size.
+            Some(unsafe { read_volatile(ptr) })
+        }
+
+        #[inline]
+        pub fn read_u16(&self, offset: u64) -> Option<u16> {
+            if (offset & 1) != 0 {
+                return None;
+            }
+            let ptr = self.check_read(offset, 2)?.cast::<u16>();
+            // SAFETY: Aligned 16-bit offset verified against capability BAR size.
+            Some(unsafe { read_volatile(ptr) })
+        }
+
+        #[inline]
+        pub fn read_u32(&self, offset: u64) -> Option<u32> {
+            if (offset & 3) != 0 {
+                return None;
+            }
+            let ptr = self.check_read(offset, 4)?.cast::<u32>();
+            // SAFETY: Aligned 32-bit offset verified against capability BAR size.
+            Some(unsafe { read_volatile(ptr) })
+        }
+
+        #[inline]
+        pub fn read_u64(&self, offset: u64) -> Option<u64> {
+            if (offset & 7) != 0 {
+                return None;
+            }
+            let ptr = self.check_read(offset, 8)?.cast::<u64>();
+            // SAFETY: Aligned 64-bit offset verified against capability BAR size.
+            Some(unsafe { read_volatile(ptr) })
+        }
+
+        #[inline]
+        pub fn write_u8(&self, offset: u64, value: u8) -> bool {
+            let Some(ptr) = self.check_write(offset, 1) else {
+                return false;
+            };
+            // SAFETY: Offset and `CapPerm::MMIO_WRITE` verified against capability BAR size.
+            unsafe { write_volatile(ptr.cast::<u8>(), value) };
+            true
+        }
+
+        #[inline]
+        pub fn write_u16(&self, offset: u64, value: u16) -> bool {
+            if (offset & 1) != 0 {
+                return false;
+            }
+            let Some(ptr) = self.check_write(offset, 2) else {
+                return false;
+            };
+            // SAFETY: Aligned 16-bit offset verified against capability BAR size.
+            unsafe { write_volatile(ptr.cast::<u16>(), value) };
+            true
+        }
+
+        #[inline]
+        pub fn write_u32(&self, offset: u64, value: u32) -> bool {
+            if (offset & 3) != 0 {
+                return false;
+            }
+            let Some(ptr) = self.check_write(offset, 4) else {
+                return false;
+            };
+            // SAFETY: Aligned 32-bit offset verified against capability BAR size.
+            unsafe { write_volatile(ptr.cast::<u32>(), value) };
+            true
+        }
+
+        #[inline]
+        pub fn write_u64(&self, offset: u64, value: u64) -> bool {
+            if (offset & 7) != 0 {
+                return false;
+            }
+            let Some(ptr) = self.check_write(offset, 8) else {
+                return false;
+            };
+            // SAFETY: Aligned 64-bit offset verified against capability BAR size.
+            unsafe { write_volatile(ptr.cast::<u64>(), value) };
+            true
+        }
+    }
+
+    /// Safe ergonomic wrapper around the kernel-provided `KernelServiceVTable`.
+    pub struct KernelServiceClient {
+        vtable: AtomicPtr<KernelServiceVTable>,
+    }
+
+    impl KernelServiceClient {
+        pub const fn new() -> Self {
+            Self {
+                vtable: AtomicPtr::new(null_mut()),
+            }
+        }
+
+        #[inline]
+        pub fn bind_vtable(&self, svc: *const KernelServiceVTable) -> i32 {
+            if svc.is_null() {
+                return AbiStatus::NullPointer as i32;
+            }
+            // SAFETY: Caller supplies a C-ABI `KernelServiceVTable` pointer.
+            let vt = unsafe { &*svc };
+            let rc = vt.validate_abi();
+            if rc != AbiStatus::Ok as i32 {
+                return rc;
+            }
+            self.vtable.store(svc.cast_mut(), Ordering::Release);
+            AbiStatus::Ok as i32
+        }
+
+        #[inline]
+        fn get(&self) -> Option<&'static KernelServiceVTable> {
+            let ptr = self.vtable.load(Ordering::Acquire);
+            if ptr.is_null() {
+                None
+            } else {
+                // SAFETY: Validated non-null `KernelServiceVTable` bound for module lifetime.
+                Some(unsafe { &*ptr })
+            }
+        }
+
+        #[inline]
+        pub fn alloc_dma(&self, size: usize, align: usize, out_phys: &mut u64) -> *mut u8 {
+            let Some(vt) = self.get() else {
+                *out_phys = 0;
+                return null_mut();
+            };
+            (vt.alloc_dma)(size, align, out_phys as *mut u64)
+        }
+
+        #[inline]
+        pub fn free_dma(&self, ptr: *mut u8, size: usize) -> i32 {
+            let Some(vt) = self.get() else {
+                return AbiStatus::UnsupportedOp as i32;
+            };
+            (vt.free_dma)(ptr, size)
+        }
+
+        #[inline]
+        pub fn map_mmio(&self, token: &CapabilityToken) -> Option<MmioRegion> {
+            let vt = self.get()?;
+            let mut virt: u64 = 0;
+            let rc = (vt.map_mmio)(token as *const CapabilityToken, &mut virt as *mut u64);
+            if rc != AbiStatus::Ok as i32 || virt == 0 {
+                return None;
+            }
+            Some(MmioRegion::from_token(token, virt))
+        }
+
+        #[inline]
+        pub fn register_irq(
+            &self,
+            token: &CapabilityToken,
+            irq_vector: u32,
+            handler: IrqHandlerFn,
+            ctx: *mut c_void,
+        ) -> i32 {
+            let Some(vt) = self.get() else {
+                return AbiStatus::UnsupportedOp as i32;
+            };
+            (vt.register_irq)(token as *const CapabilityToken, irq_vector, handler, ctx)
+        }
+
+        #[inline]
+        pub fn sleep_ns(&self, nanoseconds: u64) -> i32 {
+            let Some(vt) = self.get() else {
+                return AbiStatus::UnsupportedOp as i32;
+            };
+            (vt.sleep_ns)(nanoseconds)
+        }
+
+        #[inline]
+        pub fn klog(&self, level: u32, msg: &[u8]) -> i32 {
+            let Some(vt) = self.get() else {
+                return AbiStatus::UnsupportedOp as i32;
+            };
+            (vt.klog)(level, msg.as_ptr(), msg.len())
+        }
+
+        #[inline]
+        pub fn register_subsystem<T>(&self, kind: SubsystemKind, ops: &'static T) -> i32 {
+            let Some(vt) = self.get() else {
+                return AbiStatus::UnsupportedOp as i32;
+            };
+            (vt.register_subsystem)(
+                kind,
+                (ops as *const T).cast::<c_void>(),
+                core::mem::size_of::<T>() as u32,
+            )
+        }
+    }
+
+    const FALLBACK_SCRATCH_BYTES: usize = 8192;
+
+    /// Lock-free `core::alloc::GlobalAlloc` wrapper backed by `KernelServiceVTable::alloc_dma` /
+    /// `free_dma`, with a deterministic static scratch arena when DMA callbacks are unbound.
+    pub struct DmaPoolAllocator {
+        vtable: AtomicPtr<KernelServiceVTable>,
+        bump: AtomicUsize,
+        scratch: UnsafeCell<[u8; FALLBACK_SCRATCH_BYTES]>,
+    }
+
+    // SAFETY: Internal state synchronized via `AtomicPtr` / `AtomicUsize` CAS.
+    unsafe impl Sync for DmaPoolAllocator {}
+
+    impl DmaPoolAllocator {
+        pub const fn new() -> Self {
+            Self {
+                vtable: AtomicPtr::new(null_mut()),
+                bump: AtomicUsize::new(0),
+                scratch: UnsafeCell::new([0u8; FALLBACK_SCRATCH_BYTES]),
+            }
+        }
+
+        #[inline]
+        pub fn attach_vtable(&self, svc: *const KernelServiceVTable) {
+            if !svc.is_null() {
+                self.vtable.store(svc.cast_mut(), Ordering::Release);
+            }
+        }
+    }
+
+    // SAFETY: Respects alignment, non-overlapping bump slots, and `alloc_dma` / `free_dma` C-ABI contract.
+    unsafe impl GlobalAlloc for DmaPoolAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let size = layout.size().max(1);
+            let align = layout.align().max(1);
+            let vt = self.vtable.load(Ordering::Acquire);
+            if !vt.is_null() {
+                let mut phys = 0u64;
+                // SAFETY: Validated `KernelServiceVTable` attached via `attach_vtable`.
+                let dma = unsafe { ((*vt).alloc_dma)(size, align, &mut phys as *mut u64) };
+                if !dma.is_null() {
+                    return dma;
+                }
+            }
+            // Fallback lock-free bump within static scratch buffer
+            // SAFETY: Single-owner address range for aligned sub-slices.
+            let base = unsafe { (*self.scratch.get()).as_mut_ptr() as usize };
+            let mut cur = self.bump.load(Ordering::Relaxed);
+            loop {
+                let aligned = (base + cur + align - 1) & !(align - 1);
+                let next_off = (aligned - base).saturating_add(size);
+                if next_off > FALLBACK_SCRATCH_BYTES {
+                    return null_mut();
+                }
+                match self.bump.compare_exchange_weak(
+                    cur,
+                    next_off,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => return aligned as *mut u8,
+                    Err(actual) => cur = actual,
+                }
+            }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            if ptr.is_null() {
+                return;
+            }
+            // SAFETY: Address comparison only against static scratch region bounds.
+            let base = unsafe { (*self.scratch.get()).as_ptr() as usize };
+            let addr = ptr as usize;
+            if addr >= base && addr < base + FALLBACK_SCRATCH_BYTES {
+                return;
+            }
+            let vt = self.vtable.load(Ordering::Acquire);
+            if !vt.is_null() {
+                // SAFETY: `ptr` was returned by `alloc_dma` for `layout.size()`.
+                let _ = unsafe { ((*vt).free_dma)(ptr, layout.size().max(1)) };
+            }
+        }
+    }
+
+    /// Snapshot metadata for one bound dynamic `.adm` driver slot.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct DriverSlotInfo {
+        pub handle: DriverHandle,
+        pub class_code: u8,
+        pub subclass: u8,
+        pub prog_if: u8,
+        pub _pad0: u8,
+        pub port_or_bus_id: u16,
+        pub _pad1: u16,
+        pub mod_entry: u64,
+        pub detach_entry: u64,
+        pub token: CapabilityToken,
+    }
+
+    impl DriverSlotInfo {
+        pub const fn empty() -> Self {
+            Self {
+                handle: DriverHandle::INVALID,
+                class_code: 0,
+                subclass: 0,
+                prog_if: 0,
+                _pad0: 0,
+                port_or_bus_id: 0,
+                _pad1: 0,
+                mod_entry: 0,
+                detach_entry: 0,
+                token: CapabilityToken::empty(),
+            }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct DriverSlotMeta {
+        class_code: u8,
+        subclass: u8,
+        prog_if: u8,
+        port_or_bus_id: u16,
+        mod_entry: u64,
+        detach_entry: u64,
+        token: CapabilityToken,
+    }
+
+    impl DriverSlotMeta {
+        const fn empty() -> Self {
+            Self {
+                class_code: 0,
+                subclass: 0,
+                prog_if: 0,
+                port_or_bus_id: 0,
+                mod_entry: 0,
+                detach_entry: 0,
+                token: CapabilityToken::empty(),
+            }
+        }
+    }
+
+    struct DriverSlot {
+        generation: AtomicU16,
+        occupied: AtomicU8, // 0 = free, 1 = active, 2 = transitioning
+        meta: UnsafeCell<DriverSlotMeta>,
+    }
+
+    impl DriverSlot {
+        const fn new() -> Self {
+            Self {
+                generation: AtomicU16::new(1),
+                occupied: AtomicU8::new(0),
+                meta: UnsafeCell::new(DriverSlotMeta::empty()),
+            }
+        }
+    }
+
+    /// Fixed-capacity `#![no_std]` zero-heap generation-tagged driver handle table.
+    /// Every handle is encoded as `(generation << 16) | slot_index` with `generation >= 1`,
+    /// guaranteeing `INVALID_DRIVER_ID (0)` is never issued and stale handles fail cleanly.
+    pub struct DriverSlotTable<const N: usize> {
+        slots: [DriverSlot; N],
+    }
+
+    // SAFETY: Slot lifecycle state is synchronized atomically via `occupied` state transitions
+    // (`0 -> 2 -> 1 -> 2 -> 0`) and generation fences.
+    unsafe impl<const N: usize> Sync for DriverSlotTable<N> {}
+
+    impl<const N: usize> DriverSlotTable<N> {
+        pub const fn new() -> Self {
+            const {
+                assert!(N > 0 && N <= 4096, "DriverSlotTable capacity must fit in 1..=4096");
+            }
+            Self {
+                slots: [const { DriverSlot::new() }; N],
+            }
+        }
+
+        pub fn allocate(
+            &self,
+            class_code: u8,
+            subclass: u8,
+            prog_if: u8,
+            port_or_bus_id: u16,
+            mod_entry: u64,
+            detach_entry: u64,
+            token: CapabilityToken,
+        ) -> Result<DriverHandle, AbiStatus> {
+            let mut i = 0usize;
+            while i < N {
+                let slot = &self.slots[i];
+                if slot
+                    .occupied
+                    .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    let mut cur_gen = slot.generation.load(Ordering::Acquire);
+                    if cur_gen == 0 {
+                        cur_gen = 1;
+                        slot.generation.store(cur_gen, Ordering::Release);
+                    }
+                    // SAFETY: Exclusive slot ownership guaranteed while `occupied == 2`.
+                    unsafe {
+                        *slot.meta.get() = DriverSlotMeta {
+                            class_code,
+                            subclass,
+                            prog_if,
+                            port_or_bus_id,
+                            mod_entry,
+                            detach_entry,
+                            token,
+                        };
+                    }
+                    slot.occupied.store(1, Ordering::Release);
+                    return DriverHandle::encode(cur_gen, i as u16)
+                        .ok_or(AbiStatus::InvalidRingOrStorage);
+                }
+                i += 1;
+            }
+            Err(AbiStatus::InvalidRingOrStorage)
+        }
+
+        pub fn resolve(&self, handle: DriverHandle) -> Result<DriverSlotInfo, AbiStatus> {
+            if !handle.is_valid() {
+                return Err(AbiStatus::NotFound);
+            }
+            let idx = handle.slot_index() as usize;
+            if idx >= N {
+                return Err(AbiStatus::NotFound);
+            }
+            let slot = &self.slots[idx];
+            let occ = slot.occupied.load(Ordering::Acquire);
+            let cur_gen = slot.generation.load(Ordering::Acquire);
+            if cur_gen != handle.generation() {
+                return Err(AbiStatus::StaleHandle);
+            }
+            if occ != 1 {
+                return Err(AbiStatus::NotFound);
+            }
+            // SAFETY: Single-writer slot metadata validated via generation before and after read.
+            let meta = unsafe { *slot.meta.get() };
+            if slot.occupied.load(Ordering::Acquire) != 1
+                || slot.generation.load(Ordering::Acquire) != handle.generation()
+            {
+                return Err(AbiStatus::StaleHandle);
+            }
+            Ok(DriverSlotInfo {
+                handle,
+                class_code: meta.class_code,
+                subclass: meta.subclass,
+                prog_if: meta.prog_if,
+                _pad0: 0,
+                port_or_bus_id: meta.port_or_bus_id,
+                _pad1: 0,
+                mod_entry: meta.mod_entry,
+                detach_entry: meta.detach_entry,
+                token: meta.token,
+            })
+        }
+
+        pub fn detach(&self, handle: DriverHandle) -> Result<DriverSlotInfo, AbiStatus> {
+            if !handle.is_valid() {
+                return Err(AbiStatus::NotFound);
+            }
+            let idx = handle.slot_index() as usize;
+            if idx >= N {
+                return Err(AbiStatus::NotFound);
+            }
+            let slot = &self.slots[idx];
+            let cur_gen = slot.generation.load(Ordering::Acquire);
+            if cur_gen != handle.generation() {
+                return Err(AbiStatus::StaleHandle);
+            }
+            if slot
+                .occupied
+                .compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return if slot.generation.load(Ordering::Acquire) != handle.generation() {
+                    Err(AbiStatus::StaleHandle)
+                } else {
+                    Err(AbiStatus::NotFound)
+                };
+            }
+            if slot.generation.load(Ordering::Acquire) != handle.generation() {
+                slot.occupied.store(1, Ordering::Release);
+                return Err(AbiStatus::StaleHandle);
+            }
+            // SAFETY: Exclusive slot ownership held under `occupied == 2`.
+            let meta = unsafe { *slot.meta.get() };
+            // SAFETY: Zero slot metadata prior to freeing slot and advancing generation.
+            unsafe { *slot.meta.get() = DriverSlotMeta::empty() };
+            let next_gen = if cur_gen == u16::MAX { 1 } else { cur_gen + 1 };
+            slot.generation.store(next_gen, Ordering::Release);
+            slot.occupied.store(0, Ordering::Release);
+            Ok(DriverSlotInfo {
+                handle,
+                class_code: meta.class_code,
+                subclass: meta.subclass,
+                prog_if: meta.prog_if,
+                _pad0: 0,
+                port_or_bus_id: meta.port_or_bus_id,
+                _pad1: 0,
+                mod_entry: meta.mod_entry,
+                detach_entry: meta.detach_entry,
+                token: meta.token,
+            })
+        }
+
+        pub fn active_count(&self) -> u32 {
+            let mut cnt = 0u32;
+            let mut i = 0usize;
+            while i < N {
+                if self.slots[i].occupied.load(Ordering::Acquire) == 1 {
+                    cnt = cnt.saturating_add(1);
+                }
+                i += 1;
+            }
+            cnt
+        }
+    }
+}
+
+/// Boilerplate-free `.adm` driver base macro: instantiates `#![no_std]` panic handler,
+/// `KernelServiceClient`, and DMA-backed `DmaPoolAllocator` wrapper without pulling in `alloc`/`std`.
+#[macro_export]
+macro_rules! ak_driver_base {
+    () => {
+        static KSVC: $crate::driver_base::KernelServiceClient =
+            $crate::driver_base::KernelServiceClient::new();
+        static DRV_DMA_ALLOC: $crate::driver_base::DmaPoolAllocator =
+            $crate::driver_base::DmaPoolAllocator::new();
+
+        #[inline]
+        #[allow(dead_code)]
+        fn ak_dma_allocator_ref() -> &'static $crate::driver_base::DmaPoolAllocator {
+            &DRV_DMA_ALLOC
+        }
+
+        #[cfg(not(test))]
+        #[panic_handler]
+        fn ak_driver_panic(_info: &core::panic::PanicInfo<'_>) -> ! {
+            loop {
+                core::hint::spin_loop();
+            }
+        }
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Compile-Time Binary Layout Freeze Assertions (Size, Alignment, Offsets)
+// ---------------------------------------------------------------------------
+
+const _: () = {
+    use core::mem::{align_of, offset_of, size_of};
+
+    assert!(size_of::<Akb9Header>() == 64 && align_of::<Akb9Header>() == 64);
+    assert!(offset_of!(Akb9Header, magic) == 0);
+    assert!(offset_of!(Akb9Header, major_version) == 4);
+    assert!(offset_of!(Akb9Header, header_size) == 12);
+    assert!(offset_of!(Akb9Header, x86_64_entry_offset) == 16);
+    assert!(offset_of!(Akb9Header, reserved) == 52);
+    assert!(offset_of!(Akb9Header, signature) == 56);
+
+    assert!(size_of::<Akb9ArchSlice>() == 32 && align_of::<Akb9ArchSlice>() == 8);
+    assert!(offset_of!(Akb9ArchSlice, isa_id) == 0);
+    assert!(offset_of!(Akb9ArchSlice, offset) == 8);
+    assert!(offset_of!(Akb9ArchSlice, entry_vaddr) == 24);
+
+    assert!(size_of::<Akb9FatHeader>() == 128 && align_of::<Akb9FatHeader>() == 16);
+    assert!(offset_of!(Akb9FatHeader, slices) == 16);
+    assert!(offset_of!(Akb9FatHeader, total_size) == 112);
+    assert!(offset_of!(Akb9FatHeader, header_crc32) == 120);
+
+    assert!(size_of::<Akb9IrHeader>() == 64 && align_of::<Akb9IrHeader>() == 4);
+    assert!(offset_of!(Akb9IrHeader, ir_inst_count) == 16);
+    assert!(offset_of!(Akb9IrHeader, profile_magic) == 32);
+    assert!(offset_of!(Akb9IrHeader, reserved) == 40);
+
+    assert!(size_of::<Akb9IrInst>() == 16 && align_of::<Akb9IrInst>() == 8);
+    assert!(size_of::<NativeCacheHeader>() == 32 && align_of::<NativeCacheHeader>() == 4);
+    assert!(size_of::<Adm8Header>() == 64 && align_of::<Adm8Header>() == 64);
+    assert!(offset_of!(Adm8Header, reserved) == 12);
+    assert!(offset_of!(Adm8Header, name) == 44);
+    assert!(size_of::<Aep8Header>() == 64 && align_of::<Aep8Header>() == 64);
+    assert!(offset_of!(Aep8Header, name) == 36);
+
+    assert!(size_of::<CapabilityToken>() == 40 && align_of::<CapabilityToken>() == 8);
+    assert!(offset_of!(CapabilityToken, slot_id) == 0);
+    assert!(offset_of!(CapabilityToken, perms) == 8);
+    assert!(offset_of!(CapabilityToken, mmio_base) == 16);
+    assert!(offset_of!(CapabilityToken, mmio_size) == 24);
+    assert!(offset_of!(CapabilityToken, irq_vector) == 32);
+    assert!(offset_of!(CapabilityToken, nonce) == 36);
+
+    assert!(size_of::<MmioBar>() == 24 && align_of::<MmioBar>() == 8);
+    assert!(offset_of!(MmioBar, phys_addr) == 0);
+    assert!(offset_of!(MmioBar, size) == 8);
+
+    assert!(size_of::<FbInfo>() == 32 && align_of::<FbInfo>() == 8);
+    assert!(offset_of!(FbInfo, phys_addr) == 0);
+    assert!(offset_of!(FbInfo, size_bytes) == 8);
+    assert!(offset_of!(FbInfo, width) == 16);
+    assert!(offset_of!(FbInfo, height) == 20);
+    assert!(offset_of!(FbInfo, stride_pixels) == 24);
+    assert!(offset_of!(FbInfo, pixel_format) == 28);
+
+    assert!(size_of::<MemRegion>() == 24 && align_of::<MemRegion>() == 8);
+    assert!(size_of::<BootModule>() == 24 && align_of::<BootModule>() == 8);
+    assert!(size_of::<PciSegmentDesc>() == 16 && align_of::<PciSegmentDesc>() == 8);
+    assert!(offset_of!(PciSegmentDesc, ecam_base) == 0);
+    assert!(offset_of!(PciSegmentDesc, segment_group) == 8);
+
+    assert!(size_of::<DeviceResource>() == 24 && align_of::<DeviceResource>() == 8);
+    assert!(size_of::<UniversalDevice>() == 248 && align_of::<UniversalDevice>() == 8);
+    assert!(offset_of!(UniversalDevice, class_code) == 7);
+    assert!(offset_of!(UniversalDevice, irq_line) == 32);
+    assert!(offset_of!(UniversalDevice, raw_identifier) == 36);
+    assert!(offset_of!(UniversalDevice, bars) == 104);
+
+    assert!(size_of::<AcpiTableSummary>() == 32 && align_of::<AcpiTableSummary>() == 8);
+    assert!(offset_of!(AcpiTableSummary, phys_addr) == 16);
+
+    assert!(size_of::<BootHandoff>() == 68016 && align_of::<BootHandoff>() == 8);
+    assert!(offset_of!(BootHandoff, hhdm_offset) == 8);
+    assert!(offset_of!(BootHandoff, rsdp_phys) == 16);
+    assert!(offset_of!(BootHandoff, dtb_phys) == 24);
+    assert!(offset_of!(BootHandoff, serial_base) == 32);
+    assert!(offset_of!(BootHandoff, fb) == 40);
+    assert!(offset_of!(BootHandoff, regions) == 80);
+    assert!(offset_of!(BootHandoff, segments) == 3152);
+    assert!(offset_of!(BootHandoff, modules) == 3288);
+    assert!(offset_of!(BootHandoff, acpi_tables) == 3504);
+    assert!(offset_of!(BootHandoff, devices) == 4528);
+
+    assert!(size_of::<HardwareNode>() == 208 && align_of::<HardwareNode>() == 8);
+    assert!(offset_of!(HardwareNode, class_code) == 3);
+    assert!(offset_of!(HardwareNode, logical_class) == 6);
+    assert!(offset_of!(HardwareNode, irq_vector) == 12);
+    assert!(offset_of!(HardwareNode, bars) == 24);
+    assert!(offset_of!(HardwareNode, cap) == 168);
+
+    assert!(size_of::<SavedHardwareProfile>() == 13568 && align_of::<SavedHardwareProfile>() == 64);
+    assert!(offset_of!(SavedHardwareProfile, magic) == 0);
+    assert!(offset_of!(SavedHardwareProfile, version) == 8);
+    assert!(offset_of!(SavedHardwareProfile, node_count) == 20);
+    assert!(offset_of!(SavedHardwareProfile, ecam_base) == 24);
+    assert!(offset_of!(SavedHardwareProfile, fb) == 48);
+    assert!(offset_of!(SavedHardwareProfile, segments) == 80);
+    assert!(offset_of!(SavedHardwareProfile, nodes) == 208);
+    assert!(offset_of!(SavedHardwareProfile, crc32) == 13520);
+
+    assert!(size_of::<HotPlugEvent>() == 48 && align_of::<HotPlugEvent>() == 8);
+    assert!(size_of::<IpcMessage>() == 128 && align_of::<IpcMessage>() == 64);
+    assert!(size_of::<GuiSurfaceGrant>() == 80 && align_of::<GuiSurfaceGrant>() == 8);
+    assert!(size_of::<TelemetryNodeSummary>() == 16 && align_of::<TelemetryNodeSummary>() == 8);
+    assert!(size_of::<KernelTelemetryView>() == 352 && align_of::<KernelTelemetryView>() == 8);
+
+    assert!(size_of::<GuiAbiHandshake>() == 448 && align_of::<GuiAbiHandshake>() == 16);
+    assert!(offset_of!(GuiAbiHandshake, abi_version) == 0);
+    assert!(offset_of!(GuiAbiHandshake, frame_seq) == 4);
+    assert!(offset_of!(GuiAbiHandshake, surface) == 8);
+    assert!(offset_of!(GuiAbiHandshake, telemetry) == 88);
+
+    assert!(size_of::<DriverAbiRequest>() == 152 && align_of::<DriverAbiRequest>() == 8);
+    assert!(offset_of!(DriverAbiRequest, abi_version) == 0);
+    assert!(offset_of!(DriverAbiRequest, op) == 4);
+    assert!(offset_of!(DriverAbiRequest, token) == 32);
+    assert!(offset_of!(DriverAbiRequest, hotplug) == 72);
+    assert!(offset_of!(DriverAbiRequest, profile_ptr) == 120);
+    assert!(offset_of!(DriverAbiRequest, hid_ring) == 128);
+    assert!(offset_of!(DriverAbiRequest, buf_ptr) == 136);
+    assert!(offset_of!(DriverAbiRequest, struct_size) == 144);
+    assert!(offset_of!(DriverAbiRequest, _reserved) == 148);
+
+    assert!(size_of::<OsAbiRequest>() == 96 && align_of::<OsAbiRequest>() == 8);
+    assert!(offset_of!(OsAbiRequest, abi_version) == 0);
+    assert!(offset_of!(OsAbiRequest, storage_cap) == 24);
+    assert!(offset_of!(OsAbiRequest, profile_ptr) == 64);
+    assert!(offset_of!(OsAbiRequest, block_write_addr) == 80);
+    assert!(offset_of!(OsAbiRequest, struct_size) == 88);
+    assert!(offset_of!(OsAbiRequest, _reserved) == 92);
+
+    assert!(size_of::<VfsDirEntry>() == 48 && align_of::<VfsDirEntry>() == 4);
+    assert!(size_of::<VfsDirSnapshot>() == 1168 && align_of::<VfsDirSnapshot>() == 4);
+    assert!(size_of::<AppSurfaceGrant>() == 80 && align_of::<AppSurfaceGrant>() == 8);
+
+    assert!(size_of::<AppAbiRequest>() == 144 && align_of::<AppAbiRequest>() == 8);
+    assert!(offset_of!(AppAbiRequest, abi_version) == 0);
+    assert!(offset_of!(AppAbiRequest, surface) == 40);
+    assert!(offset_of!(AppAbiRequest, telemetry) == 120);
+    assert!(offset_of!(AppAbiRequest, vfs) == 128);
+    assert!(offset_of!(AppAbiRequest, struct_size) == 136);
+    assert!(offset_of!(AppAbiRequest, _reserved) == 140);
+
+    assert!(size_of::<AbantoAbiVTable>() == 88 && align_of::<AbantoAbiVTable>() == 8);
+    assert!(offset_of!(AbantoAbiVTable, abi_version) == 0);
+    assert!(offset_of!(AbantoAbiVTable, struct_size) == 4);
+    assert!(offset_of!(AbantoAbiVTable, driver_entry) == 8);
+    assert!(offset_of!(AbantoAbiVTable, driver_hotplug) == 16);
+    assert!(offset_of!(AbantoAbiVTable, os_entry) == 24);
+    assert!(offset_of!(AbantoAbiVTable, gui_entry) == 32);
+    assert!(offset_of!(AbantoAbiVTable, app_entry) == 40);
+    assert!(offset_of!(AbantoAbiVTable, block_write) == 48);
+    assert!(offset_of!(AbantoAbiVTable, _reserved) == 56);
+
+    assert!(size_of::<KernelServiceVTable>() == 96 && align_of::<KernelServiceVTable>() == 8);
+    assert!(offset_of!(KernelServiceVTable, alloc_dma) == 8);
+    assert!(offset_of!(KernelServiceVTable, free_dma) == 16);
+    assert!(offset_of!(KernelServiceVTable, map_mmio) == 24);
+    assert!(offset_of!(KernelServiceVTable, register_irq) == 32);
+    assert!(offset_of!(KernelServiceVTable, sleep_ns) == 40);
+    assert!(offset_of!(KernelServiceVTable, klog) == 48);
+    assert!(offset_of!(KernelServiceVTable, register_subsystem) == 56);
+    assert!(offset_of!(KernelServiceVTable, _reserved) == 64);
+
+    assert!(size_of::<BlockDeviceOps>() == 88 && align_of::<BlockDeviceOps>() == 8);
+    assert!(offset_of!(BlockDeviceOps, capacity_sectors) == 16);
+    assert!(offset_of!(BlockDeviceOps, read_sectors) == 24);
+    assert!(offset_of!(BlockDeviceOps, write_sectors) == 32);
+    assert!(offset_of!(BlockDeviceOps, flush) == 40);
+    assert!(offset_of!(BlockDeviceOps, ctx) == 48);
+    assert!(offset_of!(BlockDeviceOps, _reserved) == 56);
+
+    assert!(size_of::<UsbHostOps>() == 80 && align_of::<UsbHostOps>() == 8);
+    assert!(offset_of!(UsbHostOps, init_controller) == 16);
+    assert!(offset_of!(UsbHostOps, enumerate_ports) == 24);
+    assert!(offset_of!(UsbHostOps, submit_transfer) == 32);
+    assert!(offset_of!(UsbHostOps, ctx) == 40);
+    assert!(offset_of!(UsbHostOps, _reserved) == 48);
+
+    assert!(size_of::<HidInputOps>() == 72 && align_of::<HidInputOps>() == 8);
+    assert!(offset_of!(HidInputOps, bind_device) == 16);
+    assert!(offset_of!(HidInputOps, poll_events) == 24);
+    assert!(offset_of!(HidInputOps, ctx) == 32);
+    assert!(offset_of!(HidInputOps, _reserved) == 40);
+
+    assert!(size_of::<NetDeviceOps>() == 88 && align_of::<NetDeviceOps>() == 8);
+    assert!(offset_of!(NetDeviceOps, mac_addr) == 8);
+    assert!(offset_of!(NetDeviceOps, mtu) == 16);
+    assert!(offset_of!(NetDeviceOps, get_link_status) == 24);
+    assert!(offset_of!(NetDeviceOps, tx_packet) == 32);
+    assert!(offset_of!(NetDeviceOps, rx_packet) == 40);
+    assert!(offset_of!(NetDeviceOps, ctx) == 48);
+    assert!(offset_of!(NetDeviceOps, _reserved) == 56);
+
+    assert!(size_of::<AudioDeviceOps>() == 88 && align_of::<AudioDeviceOps>() == 8);
+    assert!(offset_of!(AudioDeviceOps, sample_rate) == 8);
+    assert!(offset_of!(AudioDeviceOps, configure_pcm) == 16);
+    assert!(offset_of!(AudioDeviceOps, submit_dma_period) == 24);
+    assert!(offset_of!(AudioDeviceOps, capture_dma_period) == 32);
+    assert!(offset_of!(AudioDeviceOps, set_playback_state) == 40);
+    assert!(offset_of!(AudioDeviceOps, ctx) == 48);
+    assert!(offset_of!(AudioDeviceOps, _reserved) == 56);
+
+    assert!(size_of::<DisplayDeviceOps>() == 104 && align_of::<DisplayDeviceOps>() == 8);
+    assert!(offset_of!(DisplayDeviceOps, fb_phys_addr) == 24);
+    assert!(offset_of!(DisplayDeviceOps, fb_size_bytes) == 32);
+    assert!(offset_of!(DisplayDeviceOps, get_scanout) == 40);
+    assert!(offset_of!(DisplayDeviceOps, modeset) == 48);
+    assert!(offset_of!(DisplayDeviceOps, submit_cmd_buf) == 56);
+    assert!(offset_of!(DisplayDeviceOps, ctx) == 64);
+    assert!(offset_of!(DisplayDeviceOps, _reserved) == 72);
+
+    assert!(size_of::<DriverHandle>() == 4 && align_of::<DriverHandle>() == 4);
+    assert!(size_of::<driver_base::DriverSlotInfo>() == 72 && align_of::<driver_base::DriverSlotInfo>() == 8);
+};
+
+

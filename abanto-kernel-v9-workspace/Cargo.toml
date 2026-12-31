@@ -7,6 +7,16 @@ members = [
     "crates/abanto-os",
     "crates/abanto-drivers",
     "crates/asutra-gui",
+    "driver/usb_xhci_hid",
+    "driver/ps2_i8042",
+    "driver/i2c_touchpad",
+    "driver/storage_nvme_ahci",
+    "driver/net_eth_wifi",
+    "driver/audio_hda",
+    "driver/gpu_display",
+    "app/terminal",
+    "app/firefox",
+    "app/filemanager",
 ]
 
 [workspace.package]

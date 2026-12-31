@@ -2,7 +2,7 @@
 set -euo pipefail
 
 rm -rf dist build/slices
-mkdir -p dist build/slices efi/BOOT
+mkdir -p dist dist/driver dist/app build/slices efi/BOOT
 
 TARGETS=(
   "targets/x86_64-abanto.json:x86_64:linker/abanto_module.ld:x86_64-unknown-uefi:BOOTX64.EFI"
@@ -42,9 +42,13 @@ if command -v cargo >/dev/null 2>&1; then
       -Z build-std=core \
       -Z build-std-features=compiler-builtins-mem \
       --target "${spec}" \
-      -p abanto-os -p abanto-drivers -p asutra-gui
+      -p abanto-os -p abanto-drivers -p asutra-gui \
+      -p abanto-drv-usb-xhci-hid -p abanto-drv-ps2-i8042 -p abanto-drv-i2c-touchpad \
+      -p abanto-drv-storage-nvme-ahci -p abanto-drv-net-eth-wifi \
+      -p abanto-drv-audio-hda -p abanto-drv-gpu-display \
+      -p abanto-app-terminal -p abanto-app-firefox -p abanto-app-filemanager
 
-    echo "[AK9] Linking standalone ELF64 PIE slices (OS + Drivers + GUI) for ${arch}..."
+    echo "[AK9] Linking standalone ELF64 PIE slices (OS + Drivers + GUI + Apps) for ${arch}..."
     "${RUST_LLD}" -flavor gnu \
       -T "${mod_ld}" \
       -z max-page-size=0x1000 \
@@ -57,7 +61,7 @@ if command -v cargo >/dev/null 2>&1; then
       -T "${mod_ld}" \
       -z max-page-size=0x1000 \
       --pie --no-dynamic-linker --gc-sections \
-      -e abanto_drivers_abi_entry -u abanto_drivers_abi_entry \
+      -e abanto_drivers_abi_entry -u abanto_drivers_abi_entry -u adm_module_init -u adm_device_detach \
       "target/${arch}-abanto/release/libabanto_drivers.a" \
       -o "build/slices/abanto-drivers-${arch}.elf"
 
@@ -68,6 +72,86 @@ if command -v cargo >/dev/null 2>&1; then
       -e asutra_gui_abi_entry -u asutra_gui_abi_entry \
       "target/${arch}-abanto/release/libasutra_gui.a" \
       -o "build/slices/asutra-gui-${arch}.elf"
+
+    "${RUST_LLD}" -flavor gnu \
+      -T "${mod_ld}" \
+      -z max-page-size=0x1000 \
+      --pie --no-dynamic-linker --gc-sections \
+      -e abanto_drv_usb_xhci_hid_entry -u abanto_drv_usb_xhci_hid_entry -u adm_module_init -u adm_device_detach \
+      "target/${arch}-abanto/release/libabanto_drv_usb_xhci_hid.a" \
+      -o "build/slices/usb-xhci-hid-${arch}.elf"
+
+    "${RUST_LLD}" -flavor gnu \
+      -T "${mod_ld}" \
+      -z max-page-size=0x1000 \
+      --pie --no-dynamic-linker --gc-sections \
+      -e abanto_drv_ps2_i8042_entry -u abanto_drv_ps2_i8042_entry -u adm_module_init -u adm_device_detach \
+      "target/${arch}-abanto/release/libabanto_drv_ps2_i8042.a" \
+      -o "build/slices/ps2-i8042-${arch}.elf"
+
+    "${RUST_LLD}" -flavor gnu \
+      -T "${mod_ld}" \
+      -z max-page-size=0x1000 \
+      --pie --no-dynamic-linker --gc-sections \
+      -e abanto_drv_i2c_touchpad_entry -u abanto_drv_i2c_touchpad_entry -u adm_module_init -u adm_device_detach \
+      "target/${arch}-abanto/release/libabanto_drv_i2c_touchpad.a" \
+      -o "build/slices/i2c-touchpad-${arch}.elf"
+
+    "${RUST_LLD}" -flavor gnu \
+      -T "${mod_ld}" \
+      -z max-page-size=0x1000 \
+      --pie --no-dynamic-linker --gc-sections \
+      -e abanto_drv_storage_entry -u abanto_drv_storage_entry -u adm_module_init -u adm_device_detach \
+      "target/${arch}-abanto/release/libabanto_drv_storage_nvme_ahci.a" \
+      -o "build/slices/storage-nvme-ahci-${arch}.elf"
+
+    "${RUST_LLD}" -flavor gnu \
+      -T "${mod_ld}" \
+      -z max-page-size=0x1000 \
+      --pie --no-dynamic-linker --gc-sections \
+      -e abanto_drv_net_entry -u abanto_drv_net_entry -u adm_module_init -u adm_device_detach \
+      "target/${arch}-abanto/release/libabanto_drv_net_eth_wifi.a" \
+      -o "build/slices/net-eth-wifi-${arch}.elf"
+
+    "${RUST_LLD}" -flavor gnu \
+      -T "${mod_ld}" \
+      -z max-page-size=0x1000 \
+      --pie --no-dynamic-linker --gc-sections \
+      -e abanto_drv_audio_entry -u abanto_drv_audio_entry -u adm_module_init -u adm_device_detach \
+      "target/${arch}-abanto/release/libabanto_drv_audio_hda.a" \
+      -o "build/slices/audio-hda-${arch}.elf"
+
+    "${RUST_LLD}" -flavor gnu \
+      -T "${mod_ld}" \
+      -z max-page-size=0x1000 \
+      --pie --no-dynamic-linker --gc-sections \
+      -e abanto_drv_gpu_display_entry -u abanto_drv_gpu_display_entry -u adm_module_init -u adm_device_detach \
+      "target/${arch}-abanto/release/libabanto_drv_gpu_display.a" \
+      -o "build/slices/gpu-display-${arch}.elf"
+
+    "${RUST_LLD}" -flavor gnu \
+      -T "${mod_ld}" \
+      -z max-page-size=0x1000 \
+      --pie --no-dynamic-linker --gc-sections \
+      -e abanto_app_terminal_entry -u abanto_app_terminal_entry \
+      "target/${arch}-abanto/release/libabanto_app_terminal.a" \
+      -o "build/slices/terminal-${arch}.elf"
+
+    "${RUST_LLD}" -flavor gnu \
+      -T "${mod_ld}" \
+      -z max-page-size=0x1000 \
+      --pie --no-dynamic-linker --gc-sections \
+      -e abanto_app_firefox_entry -u abanto_app_firefox_entry \
+      "target/${arch}-abanto/release/libabanto_app_firefox.a" \
+      -o "build/slices/firefox-${arch}.elf"
+
+    "${RUST_LLD}" -flavor gnu \
+      -T "${mod_ld}" \
+      -z max-page-size=0x1000 \
+      --pie --no-dynamic-linker --gc-sections \
+      -e abanto_app_filemanager_entry -u abanto_app_filemanager_entry \
+      "target/${arch}-abanto/release/libabanto_app_filemanager.a" \
+      -o "build/slices/filemanager-${arch}.elf"
 
     echo "[AK9] Building pure #![no_std] AKB9-IR Synthesizing UEFI Bootstrapper (${efi_name}) for ${uefi_target}..."
     if [ "${arch}" = "riscv64" ]; then

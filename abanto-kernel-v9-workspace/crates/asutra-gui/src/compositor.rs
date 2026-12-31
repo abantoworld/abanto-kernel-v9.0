@@ -27,8 +27,11 @@ use crate::window::{
 };
 use crate::xml_ui::{eval_xml_ui, XmlActionHit, XmlDrawNode, XmlTagKind, MAX_XML_ACTIONS};
 use abanto_abi::{
-    DeviceClass, FbInfo, IpcMessage, IsaKind, KernelTelemetryView, SpscRing, HID_OP_HEARTBEAT,
-    HID_OP_HOTPLUG, HID_OP_KEY, HID_OP_MOUSE, MAX_TELEMETRY_NODES,
+    CapPerm, DeviceClass, DeviceEvent, DriverHandle, FbInfo, IpcMessage, IsaKind,
+    KernelTelemetryView, SpscRing, ABI_OP_ATTACH_APP_SURFACE, APP_IPC_OP_NAV_URL,
+    APP_IPC_OP_THEME_CYCLE, APP_IPC_OP_VFS_SYNC, HID_OP_HEARTBEAT, HID_OP_HOTPLUG, HID_OP_KEY,
+    HID_OP_MOUSE, HID_OP_SCROLL, HID_OP_TOUCHPAD, INVALID_DRIVER_ID, MAX_DRIVER_SLOTS,
+    MAX_TELEMETRY_NODES,
 };
 use core::cell::UnsafeCell;
 
@@ -153,6 +156,25 @@ fn emit_ipc_event(opcode: u32, arg0: u64, arg1: u64) {
 // Global Compositor State (zero heap, fixed static buffers)
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy)]
+struct GuiDriverEntry {
+    driver_id: u32,
+    last_detached_id: u32,
+    class_code: u8,
+    active: u8,
+}
+
+impl GuiDriverEntry {
+    const fn empty() -> Self {
+        Self {
+            driver_id: INVALID_DRIVER_ID,
+            last_detached_id: INVALID_DRIVER_ID,
+            class_code: 0,
+            active: 0,
+        }
+    }
+}
+
 struct CompositorState {
     initialized: u8,
     width: u32,
@@ -166,6 +188,8 @@ struct CompositorState {
     prev_buttons: u8,
     hid_count: u32,
     hotplug_count: u32,
+    live_driver_count: u32,
+    stale_reject_count: u32,
     heartbeat_ticks: u64,
     last_key: u8,
     typed_len: usize,
@@ -173,6 +197,7 @@ struct CompositorState {
     shaders: [[u8; 16]; 4],
     xml_actions: [XmlActionHit; MAX_XML_ACTIONS],
     xml_action_count: usize,
+    live_drivers: [GuiDriverEntry; MAX_DRIVER_SLOTS],
     wm: WindowManager,
     personalize: PersonalizeState,
     trash: TrashRegistry,
@@ -196,6 +221,8 @@ static COMP: SyncCompositor = SyncCompositor(UnsafeCell::new(CompositorState {
     prev_buttons: 0,
     hid_count: 0,
     hotplug_count: 0,
+    live_driver_count: 0,
+    stale_reject_count: 0,
     heartbeat_ticks: 0,
     last_key: b'_',
     typed_len: 0,
@@ -203,6 +230,7 @@ static COMP: SyncCompositor = SyncCompositor(UnsafeCell::new(CompositorState {
     shaders: [[0; 16]; 4],
     xml_actions: [XmlActionHit::EMPTY; MAX_XML_ACTIONS],
     xml_action_count: 0,
+    live_drivers: [GuiDriverEntry::empty(); MAX_DRIVER_SLOTS],
     wm: WindowManager::new(),
     personalize: PersonalizeState::new(),
     trash: TrashRegistry::new(),
@@ -749,7 +777,7 @@ pub fn process_hid_ring(ring: &SpscRing<IpcMessage, 64>) -> bool {
     let mut dirty = false;
     while let Some(msg) = ring.pop() {
         st.hid_count = st.hid_count.saturating_add(1);
-        if msg.opcode == HID_OP_MOUSE {
+        if msg.opcode == HID_OP_MOUSE || msg.opcode == HID_OP_TOUCHPAD {
             let max_x = st.width.saturating_sub(14) as i32;
             let max_y = st.height.saturating_sub(16) as i32;
             if (msg.payload[0] & (1u64 << 40)) != 0 {
@@ -794,6 +822,44 @@ pub fn process_hid_ring(ring: &SpscRing<IpcMessage, 64>) -> bool {
                 }
             }
             st.prev_buttons = buttons;
+            dirty = true;
+        } else if msg.opcode == HID_OP_SCROLL {
+            st.wm.damage.mark_full();
+            dirty = true;
+        } else if msg.opcode == ABI_OP_ATTACH_APP_SURFACE {
+            let pid = msg.src_pid;
+            let pixels_ptr = msg.arg0 as usize as *const u32;
+            let pixel_count = msg.arg1 as usize;
+            let width = ((msg.payload[0] >> 32) & 0xFFFF_FFFF) as u32;
+            let height = (msg.payload[0] & 0xFFFF_FFFF) as u32;
+            let stride_px = msg.payload[1] as u32;
+            let ws = msg.payload[2] as u8;
+            let caps = if msg.token.perms != 0 { msg.token.perms } else { msg.cap_slot };
+            let _ = aep_loader::attach_or_update_surface(
+                pid,
+                ws,
+                width,
+                height,
+                stride_px,
+                pixels_ptr,
+                pixel_count,
+                caps,
+            );
+            st.wm.damage.mark_full();
+            dirty = true;
+        } else if msg.opcode == APP_IPC_OP_THEME_CYCLE {
+            let next = match msg.arg0 {
+                0 => ThemeId::Cosmic,
+                1 => ThemeId::Light,
+                2 => ThemeId::Neon,
+                3 => ThemeId::Emerald,
+                _ => st.personalize.theme_id.cycle(),
+            };
+            st.personalize.apply_theme(next);
+            st.wm.damage.mark_full();
+            dirty = true;
+        } else if msg.opcode == APP_IPC_OP_VFS_SYNC || msg.opcode == APP_IPC_OP_NAV_URL {
+            st.wm.damage.mark_full();
             dirty = true;
         } else if msg.opcode == HID_OP_KEY {
             let ch = (msg.arg0 & 0x7F) as u8;
@@ -843,6 +909,49 @@ pub fn process_hid_ring(ring: &SpscRing<IpcMessage, 64>) -> bool {
                 st.typed_buf[st.typed_len] = ch;
                 st.typed_len += 1;
             }
+            dirty = true;
+        } else if let Some(ev) = DeviceEvent::from_ipc_message(&msg) {
+            match ev {
+                DeviceEvent::Added { driver_id, class_code } => {
+                    if let Some(h) = DriverHandle::from_raw(driver_id) {
+                        let idx = h.slot_index() as usize;
+                        if idx < MAX_DRIVER_SLOTS {
+                            if st.live_drivers[idx].active == 0 {
+                                st.live_driver_count = st.live_driver_count.saturating_add(1);
+                            }
+                            st.live_drivers[idx].driver_id = driver_id;
+                            st.live_drivers[idx].class_code = class_code;
+                            st.live_drivers[idx].active = 1;
+                            st.hotplug_count = st.hotplug_count.saturating_add(1);
+                        } else {
+                            st.stale_reject_count = st.stale_reject_count.saturating_add(1);
+                        }
+                    } else {
+                        st.stale_reject_count = st.stale_reject_count.saturating_add(1);
+                    }
+                }
+                DeviceEvent::Removed { driver_id } => {
+                    if let Some(h) = DriverHandle::from_raw(driver_id) {
+                        let idx = h.slot_index() as usize;
+                        if idx < MAX_DRIVER_SLOTS
+                            && st.live_drivers[idx].active != 0
+                            && st.live_drivers[idx].driver_id == driver_id
+                        {
+                            st.live_drivers[idx].last_detached_id = driver_id;
+                            st.live_drivers[idx].driver_id = INVALID_DRIVER_ID;
+                            st.live_drivers[idx].class_code = 0;
+                            st.live_drivers[idx].active = 0;
+                            st.live_driver_count = st.live_driver_count.saturating_sub(1);
+                            st.hotplug_count = st.hotplug_count.saturating_add(1);
+                        } else {
+                            st.stale_reject_count = st.stale_reject_count.saturating_add(1);
+                        }
+                    } else {
+                        st.stale_reject_count = st.stale_reject_count.saturating_add(1);
+                    }
+                }
+            }
+            st.wm.damage.mark_full();
             dirty = true;
         } else if msg.opcode == HID_OP_HOTPLUG {
             st.hotplug_count = st.hotplug_count.saturating_add(1);
@@ -1015,8 +1124,43 @@ fn draw_telemetry_window(fb: &FbInfo, win: &Window, tel: &KernelTelemetryView, s
     }
 }
 
+fn blit_aep_surface(fb: &FbInfo, win: &Window, aep_slot_idx: usize) -> bool {
+    let Some(slot) = aep_loader::surface_slot(aep_slot_idx) else {
+        return false;
+    };
+    if slot.pixels_ptr.is_null() || slot.pixel_count == 0 || (slot.granted_caps & CapPerm::FB_PRESENT) == 0 {
+        return false;
+    }
+    let cx = win.rect.x + 2;
+    let cy = win.rect.y + TITLE_H + 1;
+    let cw = (win.rect.w - 4).max(0);
+    let ch = (win.rect.h - TITLE_H - 3).max(0);
+    let blit_w = cw.min(slot.width as i32);
+    let blit_h = ch.min(slot.height as i32);
+    let stride = slot.stride_px as usize;
+    let mut y = 0i32;
+    while y < blit_h {
+        let row_off = (y as usize).saturating_mul(stride);
+        let mut x = 0i32;
+        while x < blit_w {
+            let idx = row_off.saturating_add(x as usize);
+            if idx < slot.pixel_count {
+                // SAFETY: `slot.pixels_ptr` is bounds-checked against `slot.pixel_count`.
+                let px = unsafe { core::ptr::read(slot.pixels_ptr.add(idx)) };
+                put_pixel(fb, cx + x, cy + y, px);
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    true
+}
+
 fn draw_terminal_window(fb: &FbInfo, win: &Window, tel: &KernelTelemetryView, st: &CompositorState, focused: bool) {
     draw_window_chrome(fb, win, st, focused);
+    if win.aep_slot >= 0 && blit_aep_surface(fb, win, win.aep_slot as usize) {
+        return;
+    }
     let lx = win.rect.x + 12;
     let max_w = win.rect.w - 24;
     let mut y = win.rect.y + 34;
@@ -1042,6 +1186,8 @@ fn draw_terminal_window(fb: &FbInfo, win: &Window, tel: &KernelTelemetryView, st
     lf.push_u64(st.hid_count as u64);
     lf.push_bytes(b" hotplug=");
     lf.push_u64(st.hotplug_count as u64);
+    lf.push_bytes(b" drv=");
+    lf.push_u64(st.live_driver_count as u64);
     lf.push_bytes(b" key='");
     lf.push_byte(st.last_key);
     lf.push_byte(b'\'');
@@ -1070,6 +1216,9 @@ fn draw_terminal_window(fb: &FbInfo, win: &Window, tel: &KernelTelemetryView, st
 
 fn draw_firefox_window(fb: &FbInfo, win: &Window, tel: &KernelTelemetryView, st: &CompositorState, focused: bool) {
     draw_window_chrome(fb, win, st, focused);
+    if win.aep_slot >= 0 && blit_aep_surface(fb, win, win.aep_slot as usize) {
+        return;
+    }
     let lx = win.rect.x + 12;
     let max_w = (win.rect.w - 24).max(20);
     let mut y = win.rect.y + 34;
@@ -1206,6 +1355,9 @@ fn draw_explorer_or_apm_window(fb: &FbInfo, win: &Window, st: &CompositorState, 
     let mut y = win.rect.y + 34;
 
     if win.kind == WindowKind::Explorer {
+        if win.aep_slot >= 0 && blit_aep_surface(fb, win, win.aep_slot as usize) {
+            return;
+        }
         draw_text_fit(fb, lx, y, max_w, b"URI: abanto://system  (zero POSIX / zero heap)", COL_SKY);
         y += 18;
         let files: [&[u8]; 5] = [

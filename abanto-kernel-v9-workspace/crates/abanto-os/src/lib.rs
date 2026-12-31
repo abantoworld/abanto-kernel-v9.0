@@ -11,7 +11,8 @@ pub mod net;
 pub mod proc_mgr;
 
 use abanto_abi::{
-    BlockWriteFn, CapabilityToken, OsAbiOp, OsAbiRequest, SavedHardwareProfile, GUI_ABI_VERSION,
+    AbiStatus, BlockWriteFn, CapabilityToken, OsAbiOp, OsAbiRequest, SavedHardwareProfile,
+    VfsDirSnapshot,
 };
 use core::panic::PanicInfo;
 
@@ -19,12 +20,14 @@ use core::panic::PanicInfo;
 #[link_section = ".text.entry"]
 pub extern "C" fn abanto_os_abi_entry(req_ptr: *mut OsAbiRequest) -> i32 {
     if req_ptr.is_null() {
-        return -1;
+        return AbiStatus::NullPointer as i32;
     }
     // SAFETY: Caller supplies a valid `OsAbiRequest` buffer across the C ABI boundary.
     let req = unsafe { &mut *req_ptr };
-    if req.abi_version != GUI_ABI_VERSION {
-        return -2;
+    let abi_rc = req.validate_abi();
+    if abi_rc != AbiStatus::Ok as i32 {
+        req.result = abi_rc;
+        return abi_rc;
     }
     if req.op == OsAbiOp::InitSmp as u32 {
         proc_mgr::init_with_cores(req.smp_cpu_count.max(1));
@@ -74,15 +77,41 @@ pub extern "C" fn abanto_os_abi_entry(req_ptr: *mut OsAbiRequest) -> i32 {
         let _ = proc_mgr::register_process_on_core(1, 1, 0 % cores, core_cap(10, 0x3FF));
         let _ = proc_mgr::register_process_on_core(2, 2, 1 % cores, core_cap(11, 0x1FF));
         let _ = proc_mgr::register_process_on_core(3, 2, 2 % cores, core_cap(12, 0x0FF));
-        let _ = proc_mgr::register_process_on_core(4, 3, 3 % cores, core_cap(13, 0x058));
-        let _ = proc_mgr::register_process_on_core(5, 3, 0 % cores, core_cap(14, 0x098));
+        let _ = proc_mgr::register_process_on_core(4, 3, 3 % cores, core_cap(13, 0x130));
+        let _ = proc_mgr::register_process_on_core(5, 3, 0 % cores, core_cap(14, 0x150));
+        let _ = proc_mgr::register_process_on_core(6, 3, 1 % cores, core_cap(15, 0x1C0));
         req.active_procs = proc_mgr::active_count();
         req.afs24_generation = afs24::current_generation();
         req.result = 0;
         return 0;
     }
-    req.result = -9;
-    -9
+    if req.op == OsAbiOp::ListVfs as u32 {
+        if req.block_write_addr == 0 {
+            req.result = -5;
+            return -5;
+        }
+        // SAFETY: Caller passes a valid mutable `VfsDirSnapshot` pointer in `block_write_addr`.
+        let snap = unsafe { &mut *(req.block_write_addr as usize as *mut VfsDirSnapshot) };
+        afs24::populate_vfs_snapshot(snap);
+        req.afs24_generation = snap.generation;
+        req.result = 0;
+        return 0;
+    }
+    if req.op == OsAbiOp::HotPlugNotify as u32 {
+        let driver_id = req.afs24_generation;
+        let attached = ((req.active_procs >> 8) & 0xFF) as u8;
+        let class_code = (req.active_procs & 0xFF) as u8;
+        let rc = if attached != 0 {
+            proc_mgr::register_hotplug_driver(driver_id, class_code, req.storage_cap)
+        } else {
+            proc_mgr::detach_hotplug_driver(driver_id)
+        };
+        req.active_procs = proc_mgr::active_driver_count();
+        req.result = rc;
+        return rc;
+    }
+    req.result = AbiStatus::UnsupportedOp as i32;
+    AbiStatus::UnsupportedOp as i32
 }
 
 #[no_mangle]
@@ -94,11 +123,18 @@ pub extern "C" fn abanto_os_service_init() {
 #[no_mangle]
 pub extern "C" fn abanto_os_persist_profile(profile: *const SavedHardwareProfile) -> i32 {
     if profile.is_null() {
-        return -1;
+        return AbiStatus::NullPointer as i32;
     }
     // SAFETY: Caller supplies a valid sealed `SavedHardwareProfile`.
     let snap = unsafe { *profile };
-    if afs24::atomic_save_profile(&snap) { 0 } else { -2 }
+    if snap.verify_abi(core::mem::size_of::<SavedHardwareProfile>()) != AbiStatus::Ok as i32 {
+        return AbiStatus::ProfileInvalid as i32;
+    }
+    if afs24::atomic_save_profile(&snap) {
+        AbiStatus::Ok as i32
+    } else {
+        AbiStatus::AbiVersionMismatch as i32
+    }
 }
 
 #[cfg(not(test))]
