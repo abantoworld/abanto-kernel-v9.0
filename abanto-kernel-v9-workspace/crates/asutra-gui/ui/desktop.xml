@@ -1,0 +1,11 @@
+<asutra-desktop>
+  <desktop x="18" y="18" cell_w="78" cell_h="82" gap="8" fg="#EFF0F1" muted="#BDC3C7" accent="#3DAEE9">
+    <icon badge="TXT" label="notes.txt" sublabel="(AFS)" action="app:notes" bg="#232629" border="#3DAEE9"/>
+    <icon badge="FF" label="Browser" sublabel="firefox.aep" action="app:firefox" bg="#1E3A8A" border="#FB923C"/>
+    <icon badge="DIR" label="File" sublabel="Manager" action="app:explorer" bg="#1D4ED8" border="#3DAEE9"/>
+    <icon badge="&gt;_" label="Terminal" sublabel="terminal.aep" action="app:terminal" bg="#1B1E20" border="#10B981"/>
+    <icon badge="BIN" label="Recycle" sublabel="Bin" action="app:trash" bg="#31363B" border="#A78BFA"/>
+    <icon badge="AK9" label="Kernel" sublabel="Telemetry" action="app:telemetry" bg="#0C4A6E" border="#3DAEE9"/>
+    <icon badge="SET" label="System" sublabel="Settings" action="app:settings" bg="#232629" border="#2DD4BF"/>
+  </desktop>
+</asutra-desktop>

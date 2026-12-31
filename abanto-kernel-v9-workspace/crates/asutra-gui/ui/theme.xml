@@ -1,0 +1,18 @@
+<asutra-desktop>
+  <theme
+    name="BREEZE_DARK"
+    grad_top="#111C28"
+    grad_mid="#1A2C3E"
+    grad_bot="#0B1016"
+    bg="#232629"
+    body_bg="#1B1E20"
+    fg="#EFF0F1"
+    muted="#BDC3C7"
+    border="#3DAEE9"
+    border_idle="#31363B"
+    hover_bg="#3DAEE9"
+    pressed_bg="#232629"
+    radius="6"
+    alpha="230"
+  />
+</asutra-desktop>

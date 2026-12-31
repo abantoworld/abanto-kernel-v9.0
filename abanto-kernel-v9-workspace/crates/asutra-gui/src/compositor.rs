@@ -12,27 +12,42 @@
 use crate::aep_loader;
 use crate::core_util::{blend_argb, lerp_argb, q16_cos_deg, q16_mul, q16_sin_deg, LineFmt, Q16_ONE};
 use crate::font8x8;
+use crate::launcher::{
+    desktop_icon_rect, hit_test_launcher, launcher_category_rect, launcher_footer_rect,
+    launcher_footer_tab_rect, launcher_grid_cell_rect, launcher_grid_rect, launcher_header_rect,
+    launcher_popup_rect, launcher_power_btn_rect, launcher_sidebar_rect, AppLaunchTarget,
+    LauncherHitAction, LauncherState, LauncherTab, FALLBACK_CATS, LAUNCHER_APPS,
+    LAUNCHER_APP_COUNT, LAUNCHER_CAT_COUNT, LAUNCHER_COLS, LAUNCHER_PLACES, LAUNCHER_PLACE_COUNT,
+};
 use crate::layout::{
-    dock_container_rect, dock_item_rect, topbar_layout_rect, topbar_overview_rect,
-    topbar_palette_rect, topbar_shell_rect, topbar_theme_rect, topbar_trash_rect,
+    breeze_clock_rect, breeze_launcher_btn_rect, breeze_panel_rect, breeze_task_rect,
+    breeze_tray_rect, breeze_ws_rect, dock_container_rect, dock_item_rect, topbar_layout_rect,
+    topbar_overview_rect, topbar_palette_rect, topbar_poweroff_rect, topbar_restart_rect,
+    topbar_shell_rect, topbar_sleep_rect, topbar_theme_rect, topbar_trash_rect,
     topbar_workspace_rect, win11_pinned_rect, win11_shell_switch_rect, win11_taskbar_rect,
     win11_ws_rect, DockTarget, Rect, ShellParadigm, DOCK_ITEMS, MAX_DOCK_ITEMS, TITLE_H,
     TOPBAR_H, WIN11_PINNED_COUNT, WIN11_PINNED_ITEMS, WORKSPACE_COUNT,
 };
-use crate::personalize::{PersonalizeState, ThemeId};
+use crate::personalize::{
+    PersonalizeState, ThemeId, DESKTOP_LAYOUT_XML, LAUNCHER_LAYOUT_XML, PANEL_LAYOUT_XML,
+};
 use crate::trash::{TrashRegistry, MAX_TRASH_ENTRIES};
 use crate::window::{
     CommandAction, CommandPaletteState, LayoutMode, SnapMode, Window, WindowKind, WindowManager,
-    MAX_WINDOWS, PALETTE_ITEMS, PALETTE_ROW_H, PALETTE_VISIBLE_ROWS,
+    COMMAND_COUNT, MAX_WINDOWS, PALETTE_ITEMS, PALETTE_ROW_H, PALETTE_VISIBLE_ROWS,
 };
-use crate::xml_ui::{eval_xml_ui, XmlActionHit, XmlDrawNode, XmlTagKind, MAX_XML_ACTIONS};
+use crate::xml_ui::{
+    eval_xml_ui, parse_desktop_xml, parse_launcher_xml, parse_panel_xml, XmlActionHit,
+    XmlDesktopSpec, XmlDrawNode, XmlLauncherSpec, XmlPanelSpec, XmlTagKind, MAX_XML_ACTIONS,
+};
 use abanto_abi::{
     CapPerm, DeviceClass, DeviceEvent, DriverHandle, FbInfo, IpcMessage, IsaKind,
-    KernelTelemetryView, SpscRing, ABI_OP_ATTACH_APP_SURFACE, APP_IPC_OP_NAV_URL,
-    APP_IPC_OP_THEME_CYCLE, APP_IPC_OP_VFS_SYNC, HID_OP_HEARTBEAT, HID_OP_HOTPLUG, HID_OP_KEY,
-    HID_OP_MOUSE, HID_OP_SCROLL, HID_OP_TOUCHPAD, INVALID_DRIVER_ID, MAX_DRIVER_SLOTS,
-    MAX_TELEMETRY_NODES,
+    KernelTelemetryView, PowerAction, PowerState, SpscRing, ABI_OP_ATTACH_APP_SURFACE,
+    ABI_OP_POWER_STATE, APP_IPC_OP_NAV_URL, APP_IPC_OP_THEME_CYCLE, APP_IPC_OP_VFS_SYNC,
+    HID_OP_HEARTBEAT, HID_OP_HOTPLUG, HID_OP_KEY, HID_OP_MOUSE, HID_OP_SCROLL, HID_OP_TOUCHPAD,
+    INVALID_DRIVER_ID, MAX_DRIVER_SLOTS, MAX_TELEMETRY_NODES,
 };
+pub use abanto_abi::GUI_IPC_OP_POWER_EVENT;
 use core::cell::UnsafeCell;
 
 pub const ASUTRA_SHADER_MAGIC: u32 = 0x4342_5341; // "ASBC"
@@ -160,6 +175,7 @@ fn emit_ipc_event(opcode: u32, arg0: u64, arg1: u64) {
 struct GuiDriverEntry {
     driver_id: u32,
     last_detached_id: u32,
+    next_gen: u16,
     class_code: u8,
     active: u8,
 }
@@ -169,6 +185,7 @@ impl GuiDriverEntry {
         Self {
             driver_id: INVALID_DRIVER_ID,
             last_detached_id: INVALID_DRIVER_ID,
+            next_gen: 1,
             class_code: 0,
             active: 0,
         }
@@ -191,6 +208,12 @@ struct CompositorState {
     live_driver_count: u32,
     stale_reject_count: u32,
     heartbeat_ticks: u64,
+    last_rsdp_or_dtb: u64,
+    last_power_action: u32,
+    last_power_state: u32,
+    has_usb_hid: u8,
+    has_net: u8,
+    has_audio: u8,
     last_key: u8,
     typed_len: usize,
     typed_buf: [u8; 44],
@@ -198,6 +221,10 @@ struct CompositorState {
     xml_actions: [XmlActionHit; MAX_XML_ACTIONS],
     xml_action_count: usize,
     live_drivers: [GuiDriverEntry; MAX_DRIVER_SLOTS],
+    desktop_spec: XmlDesktopSpec,
+    panel_spec: XmlPanelSpec,
+    launcher_spec: XmlLauncherSpec,
+    launcher: LauncherState,
     wm: WindowManager,
     personalize: PersonalizeState,
     trash: TrashRegistry,
@@ -224,6 +251,12 @@ static COMP: SyncCompositor = SyncCompositor(UnsafeCell::new(CompositorState {
     live_driver_count: 0,
     stale_reject_count: 0,
     heartbeat_ticks: 0,
+    last_rsdp_or_dtb: 0,
+    last_power_action: 0,
+    last_power_state: PowerState::Active as u32,
+    has_usb_hid: 0,
+    has_net: 0,
+    has_audio: 0,
     last_key: b'_',
     typed_len: 0,
     typed_buf: [0; 44],
@@ -231,10 +264,63 @@ static COMP: SyncCompositor = SyncCompositor(UnsafeCell::new(CompositorState {
     xml_actions: [XmlActionHit::EMPTY; MAX_XML_ACTIONS],
     xml_action_count: 0,
     live_drivers: [GuiDriverEntry::empty(); MAX_DRIVER_SLOTS],
+    desktop_spec: XmlDesktopSpec::empty(),
+    panel_spec: XmlPanelSpec::empty(),
+    launcher_spec: XmlLauncherSpec::empty(),
+    launcher: LauncherState::new(),
     wm: WindowManager::new(),
     personalize: PersonalizeState::new(),
     trash: TrashRegistry::new(),
 }));
+
+fn refresh_tray_status_from_drivers(st: &mut CompositorState) {
+    let mut usb = 0u8;
+    let mut net = 0u8;
+    let mut aud = 0u8;
+    let mut i = 0usize;
+    while i < MAX_DRIVER_SLOTS {
+        let d = &st.live_drivers[i];
+        if d.active != 0 {
+            if d.class_code == DeviceClass::UsbXhci as u8 || d.class_code == DeviceClass::UsbHid as u8 {
+                usb = 1;
+            } else if d.class_code == DeviceClass::NetworkEth as u8 || d.class_code == DeviceClass::NetworkWifi as u8 {
+                net = 1;
+            } else if d.class_code == DeviceClass::Audio as u8 {
+                aud = 1;
+            }
+        }
+        i += 1;
+    }
+    if usb != 0 { st.has_usb_hid = 1; }
+    if net != 0 { st.has_net = 1; }
+    if aud != 0 { st.has_audio = 1; }
+}
+
+pub fn sync_telemetry(tel: &KernelTelemetryView) {
+    // SAFETY: Single compositor owner.
+    let st = unsafe { &mut *COMP.0.get() };
+    if tel.rsdp_or_dtb_phys != 0 {
+        st.last_rsdp_or_dtb = tel.rsdp_or_dtb_phys;
+    }
+    let cnt = (tel.node_count as usize).min(MAX_TELEMETRY_NODES);
+    let mut usb = 0u8;
+    let mut net = 0u8;
+    let mut aud = 0u8;
+    let mut i = 0usize;
+    while i < cnt {
+        match tel.nodes[i].logical_class {
+            DeviceClass::UsbXhci | DeviceClass::UsbHid => usb = 1,
+            DeviceClass::NetworkEth | DeviceClass::NetworkWifi => net = 1,
+            DeviceClass::Audio => aud = 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    st.has_usb_hid = usb;
+    st.has_net = net;
+    st.has_audio = aud;
+    refresh_tray_status_from_drivers(st);
+}
 
 pub fn is_initialized() -> bool {
     // SAFETY: Single compositor owner.
@@ -254,6 +340,11 @@ pub fn init(fb: &FbInfo) {
     st.cursor_saved_valid = 0;
     st.prev_buttons = 0;
     st.personalize = PersonalizeState::new();
+    st.personalize.apply_theme(ThemeId::BreezeDark);
+    st.desktop_spec = parse_desktop_xml(DESKTOP_LAYOUT_XML, &st.personalize.theme);
+    st.panel_spec = parse_panel_xml(PANEL_LAYOUT_XML, &st.personalize.theme);
+    st.launcher_spec = parse_launcher_xml(LAUNCHER_LAYOUT_XML, &st.personalize.theme);
+    st.launcher = LauncherState::new();
     st.shaders = [
         build_glass_sdf_shader(st.personalize.corner_radius),
         build_header_sdf_shader(st.personalize.corner_radius),
@@ -512,6 +603,71 @@ fn class_label(cls: DeviceClass) -> &'static [u8] {
 // Input Processing (HID SPSC Ring: Mouse, Keyboard, HotPlug, Heartbeat)
 // ---------------------------------------------------------------------------
 
+fn trigger_power_action(st: &mut CompositorState, action: PowerAction) {
+    st.last_power_action = action as u32;
+    st.last_power_state = action.target_state() as u32;
+    emit_ipc_event(GUI_IPC_OP_POWER_EVENT, action as u64, st.last_rsdp_or_dtb);
+    st.wm.damage.mark_full();
+}
+
+fn execute_launch_target(st: &mut CompositorState, target: AppLaunchTarget) {
+    let paradigm = st.personalize.shell;
+    match target {
+        AppLaunchTarget::OpenWindow(kind) => {
+            let _ = st.wm.find_or_focus_kind(kind, paradigm);
+        }
+        AppLaunchTarget::ToggleOverview => {
+            st.wm.overview_open = !st.wm.overview_open;
+            st.wm.damage.mark_full();
+        }
+        AppLaunchTarget::ToggleAutoTile => {
+            st.wm.toggle_layout_mode(paradigm);
+        }
+        AppLaunchTarget::CycleTheme => {
+            let next = st.personalize.theme_id.cycle();
+            st.personalize.apply_theme(next);
+            st.wm.damage.mark_full();
+        }
+        AppLaunchTarget::CycleShell => {
+            st.personalize.shell = st.personalize.shell.cycle();
+            if st.personalize.shell == ShellParadigm::HyprlandTile {
+                st.wm.layout_mode = LayoutMode::AutoTile;
+                st.wm.apply_auto_tile(st.personalize.shell);
+            } else {
+                st.wm.layout_mode = LayoutMode::Floating;
+            }
+            st.wm.damage.mark_full();
+        }
+        AppLaunchTarget::SwitchSystemDir(dir_kind) => {
+            let _ = st.wm.find_or_focus_kind(WindowKind::Explorer, paradigm);
+            emit_ipc_event(APP_IPC_OP_VFS_SYNC, dir_kind as u64, st.wm.active_workspace as u64);
+        }
+    }
+}
+
+fn dispatch_app_action(st: &mut CompositorState, act: &[u8]) {
+    let paradigm = st.personalize.shell;
+    if act == b"launcher:toggle" {
+        st.launcher.open = !st.launcher.open;
+        if st.launcher.open {
+            st.launcher.clear_query();
+        }
+        st.wm.damage.mark_full();
+    } else if act == b"app:notes" || act == b"app:terminal" {
+        let _ = st.wm.find_or_focus_kind(WindowKind::Terminal, paradigm);
+    } else if act == b"app:firefox" {
+        let _ = st.wm.find_or_focus_kind(WindowKind::Firefox, paradigm);
+    } else if act == b"app:explorer" {
+        let _ = st.wm.find_or_focus_kind(WindowKind::Explorer, paradigm);
+    } else if act == b"app:trash" {
+        let _ = st.wm.find_or_focus_kind(WindowKind::RecycleBin, paradigm);
+    } else if act == b"app:telemetry" {
+        let _ = st.wm.find_or_focus_kind(WindowKind::Telemetry, paradigm);
+    } else if act == b"app:settings" {
+        let _ = st.wm.find_or_focus_kind(WindowKind::Personalize, paradigm);
+    }
+}
+
 fn execute_palette_action(st: &mut CompositorState, action: CommandAction) {
     let paradigm = st.personalize.shell;
     match action {
@@ -526,10 +682,16 @@ fn execute_palette_action(st: &mut CompositorState, action: CommandAction) {
             st.wm.damage.mark_full();
         }
         CommandAction::ToggleLayout => st.wm.toggle_layout_mode(paradigm),
+        CommandAction::ThemeBreezeDark => { st.personalize.apply_theme(ThemeId::BreezeDark); st.wm.damage.mark_full(); }
         CommandAction::ThemeCosmic => { st.personalize.apply_theme(ThemeId::Cosmic); st.wm.damage.mark_full(); }
         CommandAction::ThemeLight => { st.personalize.apply_theme(ThemeId::Light); st.wm.damage.mark_full(); }
         CommandAction::ThemeNeon => { st.personalize.apply_theme(ThemeId::Neon); st.wm.damage.mark_full(); }
         CommandAction::ThemeEmerald => { st.personalize.apply_theme(ThemeId::Emerald); st.wm.damage.mark_full(); }
+        CommandAction::ShellBreezePlasma => {
+            st.personalize.shell = ShellParadigm::BreezePlasma;
+            st.wm.layout_mode = LayoutMode::Floating;
+            st.wm.damage.mark_full();
+        }
         CommandAction::ShellMacOs => {
             st.personalize.shell = ShellParadigm::MacOsDock;
             st.wm.layout_mode = LayoutMode::Floating;
@@ -539,6 +701,18 @@ fn execute_palette_action(st: &mut CompositorState, action: CommandAction) {
             st.personalize.shell = ShellParadigm::HyprlandTile;
             st.wm.layout_mode = LayoutMode::AutoTile;
             st.wm.apply_auto_tile(ShellParadigm::HyprlandTile);
+        }
+        CommandAction::PowerSleep => {
+            trigger_power_action(st, PowerAction::Sleep);
+            return;
+        }
+        CommandAction::PowerRestart => {
+            trigger_power_action(st, PowerAction::Restart);
+            return;
+        }
+        CommandAction::PowerOff => {
+            trigger_power_action(st, PowerAction::PowerOff);
+            return;
         }
     }
     emit_ipc_event(GUI_IPC_OP_SHELL_EVENT, action as u64, st.wm.active_workspace as u64);
@@ -592,6 +766,12 @@ fn dispatch_xml_action(st: &mut CompositorState, act: &[u8]) {
         st.personalize.cycle_trash_retention();
         st.trash.retention_days = st.personalize.trash_retention_days;
         st.wm.damage.mark_full();
+    } else if act == b"power:sleep" {
+        trigger_power_action(st, PowerAction::Sleep);
+    } else if act == b"power:restart" {
+        trigger_power_action(st, PowerAction::Restart);
+    } else if act == b"power:off" {
+        trigger_power_action(st, PowerAction::PowerOff);
     }
 }
 
@@ -607,7 +787,7 @@ fn handle_pointer_down(st: &mut CompositorState, px: i32, py: i32) {
             st.wm.damage.mark_full();
             return;
         }
-        let mut matched = [0usize; 14];
+        let mut matched = [0usize; COMMAND_COUNT];
         let m_cnt = st.wm.palette.matches(&mut matched);
         let list_y = ov.y + 44;
         let mut row = 0usize;
@@ -624,7 +804,64 @@ fn handle_pointer_down(st: &mut CompositorState, px: i32, py: i32) {
         return;
     }
 
-    // 2. Top bar / Win11 taskbar chrome
+    // 1b. Floating Breeze Application Launcher hit-test
+    if st.launcher.open {
+        let panel_h = st.panel_spec.height;
+        match hit_test_launcher(&st.launcher, &st.launcher_spec, sw, sh, panel_h, px, py) {
+            LauncherHitAction::Close => {
+                st.launcher.open = false;
+                st.wm.damage.mark_full();
+                return;
+            }
+            LauncherHitAction::SelectTab(tab) => {
+                st.launcher.tab = tab;
+                st.launcher.scroll_row = 0;
+                st.launcher.hovered_item = 0;
+                st.wm.damage.mark_full();
+                return;
+            }
+            LauncherHitAction::SelectCategory(ci) => {
+                st.launcher.category = ci;
+                st.launcher.scroll_row = 0;
+                st.launcher.hovered_item = 0;
+                st.wm.damage.mark_full();
+                return;
+            }
+            LauncherHitAction::LaunchApp(app_idx) => {
+                st.launcher.open = false;
+                if app_idx < LAUNCHER_APP_COUNT {
+                    execute_launch_target(st, LAUNCHER_APPS[app_idx].target);
+                }
+                st.wm.damage.mark_full();
+                return;
+            }
+            LauncherHitAction::LaunchPlace(place_idx) => {
+                st.launcher.open = false;
+                if place_idx < LAUNCHER_PLACE_COUNT {
+                    execute_launch_target(st, LAUNCHER_PLACES[place_idx].target);
+                }
+                st.wm.damage.mark_full();
+                return;
+            }
+            LauncherHitAction::Power(act) => {
+                st.launcher.open = false;
+                trigger_power_action(st, act);
+                return;
+            }
+            LauncherHitAction::Scroll(delta) => {
+                if delta < 0 {
+                    st.launcher.scroll_row = st.launcher.scroll_row.saturating_sub(1);
+                } else {
+                    st.launcher.scroll_row = st.launcher.scroll_row.saturating_add(1);
+                }
+                st.wm.damage.mark_full();
+                return;
+            }
+            LauncherHitAction::None => return,
+        }
+    }
+
+    // 2. Top bar / Win11 taskbar / Breeze Plasma panel chrome
     if st.personalize.shell.has_topbar() && py < TOPBAR_H {
         if topbar_overview_rect().contains(px, py) {
             st.wm.overview_open = !st.wm.overview_open;
@@ -657,6 +894,18 @@ fn handle_pointer_down(st: &mut CompositorState, px: i32, py: i32) {
             st.wm.palette.open = true;
             st.wm.palette.clear();
             st.wm.damage.mark_full();
+            return;
+        }
+        if topbar_sleep_rect(sw).contains(px, py) {
+            trigger_power_action(st, PowerAction::Sleep);
+            return;
+        }
+        if topbar_restart_rect(sw).contains(px, py) {
+            trigger_power_action(st, PowerAction::Restart);
+            return;
+        }
+        if topbar_poweroff_rect(sw).contains(px, py) {
+            trigger_power_action(st, PowerAction::PowerOff);
             return;
         }
         if topbar_theme_rect(sw).contains(px, py) {
@@ -702,6 +951,51 @@ fn handle_pointer_down(st: &mut CompositorState, px: i32, py: i32) {
                 return;
             }
             ws += 1;
+        }
+        return;
+    } else if st.personalize.shell.has_breeze_panel()
+        && breeze_panel_rect(sw, sh, st.panel_spec.height).contains(px, py)
+    {
+        let ph = st.panel_spec.height;
+        if breeze_launcher_btn_rect(sh, ph).contains(px, py) {
+            dispatch_app_action(st, b"launcher:toggle");
+            return;
+        }
+        let task_cnt = st.panel_spec.task_count;
+        let mut ti = 0usize;
+        while ti < task_cnt {
+            if breeze_task_rect(sw, sh, ph, ti, task_cnt).contains(px, py) {
+                let mut copy = [0u8; 24];
+                let alen = (st.panel_spec.tasks[ti].action_len as usize).min(24);
+                copy[..alen].copy_from_slice(&st.panel_spec.tasks[ti].action[..alen]);
+                dispatch_app_action(st, &copy[..alen]);
+                return;
+            }
+            ti += 1;
+        }
+        if breeze_ws_rect(sw, sh, ph).contains(px, py) {
+            let next_ws = (st.wm.active_workspace as usize + 1) % WORKSPACE_COUNT;
+            st.wm.overview_open = false;
+            st.wm.switch_workspace(next_ws, st.personalize.shell);
+            return;
+        }
+        let mut tri = 0usize;
+        while tri < 4 {
+            if breeze_tray_rect(sw, sh, ph, tri).contains(px, py) {
+                if tri == 3 {
+                    st.launcher.open = true;
+                    st.launcher.clear_query();
+                    st.wm.damage.mark_full();
+                } else {
+                    let _ = st.wm.find_or_focus_kind(WindowKind::Telemetry, st.personalize.shell);
+                }
+                return;
+            }
+            tri += 1;
+        }
+        if breeze_clock_rect(sw, sh, ph).contains(px, py) {
+            let _ = st.wm.find_or_focus_kind(WindowKind::Personalize, st.personalize.shell);
+            return;
         }
         return;
     }
@@ -767,6 +1061,34 @@ fn handle_pointer_down(st: &mut CompositorState, px: i32, py: i32) {
                 emit_ipc_event(GUI_IPC_OP_AEP_LAUNCH, aep_loader::app_count() as u64, 0);
             }
         }
+        return;
+    }
+
+    // 6. Desktop Icon Grid hit-test (Breeze Plasma on Workspace 0)
+    if st.personalize.shell.has_breeze_panel() && !st.wm.overview_open && st.wm.active_workspace == 0 {
+        let panel_h = st.panel_spec.height;
+        let cnt = st.desktop_spec.icon_count;
+        let mut idx = 0usize;
+        while idx < cnt {
+            let r = desktop_icon_rect(&st.desktop_spec, sh, panel_h, idx);
+            if r.contains(px, py) {
+                if st.launcher.selected_desktop_icon == idx as i8 {
+                    let mut copy = [0u8; 24];
+                    let alen = (st.desktop_spec.icons[idx].action_len as usize).min(24);
+                    copy[..alen].copy_from_slice(&st.desktop_spec.icons[idx].action[..alen]);
+                    dispatch_app_action(st, &copy[..alen]);
+                } else {
+                    st.launcher.selected_desktop_icon = idx as i8;
+                    st.wm.damage.mark_full();
+                }
+                return;
+            }
+            idx += 1;
+        }
+        if st.launcher.selected_desktop_icon != -1 {
+            st.launcher.selected_desktop_icon = -1;
+            st.wm.damage.mark_full();
+        }
     }
 }
 
@@ -797,15 +1119,17 @@ pub fn process_hid_ring(ring: &SpscRing<IpcMessage, 64>) -> bool {
             } else if left_down && prev_down {
                 if let Some(slot) = st.wm.dragging_win {
                     let old = st.wm.windows[slot].rect;
+                    let top_lim = st.personalize.shell.top_inset();
+                    let bot_lim = (st.height as i32 - st.personalize.shell.bottom_inset() - 28).max(top_lim);
                     let nx = (st.cursor_x - st.wm.drag_off_x).clamp(0, (st.width as i32 - 80).max(0));
-                    let ny = (st.cursor_y - st.wm.drag_off_y).clamp(TOPBAR_H, (st.height as i32 - 60).max(TOPBAR_H));
+                    let ny = (st.cursor_y - st.wm.drag_off_y).clamp(top_lim, bot_lim);
                     st.wm.windows[slot].rect.x = nx;
                     st.wm.windows[slot].rect.y = ny;
                     st.wm.snap_preview = if st.cursor_x < 24 {
                         SnapMode::Left
                     } else if st.cursor_x > st.width as i32 - 24 {
                         SnapMode::Right
-                    } else if st.cursor_y < TOPBAR_H + 10 {
+                    } else if st.cursor_y < top_lim + 10 {
                         SnapMode::Top
                     } else {
                         SnapMode::None
@@ -824,6 +1148,16 @@ pub fn process_hid_ring(ring: &SpscRing<IpcMessage, 64>) -> bool {
             st.prev_buttons = buttons;
             dirty = true;
         } else if msg.opcode == HID_OP_SCROLL {
+            if st.launcher.open && st.launcher.tab == LauncherTab::Applications {
+                let mut matched = [0usize; LAUNCHER_APP_COUNT];
+                let cnt = st.launcher.matching_apps(&mut matched);
+                let delta = (msg.arg0 as i64) as i32;
+                if delta < 0 {
+                    st.launcher.scroll_row = st.launcher.scroll_row.saturating_sub(1);
+                } else if (st.launcher.scroll_row + 1) * LAUNCHER_COLS < cnt {
+                    st.launcher.scroll_row = st.launcher.scroll_row.saturating_add(1);
+                }
+            }
             st.wm.damage.mark_full();
             dirty = true;
         } else if msg.opcode == ABI_OP_ATTACH_APP_SURFACE {
@@ -853,6 +1187,7 @@ pub fn process_hid_ring(ring: &SpscRing<IpcMessage, 64>) -> bool {
                 1 => ThemeId::Light,
                 2 => ThemeId::Neon,
                 3 => ThemeId::Emerald,
+                4 => ThemeId::BreezeDark,
                 _ => st.personalize.theme_id.cycle(),
             };
             st.personalize.apply_theme(next);
@@ -868,8 +1203,15 @@ pub fn process_hid_ring(ring: &SpscRing<IpcMessage, 64>) -> bool {
             let alt = (mods & 2) != 0;
 
             if ctrl && (ch == b'k' || ch == b'K') {
+                st.launcher.open = false;
                 st.wm.palette.open = !st.wm.palette.open;
                 st.wm.palette.clear();
+                st.wm.damage.mark_full();
+            } else if (alt || ctrl) && ch == b' ' {
+                st.launcher.open = !st.launcher.open;
+                if st.launcher.open {
+                    st.launcher.clear_query();
+                }
                 st.wm.damage.mark_full();
             } else if alt && (b'1'..=b'4').contains(&ch) {
                 st.wm.overview_open = false;
@@ -877,12 +1219,13 @@ pub fn process_hid_ring(ring: &SpscRing<IpcMessage, 64>) -> bool {
             } else if ch == 0x1B {
                 st.wm.palette.open = false;
                 st.wm.overview_open = false;
+                st.launcher.open = false;
                 st.wm.damage.mark_full();
             } else if st.wm.palette.open {
                 if ch == 0x08 || ch == 0x7F {
                     st.wm.palette.pop_char();
                 } else if ch == b'\r' || ch == b'\n' {
-                    let mut matched = [0usize; 14];
+                    let mut matched = [0usize; COMMAND_COUNT];
                     let cnt = st.wm.palette.matches(&mut matched);
                     if cnt > 0 {
                         let pick = st.wm.palette.selected.min(cnt - 1);
@@ -892,6 +1235,29 @@ pub fn process_hid_ring(ring: &SpscRing<IpcMessage, 64>) -> bool {
                     }
                 } else {
                     st.wm.palette.push_char(ch);
+                }
+                st.wm.damage.mark_full();
+            } else if st.launcher.open {
+                if ch == 0x08 || ch == 0x7F {
+                    st.launcher.pop_char();
+                } else if ch == b'\r' || ch == b'\n' {
+                    if st.launcher.tab == LauncherTab::Applications {
+                        let mut matched = [0usize; LAUNCHER_APP_COUNT];
+                        let cnt = st.launcher.matching_apps(&mut matched);
+                        if cnt > 0 {
+                            st.launcher.open = false;
+                            execute_launch_target(st, LAUNCHER_APPS[matched[0]].target);
+                        }
+                    } else {
+                        let mut matched = [0usize; LAUNCHER_PLACE_COUNT];
+                        let cnt = st.launcher.matching_places(&mut matched);
+                        if cnt > 0 {
+                            st.launcher.open = false;
+                            execute_launch_target(st, LAUNCHER_PLACES[matched[0]].target);
+                        }
+                    }
+                } else {
+                    st.launcher.push_char(ch);
                 }
                 st.wm.damage.mark_full();
             } else if ch == 0x08 || ch == 0x7F {
@@ -915,11 +1281,12 @@ pub fn process_hid_ring(ring: &SpscRing<IpcMessage, 64>) -> bool {
                 DeviceEvent::Added { driver_id, class_code } => {
                     if let Some(h) = DriverHandle::from_raw(driver_id) {
                         let idx = h.slot_index() as usize;
-                        if idx < MAX_DRIVER_SLOTS {
+                        if idx < MAX_DRIVER_SLOTS && h.generation() >= st.live_drivers[idx].next_gen {
                             if st.live_drivers[idx].active == 0 {
                                 st.live_driver_count = st.live_driver_count.saturating_add(1);
                             }
                             st.live_drivers[idx].driver_id = driver_id;
+                            st.live_drivers[idx].next_gen = h.generation();
                             st.live_drivers[idx].class_code = class_code;
                             st.live_drivers[idx].active = 1;
                             st.hotplug_count = st.hotplug_count.saturating_add(1);
@@ -938,6 +1305,11 @@ pub fn process_hid_ring(ring: &SpscRing<IpcMessage, 64>) -> bool {
                             && st.live_drivers[idx].driver_id == driver_id
                         {
                             st.live_drivers[idx].last_detached_id = driver_id;
+                            st.live_drivers[idx].next_gen = if h.generation() == u16::MAX {
+                                1
+                            } else {
+                                h.generation() + 1
+                            };
                             st.live_drivers[idx].driver_id = INVALID_DRIVER_ID;
                             st.live_drivers[idx].class_code = 0;
                             st.live_drivers[idx].active = 0;
@@ -951,6 +1323,7 @@ pub fn process_hid_ring(ring: &SpscRing<IpcMessage, 64>) -> bool {
                     }
                 }
             }
+            refresh_tray_status_from_drivers(st);
             st.wm.damage.mark_full();
             dirty = true;
         } else if msg.opcode == HID_OP_HOTPLUG {
@@ -969,6 +1342,11 @@ pub fn process_hid_ring(ring: &SpscRing<IpcMessage, 64>) -> bool {
             if st.wm.tick_animations() {
                 dirty = true;
             }
+        } else if msg.opcode == ABI_OP_POWER_STATE {
+            st.last_power_action = (msg.arg0 & 0xFFFF_FFFF) as u32;
+            st.last_power_state = ((msg.arg1 >> 32) & 0xFFFF_FFFF) as u32;
+            st.wm.damage.mark_full();
+            dirty = true;
         }
     }
     dirty
@@ -982,6 +1360,8 @@ fn draw_window_chrome(fb: &FbInfo, win: &Window, st: &CompositorState, focused: 
     let rad = if st.personalize.glass_enabled { st.personalize.corner_radius } else { 0 };
     let body_alpha = if st.personalize.glass_enabled { st.personalize.theme.glass_alpha } else { 255 };
     let bdr = if focused { st.personalize.theme.window_border } else { st.personalize.theme.window_border_idle };
+    let is_breeze = st.personalize.theme_id == ThemeId::BreezeDark;
+    let title_bg = if is_breeze { st.personalize.theme.window_bg } else { win.accent_argb };
 
     emit_gpu(
         fb,
@@ -1001,22 +1381,40 @@ fn draw_window_chrome(fb: &FbInfo, win: &Window, st: &CompositorState, focused: 
         fb,
         GuiGpuCommand {
             op: GuiGpuOp::FillRect,
-            alpha: 240,
+            alpha: 245,
             radius: 0,
             shader_slot: 1,
             rect: win.title_bar_rect(),
-            color0: win.accent_argb,
-            color1: win.accent_argb,
+            color0: title_bg,
+            color1: title_bg,
             border: bdr,
             z_depth: win.depth_z,
         },
     );
     flush_gpu_ring(fb);
 
-    draw_text_fit(fb, win.rect.x + 10, win.rect.y + 9, win.rect.w - 64, win.title_bytes(), COL_WHITE);
-    fill_rect_raw(fb, win.min_btn_rect(), COL_EMERALD, 255);
-    fill_rect_raw(fb, win.max_btn_rect(), COL_AMBER, 255);
-    fill_rect_raw(fb, win.close_btn_rect(), COL_MUTED_RED, 255);
+    if is_breeze {
+        let tb = win.title_bar_rect();
+        fill_rect_raw(fb, Rect::new(tb.x + 1, tb.bottom() - 1, tb.w - 2, 1), st.personalize.theme.window_border_idle, 255);
+        if focused {
+            fill_rect_raw(fb, Rect::new(tb.x + 1, tb.y + 1, tb.w - 2, 2), st.personalize.theme.accent, 255);
+        }
+        draw_text_fit(fb, win.rect.x + 10, win.rect.y + 9, win.rect.w - 64, win.title_bytes(), st.personalize.theme.text_fg);
+        let min_r = win.min_btn_rect();
+        let max_r = win.max_btn_rect();
+        let cls_r = win.close_btn_rect();
+        fill_rounded_rect_raw(fb, min_r, 3, 0xFF31_363B, 240);
+        draw_text(fb, min_r.x + 3, min_r.y + 2, b"_", st.personalize.theme.text_muted, 1);
+        fill_rounded_rect_raw(fb, max_r, 3, 0xFF31_363B, 240);
+        draw_text(fb, max_r.x + 3, max_r.y + 2, b"+", st.personalize.theme.text_muted, 1);
+        fill_rounded_rect_raw(fb, cls_r, 3, if focused { 0xFFDA_4453 } else { 0xFF31_363B }, 240);
+        draw_text(fb, cls_r.x + 3, cls_r.y + 2, b"x", st.personalize.theme.text_fg, 1);
+    } else {
+        draw_text_fit(fb, win.rect.x + 10, win.rect.y + 9, win.rect.w - 64, win.title_bytes(), COL_WHITE);
+        fill_rect_raw(fb, win.min_btn_rect(), COL_EMERALD, 255);
+        fill_rect_raw(fb, win.max_btn_rect(), COL_AMBER, 255);
+        fill_rect_raw(fb, win.close_btn_rect(), COL_MUTED_RED, 255);
+    }
 }
 
 fn draw_telemetry_window(fb: &FbInfo, win: &Window, tel: &KernelTelemetryView, st: &CompositorState, focused: bool) {
@@ -1094,6 +1492,16 @@ fn draw_telemetry_window(fb: &FbInfo, win: &Window, tel: &KernelTelemetryView, s
     lf.push_bytes(b"  CRC32: 0x");
     lf.push_hex(tel.profile_crc32 as u64, 8);
     draw_text_fit(fb, lx, y, max_w, lf.as_bytes(), COL_SKY);
+    y += 14;
+
+    lf.clear();
+    lf.push_bytes(b"PWR ABI    : ACT=");
+    lf.push_u64(st.last_power_action as u64);
+    lf.push_bytes(b" ST=");
+    lf.push_u64(st.last_power_state as u64);
+    lf.push_bytes(b" TBL=0x");
+    lf.push_hex(st.last_rsdp_or_dtb, 8);
+    draw_text_fit(fb, lx, y, max_w, lf.as_bytes(), COL_AMBER);
     y += 16;
 
     if y + 20 < max_y {
@@ -1496,7 +1904,7 @@ fn draw_command_palette(fb: &FbInfo, st: &CompositorState) {
     lf.push_byte(b'_');
     draw_text_fit(fb, ov.x + 14, ov.y + 17, ov.w - 28, lf.as_bytes(), COL_WHITE);
 
-    let mut matched = [0usize; 14];
+    let mut matched = [0usize; COMMAND_COUNT];
     let cnt = st.wm.palette.matches(&mut matched);
     let mut row = 0usize;
     let list_y = ov.y + 44;
@@ -1547,6 +1955,18 @@ fn draw_topbar(fb: &FbInfo, st: &CompositorState) {
     let pal_r = topbar_palette_rect();
     fill_rounded_rect_raw(fb, pal_r, 4, 0xFF1E_293B, 255);
     draw_text_fit(fb, pal_r.x + 8, pal_r.y + 7, pal_r.w - 10, b"CTRL+K", COL_AMBER);
+
+    let slp_r = topbar_sleep_rect(sw);
+    fill_rounded_rect_raw(fb, slp_r, 4, 0xFF0F_172A, 255);
+    draw_text_fit(fb, slp_r.x + 7, slp_r.y + 7, slp_r.w - 10, b"SLP", COL_SKY);
+
+    let rst_r = topbar_restart_rect(sw);
+    fill_rounded_rect_raw(fb, rst_r, 4, 0xFF0F_172A, 255);
+    draw_text_fit(fb, rst_r.x + 7, rst_r.y + 7, rst_r.w - 10, b"RST", COL_AMBER);
+
+    let off_r = topbar_poweroff_rect(sw);
+    fill_rounded_rect_raw(fb, off_r, 4, 0xFF7F_1D1D, 255);
+    draw_text_fit(fb, off_r.x + 7, off_r.y + 7, off_r.w - 10, b"OFF", COL_WHITE);
 
     let th_r = topbar_theme_rect(sw);
     fill_rounded_rect_raw(fb, th_r, 4, 0xFF1E_293B, 255);
@@ -1619,6 +2039,415 @@ fn draw_win11_bar(fb: &FbInfo, st: &CompositorState) {
         fill_rounded_rect_raw(fb, r, 4, if active { COL_SKY } else { 0xFF1E_293B }, 255);
         draw_text(fb, r.x + 7, r.y + 8, &[b'1' + ws as u8], COL_WHITE, 1);
         ws += 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// KDE Plasma Breeze Dark Desktop Grid, Bottom Panel, Tray & App Launcher
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn draw_centered_text(fb: &FbInfo, r: Rect, y: i32, text: &[u8], color: u32) {
+    let max_chars = ((r.w - 4) / 8).max(1) as usize;
+    let shown = text.len().min(max_chars);
+    let tw = (shown as i32) * 8;
+    let tx = r.x + ((r.w - tw) / 2).max(2);
+    draw_text(fb, tx, y, &text[..shown], color, 1);
+}
+
+#[inline]
+fn format_two_digits(val: u64, dst: &mut LineFmt) {
+    dst.push_byte(b'0' + ((val / 10) % 10) as u8);
+    dst.push_byte(b'0' + (val % 10) as u8);
+}
+
+fn draw_desktop_icons(fb: &FbInfo, st: &CompositorState) {
+    if !st.personalize.shell.has_breeze_panel() || st.wm.overview_open || st.wm.active_workspace != 0 {
+        return;
+    }
+    let sh = fb.height as i32;
+    let ph = st.panel_spec.height;
+    let cnt = st.desktop_spec.icon_count;
+    let mut i = 0usize;
+    while i < cnt {
+        let ic = &st.desktop_spec.icons[i];
+        let r = desktop_icon_rect(&st.desktop_spec, sh, ph, i);
+        let selected = st.launcher.selected_desktop_icon == i as i8;
+        if selected {
+            fill_rounded_rect_raw(fb, r, 5, st.desktop_spec.accent, 68);
+            stroke_rect_raw(fb, r, st.desktop_spec.accent);
+        }
+        let tile = Rect::new(r.x + (r.w - 40) / 2, r.y + 4, 40, 40);
+        fill_rounded_rect_raw(fb, tile, 6, ic.bg, 232);
+        stroke_rect_raw(fb, tile, ic.border);
+        fill_rect_raw(fb, Rect::new(tile.x + 2, tile.y + 2, tile.w - 4, 3), ic.border, 220);
+
+        let badge = &ic.badge[..(ic.badge_len as usize).min(ic.badge.len())];
+        draw_centered_text(fb, tile, tile.y + 17, badge, st.desktop_spec.fg);
+
+        let lbl = &ic.label[..(ic.label_len as usize).min(ic.label.len())];
+        draw_centered_text(fb, r, r.y + 49, lbl, st.desktop_spec.fg);
+
+        if ic.sublabel_len > 0 {
+            let sub = &ic.sublabel[..(ic.sublabel_len as usize).min(ic.sublabel.len())];
+            draw_centered_text(fb, r, r.y + 61, sub, st.desktop_spec.muted);
+        }
+        i += 1;
+    }
+}
+
+fn task_action_window_kind(act: &[u8]) -> Option<WindowKind> {
+    if act == b"app:explorer" {
+        Some(WindowKind::Explorer)
+    } else if act == b"app:terminal" || act == b"app:notes" {
+        Some(WindowKind::Terminal)
+    } else if act == b"app:firefox" {
+        Some(WindowKind::Firefox)
+    } else if act == b"app:telemetry" {
+        Some(WindowKind::Telemetry)
+    } else if act == b"app:settings" {
+        Some(WindowKind::Personalize)
+    } else if act == b"app:trash" {
+        Some(WindowKind::RecycleBin)
+    } else {
+        None
+    }
+}
+
+fn draw_breeze_tray_glyph(fb: &FbInfo, r: Rect, kind_idx: usize, active: bool, accent: u32, fg: u32, muted: u32) {
+    let col = if active { fg } else { muted };
+    let cx = r.x + r.w / 2;
+    let cy = r.y + r.h / 2;
+    match kind_idx {
+        0 => {
+            // USB / Hot-plug trident indicator
+            let c = if active { accent } else { muted };
+            fill_rect_raw(fb, Rect::new(cx - 1, cy - 6, 2, 11), c, 255);
+            fill_rect_raw(fb, Rect::new(cx - 4, cy - 3, 8, 2), c, 255);
+            fill_rect_raw(fb, Rect::new(cx - 4, cy - 5, 2, 2), c, 255);
+            fill_rect_raw(fb, Rect::new(cx + 2, cy - 5, 2, 2), c, 255);
+            fill_rect_raw(fb, Rect::new(cx - 2, cy + 4, 4, 3), c, 255);
+        }
+        1 => {
+            // Network link bars (3 ascending bars)
+            let c = if active { COL_EMERALD } else { muted };
+            fill_rect_raw(fb, Rect::new(cx - 5, cy + 1, 2, 5), c, 255);
+            fill_rect_raw(fb, Rect::new(cx - 1, cy - 2, 2, 8), c, 255);
+            fill_rect_raw(fb, Rect::new(cx + 3, cy - 5, 2, 11), c, 255);
+        }
+        2 => {
+            // Audio speaker + wave
+            fill_rect_raw(fb, Rect::new(cx - 6, cy - 2, 3, 4), col, 255);
+            fill_rect_raw(fb, Rect::new(cx - 3, cy - 4, 3, 8), col, 255);
+            if active {
+                fill_rect_raw(fb, Rect::new(cx + 2, cy - 3, 1, 6), accent, 255);
+                fill_rect_raw(fb, Rect::new(cx + 4, cy - 5, 1, 10), accent, 255);
+            }
+        }
+        _ => {
+            // Power / Battery status indicator
+            let bat_col = if active { accent } else { COL_AMBER };
+            stroke_rect_raw(fb, Rect::new(cx - 6, cy - 4, 11, 8), col);
+            fill_rect_raw(fb, Rect::new(cx + 5, cy - 2, 2, 4), col, 255);
+            fill_rect_raw(fb, Rect::new(cx - 4, cy - 2, 7, 4), bat_col, 255);
+        }
+    }
+}
+
+fn draw_breeze_panel(fb: &FbInfo, st: &CompositorState) {
+    let sw = fb.width as i32;
+    let sh = fb.height as i32;
+    let ph = st.panel_spec.height;
+    let bar = breeze_panel_rect(sw, sh, ph);
+
+    fill_rect_raw(fb, bar, st.panel_spec.bg, st.panel_spec.alpha);
+    fill_rect_raw(fb, Rect::new(bar.x, bar.y, bar.w, 1), st.panel_spec.border, 255);
+
+    // 1. Left App Launcher button
+    let lbtn = breeze_launcher_btn_rect(sh, ph);
+    if st.launcher.open {
+        fill_rounded_rect_raw(fb, lbtn, 4, st.panel_spec.accent, 85);
+        stroke_rect_raw(fb, lbtn, st.panel_spec.accent);
+        fill_rect_raw(fb, Rect::new(lbtn.x + 3, lbtn.bottom() - 3, lbtn.w - 6, 3), st.panel_spec.accent, 255);
+    } else {
+        fill_rounded_rect_raw(fb, lbtn, 4, st.panel_spec.border, 190);
+        stroke_rect_raw(fb, lbtn, st.panel_spec.border);
+    }
+    let lbadge = &st.panel_spec.launcher_badge[..(st.panel_spec.launcher_badge_len as usize).min(8)];
+    draw_centered_text(fb, lbtn, lbtn.y + (lbtn.h - 8) / 2, lbadge, st.panel_spec.accent);
+
+    // 2. Pinned & Running Task Icons with active bottom #3DAEE9 indicator bar
+    let task_cnt = st.panel_spec.task_count;
+    let mut ti = 0usize;
+    while ti < task_cnt {
+        let task = &st.panel_spec.tasks[ti];
+        let tr = breeze_task_rect(sw, sh, ph, ti, task_cnt);
+        let act = &task.action[..(task.action_len as usize).min(task.action.len())];
+        let mut is_open = false;
+        let mut is_focused = false;
+        if let Some(kind) = task_action_window_kind(act) {
+            let mut wi = 0usize;
+            while wi < MAX_WINDOWS {
+                let w = &st.wm.windows[wi];
+                if w.active && w.visible && w.workspace == st.wm.active_workspace && w.kind == kind {
+                    is_open = true;
+                    if st.wm.focused_slot == Some(wi) && !w.minimized {
+                        is_focused = true;
+                    }
+                    break;
+                }
+                wi += 1;
+            }
+        }
+
+        if is_focused {
+            fill_rounded_rect_raw(fb, tr, 4, st.panel_spec.border, 235);
+        } else if is_open {
+            fill_rounded_rect_raw(fb, tr, 4, st.panel_spec.border, 130);
+        }
+        if is_open {
+            let bar_h = if is_focused { 3 } else { 2 };
+            fill_rect_raw(
+                fb,
+                Rect::new(tr.x + 4, tr.bottom() - bar_h, tr.w - 8, bar_h),
+                st.panel_spec.accent,
+                255,
+            );
+        }
+
+        let badge = &task.badge[..(task.badge_len as usize).min(task.badge.len())];
+        let label = &task.label[..(task.label_len as usize).min(task.label.len())];
+        if tr.w >= 92 {
+            fill_rounded_rect_raw(fb, Rect::new(tr.x + 6, tr.y + 8, 22, tr.h - 16), 3, 0xFF1B_1E20, 220);
+            draw_text_fit(fb, tr.x + 8, tr.y + (tr.h - 8) / 2, 20, badge, st.panel_spec.accent);
+            draw_text_fit(
+                fb,
+                tr.x + 32,
+                tr.y + (tr.h - 8) / 2,
+                tr.w - 36,
+                label,
+                if is_focused { st.panel_spec.fg } else { st.panel_spec.muted },
+            );
+        } else {
+            draw_centered_text(fb, tr, tr.y + (tr.h - 8) / 2, badge, st.panel_spec.fg);
+        }
+        ti += 1;
+    }
+
+    // 3. Right section: Workspace switcher + Dynamic ABI System Tray + Two-Line Clock
+    let ws_r = breeze_ws_rect(sw, sh, ph);
+    fill_rounded_rect_raw(fb, ws_r, 3, st.panel_spec.border, 190);
+    let ws_lbl = [b'W', b'1' + st.wm.active_workspace];
+    draw_centered_text(fb, ws_r, ws_r.y + (ws_r.h - 8) / 2, &ws_lbl, st.panel_spec.accent);
+
+    let tray_states = [
+        st.has_usb_hid != 0,
+        st.has_net != 0,
+        st.has_audio != 0,
+        st.last_power_state == PowerState::Active as u32,
+    ];
+    let mut tri = 0usize;
+    while tri < 4 {
+        let tr = breeze_tray_rect(sw, sh, ph, tri);
+        draw_breeze_tray_glyph(
+            fb,
+            tr,
+            tri,
+            tray_states[tri],
+            st.panel_spec.accent,
+            st.panel_spec.fg,
+            st.panel_spec.muted,
+        );
+        tri += 1;
+    }
+
+    let clk_r = breeze_clock_rect(sw, sh, ph);
+    let total_mins = (10u64 * 60 + 42).saturating_add(st.heartbeat_ticks / 60);
+    let mins_in_day = total_mins % (24 * 60);
+    let hour24 = mins_in_day / 60;
+    let minute = mins_in_day % 60;
+    let is_pm = hour24 >= 12;
+    let hour12 = match hour24 % 12 {
+        0 => 12,
+        h => h,
+    };
+    let mut time_fmt = LineFmt::new();
+    format_two_digits(hour12, &mut time_fmt);
+    time_fmt.push_byte(b':');
+    format_two_digits(minute, &mut time_fmt);
+    time_fmt.push_bytes(if is_pm { b" PM" } else { b" AM" });
+    draw_centered_text(fb, clk_r, clk_r.y + 5, time_fmt.as_bytes(), st.panel_spec.fg);
+
+    let day_offset = total_mins / (24 * 60);
+    let day = 1 + ((30 + day_offset) % 31);
+    let mut date_fmt = LineFmt::new();
+    date_fmt.push_bytes(b"12/");
+    format_two_digits(day, &mut date_fmt);
+    date_fmt.push_bytes(b"/26");
+    draw_centered_text(fb, clk_r, clk_r.y + 19, date_fmt.as_bytes(), st.panel_spec.muted);
+}
+
+fn draw_breeze_launcher(fb: &FbInfo, st: &CompositorState) {
+    if !st.launcher.open {
+        return;
+    }
+    let sw = fb.width as i32;
+    let sh = fb.height as i32;
+    let ph = st.panel_spec.height;
+    let spec = &st.launcher_spec;
+    let pop = launcher_popup_rect(spec, sw, sh, ph);
+
+    emit_gpu(
+        fb,
+        GuiGpuCommand {
+            op: GuiGpuOp::Card3D,
+            alpha: spec.alpha,
+            radius: 6,
+            shader_slot: 0,
+            rect: pop,
+            color0: spec.bg,
+            color1: spec.body_bg,
+            border: spec.border,
+            z_depth: 96,
+        },
+    );
+    flush_gpu_ring(fb);
+
+    // 1. Top Header Bar (User Avatar + Username left, Search... input box right)
+    let hdr = launcher_header_rect(pop);
+    fill_rect_raw(fb, Rect::new(hdr.x + 1, hdr.bottom() - 1, hdr.w - 2, 1), spec.border, 255);
+
+    let avatar = Rect::new(hdr.x + 12, hdr.y + 9, 28, 28);
+    fill_rounded_rect_raw(fb, avatar, 14, spec.body_bg, 255);
+    stroke_rect_raw(fb, avatar, spec.accent);
+    draw_centered_text(fb, avatar, avatar.y + 10, b"AK", spec.accent);
+
+    let user = &spec.user[..(spec.user_len as usize).min(spec.user.len())];
+    draw_text_fit(fb, avatar.right() + 10, hdr.y + 19, 88, user, spec.fg);
+
+    let search_x = hdr.x + 136;
+    let search_r = Rect::new(search_x, hdr.y + 10, (hdr.right() - search_x - 12).max(120), 26);
+    fill_rounded_rect_raw(fb, search_r, 3, spec.body_bg, 255);
+    stroke_rect_raw(fb, search_r, spec.border);
+    fill_rect_raw(fb, Rect::new(search_r.x, search_r.bottom() - 2, search_r.w, 2), spec.accent, 255);
+
+    let mut qfmt = LineFmt::new();
+    if st.launcher.query_len == 0 {
+        let ph_txt = &spec.placeholder[..(spec.placeholder_len as usize).min(spec.placeholder.len())];
+        qfmt.push_bytes(ph_txt);
+        draw_text_fit(fb, search_r.x + 8, search_r.y + 9, search_r.w - 16, qfmt.as_bytes(), spec.muted);
+    } else {
+        qfmt.push_bytes(st.launcher.query_bytes());
+        qfmt.push_byte(b'_');
+        draw_text_fit(fb, search_r.x + 8, search_r.y + 9, search_r.w - 16, qfmt.as_bytes(), spec.fg);
+    }
+
+    // 2. Main Split View: Left Sidebar (~28%) + Right 4-Column Content Grid (~72%)
+    let sb = launcher_sidebar_rect(pop, spec.sidebar_pct);
+    let gr = launcher_grid_rect(pop, spec.sidebar_pct);
+    fill_rect_raw(fb, sb, spec.bg, 210);
+    fill_rect_raw(fb, gr, spec.body_bg, 230);
+    fill_rect_raw(fb, Rect::new(sb.right() - 1, sb.y, 1, sb.h), spec.border, 255);
+
+    if st.launcher.tab == LauncherTab::Applications {
+        let cat_count = spec.cat_count.clamp(1, LAUNCHER_CAT_COUNT);
+        let mut ci = 0usize;
+        while ci < cat_count {
+            let cr = launcher_category_rect(pop, spec.sidebar_pct, ci);
+            let active = ci == st.launcher.category;
+            if active {
+                fill_rounded_rect_raw(fb, cr, 3, spec.accent, 75);
+                fill_rect_raw(fb, Rect::new(cr.x, cr.y + 2, 3, cr.h - 4), spec.accent, 255);
+            }
+            let lbl = if ci < spec.cat_count && spec.cat_lens[ci] > 0 {
+                &spec.categories[ci][..(spec.cat_lens[ci] as usize).min(20)]
+            } else {
+                FALLBACK_CATS[ci]
+            };
+            draw_text_fit(
+                fb,
+                cr.x + 10,
+                cr.y + (cr.h - 8) / 2,
+                cr.w - 14,
+                lbl,
+                if active { spec.fg } else { spec.muted },
+            );
+            ci += 1;
+        }
+
+        let mut matched = [0usize; LAUNCHER_APP_COUNT];
+        let cnt = st.launcher.matching_apps(&mut matched);
+        let max_rows = ((gr.h - 12) / 84).max(1) as usize;
+        let max_vis = max_rows * LAUNCHER_COLS;
+        let start = (st.launcher.scroll_row * LAUNCHER_COLS).min(cnt);
+        let mut vi = 0usize;
+        while vi < max_vis && start + vi < cnt {
+            let app = &LAUNCHER_APPS[matched[start + vi]];
+            let cell = launcher_grid_cell_rect(pop, spec.sidebar_pct, vi);
+            let icon_r = Rect::new(cell.x + (cell.w - 48) / 2, cell.y + 4, 48, 48);
+            fill_rounded_rect_raw(fb, icon_r, 6, app.bg, 240);
+            stroke_rect_raw(fb, icon_r, app.accent);
+            fill_rect_raw(fb, Rect::new(icon_r.x + 2, icon_r.y + 2, icon_r.w - 4, 3), app.accent, 220);
+            draw_centered_text(fb, icon_r, icon_r.y + 20, app.badge, spec.fg);
+            draw_centered_text(fb, cell, cell.y + 58, app.label, spec.fg);
+            vi += 1;
+        }
+        if cnt > max_vis {
+            let track = Rect::new(gr.right() - 6, gr.y + 8, 3, (gr.h - 16).max(20));
+            fill_rect_raw(fb, track, spec.border, 200);
+            let thumb_h = ((track.h * max_vis as i32) / cnt as i32).max(18);
+            let thumb_y = track.y + ((track.h - thumb_h) * start as i32) / (cnt - max_vis).max(1) as i32;
+            fill_rect_raw(fb, Rect::new(track.x, thumb_y, track.w, thumb_h), spec.accent, 255);
+        }
+    } else {
+        draw_text_fit(fb, sb.x + 12, sb.y + 14, sb.w - 20, b"Computer Places", spec.accent);
+        draw_text_fit(fb, sb.x + 12, sb.y + 34, sb.w - 20, b"AFS24 Volumes", spec.muted);
+        draw_text_fit(fb, sb.x + 12, sb.y + 52, sb.w - 20, b"ADM9 Drivers", spec.muted);
+
+        let mut matched = [0usize; LAUNCHER_PLACE_COUNT];
+        let cnt = st.launcher.matching_places(&mut matched);
+        let mut vi = 0usize;
+        while vi < cnt {
+            let pl = &LAUNCHER_PLACES[matched[vi]];
+            let cell = launcher_grid_cell_rect(pop, spec.sidebar_pct, vi);
+            let icon_r = Rect::new(cell.x + (cell.w - 48) / 2, cell.y + 4, 48, 48);
+            fill_rounded_rect_raw(fb, icon_r, 6, spec.bg, 240);
+            stroke_rect_raw(fb, icon_r, pl.accent);
+            draw_centered_text(fb, icon_r, icon_r.y + 20, pl.badge, pl.accent);
+            draw_centered_text(fb, cell, cell.y + 58, pl.label, spec.fg);
+            draw_centered_text(fb, cell, cell.y + 70, pl.sublabel, spec.muted);
+            vi += 1;
+        }
+    }
+
+    // 3. Bottom Footer Bar: Left Tabs (Applications | Places) + Right Power Actions
+    let ft = launcher_footer_rect(pop);
+    fill_rect_raw(fb, ft, spec.bg, 245);
+    fill_rect_raw(fb, Rect::new(ft.x + 1, ft.y, ft.w - 2, 1), spec.border, 255);
+
+    let tab_labels: [&[u8]; 2] = [b"Applications", b"Places"];
+    let tabs = [LauncherTab::Applications, LauncherTab::Places];
+    let mut tbi = 0usize;
+    while tbi < 2 {
+        let tr = launcher_footer_tab_rect(pop, tbi);
+        let active = st.launcher.tab == tabs[tbi];
+        if active {
+            fill_rounded_rect_raw(fb, tr, 4, spec.accent, 68);
+            fill_rect_raw(fb, Rect::new(tr.x + 4, tr.y, tr.w - 8, 2), spec.accent, 255);
+        }
+        draw_centered_text(fb, tr, tr.y + 10, tab_labels[tbi], if active { spec.fg } else { spec.muted });
+        tbi += 1;
+    }
+
+    let pwr_labels: [&[u8]; 3] = [b"Sleep", b"Restart", b"Shut Down"];
+    let pwr_accents: [u32; 3] = [spec.accent, COL_AMBER, COL_MUTED_RED];
+    let mut pi = 0usize;
+    while pi < 3 {
+        let pr = launcher_power_btn_rect(pop, pi);
+        fill_rounded_rect_raw(fb, pr, 4, spec.body_bg, 240);
+        stroke_rect_raw(fb, pr, pwr_accents[pi]);
+        draw_centered_text(fb, pr, pr.y + 10, pwr_labels[pi], spec.fg);
+        pi += 1;
     }
 }
 
@@ -1698,7 +2527,8 @@ pub fn render_desktop_with_telemetry(fb: &FbInfo, tel: &KernelTelemetryView) {
     let st = unsafe { &mut *COMP.0.get() };
     st.xml_action_count = 0;
 
-    // Gradient wallpaper via GPU command ring
+    // 3-stop Gradient wallpaper via GPU command ring
+    let half_h = (fb.height as i32) / 2;
     emit_gpu(
         fb,
         GuiGpuCommand {
@@ -1706,8 +2536,22 @@ pub fn render_desktop_with_telemetry(fb: &FbInfo, tel: &KernelTelemetryView) {
             alpha: 255,
             radius: 0,
             shader_slot: 3,
-            rect: Rect::new(0, 0, fb.width as i32, fb.height as i32),
+            rect: Rect::new(0, 0, fb.width as i32, half_h.max(1)),
             color0: st.personalize.theme.wallpaper_top,
+            color1: st.personalize.theme.wallpaper_mid,
+            border: 0,
+            z_depth: 0,
+        },
+    );
+    emit_gpu(
+        fb,
+        GuiGpuCommand {
+            op: GuiGpuOp::GradientRect,
+            alpha: 255,
+            radius: 0,
+            shader_slot: 3,
+            rect: Rect::new(0, half_h, fb.width as i32, (fb.height as i32 - half_h).max(1)),
+            color0: st.personalize.theme.wallpaper_mid,
             color1: st.personalize.theme.wallpaper_bot,
             border: 0,
             z_depth: 0,
@@ -1715,20 +2559,24 @@ pub fn render_desktop_with_telemetry(fb: &FbInfo, tel: &KernelTelemetryView) {
     );
     flush_gpu_ring(fb);
 
-    // Subtle spatial dot matrix
-    let mut gy = 48u32;
-    while gy < fb.height {
-        let mut gx = 24u32;
-        while gx < fb.width {
-            put_pixel(fb, gx as i32, gy as i32, 0xFF1E_293B);
-            gx += 32;
+    // Subtle spatial dot matrix for non-Breeze themes
+    if st.personalize.theme_id != ThemeId::BreezeDark {
+        let mut gy = 48u32;
+        while gy < fb.height {
+            let mut gx = 24u32;
+            while gx < fb.width {
+                put_pixel(fb, gx as i32, gy as i32, 0xFF1E_293B);
+                gx += 32;
+            }
+            gy += 32;
         }
-        gy += 32;
     }
 
     if st.wm.overview_open {
         draw_3d_overview(fb, st);
     } else {
+        draw_desktop_icons(fb, st);
+
         let occluded = st.wm.compute_occluded_mask(st.personalize.glass_enabled);
         let z_count = st.wm.z_count.min(MAX_WINDOWS);
         let mut zi = 0usize;
@@ -1770,8 +2618,11 @@ pub fn render_desktop_with_telemetry(fb: &FbInfo, tel: &KernelTelemetryView) {
         draw_dock(fb, st);
     } else if st.personalize.shell.has_win11_bar() {
         draw_win11_bar(fb, st);
+    } else if st.personalize.shell.has_breeze_panel() {
+        draw_breeze_panel(fb, st);
     }
 
+    draw_breeze_launcher(fb, st);
     draw_command_palette(fb, st);
 
     save_cursor_under(fb, st.cursor_x, st.cursor_y, &mut st.cursor_saved);

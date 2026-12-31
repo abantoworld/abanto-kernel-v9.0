@@ -161,6 +161,24 @@ def audit_workspace(root: Path) -> bool:
         if "CapPerm::FB_PRESENT" not in gui_text or "asutra_gui_abi_entry" not in gui_text:
             print("[AUDIT FAIL] asutra-gui missing capability-gated asutra_gui_abi_entry")
             ok = False
+    gui_ui_dir = root / "crates" / "asutra-gui" / "ui"
+    if gui_ui_dir.exists():
+        xml_checks = (
+            ("theme.xml", "<theme"),
+            ("desktop.xml", "<desktop"),
+            ("panel.xml", "<panel_bar"),
+            ("launcher.xml", "<launcher_menu"),
+        )
+        for fname, req_tag in xml_checks:
+            fpath = gui_ui_dir / fname
+            if not fpath.exists():
+                print(f"[AUDIT FAIL] Missing ASUTRA-GUI XML layout {fpath}")
+                ok = False
+            else:
+                xtxt = fpath.read_text(encoding="utf-8")
+                if "<asutra-desktop>" not in xtxt or req_tag not in xtxt:
+                    print(f"[AUDIT FAIL] Invalid XML structure in {fpath}")
+                    ok = False
     synth_rs = root / "crates" / "abanto-loader" / "src" / "synth.rs"
     if synth_rs.exists():
         stext = synth_rs.read_text(encoding="utf-8")

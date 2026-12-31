@@ -1,0 +1,15 @@
+<asutra-desktop>
+  <panel_bar h="44" bg="#232629" alpha="230" border="#31363B" accent="#3DAEE9" fg="#EFF0F1" muted="#BDC3C7">
+    <launcher id="start" badge="AK" text="Abanto" action="launcher:toggle"/>
+    <task id="explorer" badge="DIR" text="File Manager" action="app:explorer"/>
+    <task id="terminal" badge="&gt;_" text="Terminal" action="app:terminal"/>
+    <task id="firefox" badge="FF" text="Firefox" action="app:firefox"/>
+    <task id="telemetry" badge="AK9" text="Telemetry" action="app:telemetry"/>
+    <task id="settings" badge="SET" text="Settings" action="app:settings"/>
+    <tray id="usb" label="USB"/>
+    <tray id="net" label="NET"/>
+    <tray id="audio" label="VOL"/>
+    <tray id="power" label="PWR"/>
+    <clock format="12h" date_format="MM/DD/YY"/>
+  </panel_bar>
+</asutra-desktop>

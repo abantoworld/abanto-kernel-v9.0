@@ -2,21 +2,20 @@
 #![no_main]
 #![deny(unsafe_op_in_unsafe_fn)]
 
-//! Universal Mass Storage Driver (`storage_nvme_ahci.adm`).
-//! Dynamically discovers & binds PCI Class `0x01` controllers (`0x08` NVMe, `0x06` AHCI/SATA,
-//! `0x09` UFS, `0x00` VirtIO-Blk/SCSI) with zero vendor/device ID hardcoding.
-//! Depends exclusively on `abanto-abi` and registers `BlockDeviceOps`.
+//! Universal NVMe / AHCI / UFS Storage Driver (`storage_nvme_ahci.adm`).
+//! Dynamically discovers & binds PCI Class `0x01` controllers (NVMe `0x08`, AHCI `0x06`, UFS `0x09`)
+//! exclusively from `SavedHardwareProfile` capabilities and registers `BlockDeviceOps`.
 
 use abanto_abi::driver_base::MmioRegion;
 use abanto_abi::{
     ak_driver_base, ieee_crc32, node_matches_class, AbiStatus, Adm8Header, BlockDeviceOps,
     CapPerm, CapabilityToken, DeviceClass, DriverAbiOp, DriverAbiRequest, DriverHandle,
-    KernelServiceVTable, KlogLevel, PciClass, SavedHardwareProfile, SubsystemKind,
-    ABANTO_ABI_VERSION, ADM8_MAGIC, INVALID_DRIVER_ID, MAX_HARDWARE_NODES,
+    KernelServiceVTable, KlogLevel, PciClass, PowerState, SavedHardwareProfile, SubsystemKind,
+    ABANTO_ABI_VERSION, ADM8_MAGIC, INVALID_DRIVER_ID, MAX_DRIVER_SLOTS, MAX_HARDWARE_NODES,
 };
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 
 ak_driver_base!();
 
@@ -37,6 +36,7 @@ pub static ADM8_STORAGE_HEADER: Adm8Header = Adm8Header {
     name: *b"storage_nvme_ahci\0\0\0",
 };
 
+#[derive(Clone, Copy)]
 struct StorageCtrlState {
     token: CapabilityToken,
     mmio: MmioRegion,
@@ -50,58 +50,93 @@ struct StorageCtrlState {
     last_crc32: u32,
 }
 
-struct SyncStorageState(UnsafeCell<StorageCtrlState>);
-// SAFETY: Initialized once in `adm_module_init` and accessed through C-ABI block callbacks.
-unsafe impl Sync for SyncStorageState {}
+impl StorageCtrlState {
+    const fn empty() -> Self {
+        Self {
+            token: CapabilityToken::empty(),
+            mmio: MmioRegion::empty(),
+            dma_virt: core::ptr::null_mut(),
+            dma_phys: 0,
+            dma_size: 0,
+            subclass: 0,
+            sector_size: 512,
+            capacity_sectors: 81920,
+            last_lba: 0,
+            last_crc32: 0,
+        }
+    }
+}
 
-static STORAGE_STATE: SyncStorageState = SyncStorageState(UnsafeCell::new(StorageCtrlState {
-    token: CapabilityToken::empty(),
-    mmio: MmioRegion::empty(),
-    dma_virt: core::ptr::null_mut(),
-    dma_phys: 0,
-    dma_size: 0,
-    subclass: 0,
-    sector_size: 512,
-    capacity_sectors: 81920,
-    last_lba: 0,
-    last_crc32: 0,
-}));
+struct SyncStorageSlots(UnsafeCell<[StorageCtrlState; MAX_DRIVER_SLOTS]>);
+// SAFETY: Managed sequentially per slot across C-ABI block callbacks.
+unsafe impl Sync for SyncStorageSlots {}
+
+static STORAGE_SLOTS: SyncStorageSlots =
+    SyncStorageSlots(UnsafeCell::new([const { StorageCtrlState::empty() }; MAX_DRIVER_SLOTS]));
 
 static STORAGE_REGISTERED: AtomicBool = AtomicBool::new(false);
-static ACTIVE_DRIVER_ID: AtomicU32 = AtomicU32::new(INVALID_DRIVER_ID);
-static LAST_DETACHED_ID: AtomicU32 = AtomicU32::new(INVALID_DRIVER_ID);
+static SLOT_DRIVER_IDS: [AtomicU32; MAX_DRIVER_SLOTS] =
+    [const { AtomicU32::new(INVALID_DRIVER_ID) }; MAX_DRIVER_SLOTS];
+static SLOT_LAST_DETACHED: [AtomicU32; MAX_DRIVER_SLOTS] =
+    [const { AtomicU32::new(INVALID_DRIVER_ID) }; MAX_DRIVER_SLOTS];
+static SLOT_NEXT_GEN: [AtomicU16; MAX_DRIVER_SLOTS] =
+    [const { AtomicU16::new(1) }; MAX_DRIVER_SLOTS];
+static PRIMARY_SLOT: AtomicU32 = AtomicU32::new(0);
+
+fn any_slot_active() -> bool {
+    let mut i = 0usize;
+    while i < MAX_DRIVER_SLOTS {
+        if SLOT_DRIVER_IDS[i].load(Ordering::Acquire) != INVALID_DRIVER_ID {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
 
 #[no_mangle]
 pub extern "C" fn adm_device_detach(driver_id: u32) -> i32 {
     let Some(handle) = DriverHandle::from_raw(driver_id) else {
         return AbiStatus::NotFound as i32;
     };
-    match ACTIVE_DRIVER_ID.compare_exchange(
+    let idx = handle.slot_index() as usize;
+    if idx >= MAX_DRIVER_SLOTS {
+        return AbiStatus::NotFound as i32;
+    }
+    match SLOT_DRIVER_IDS[idx].compare_exchange(
         driver_id,
         INVALID_DRIVER_ID,
         Ordering::AcqRel,
         Ordering::Acquire,
     ) {
         Ok(_) => {
-            LAST_DETACHED_ID.store(driver_id, Ordering::Release);
-            STORAGE_REGISTERED.store(false, Ordering::Release);
-            // SAFETY: Detach tears down DMA ring & controller descriptor exclusively.
-            let st = unsafe { &mut *STORAGE_STATE.0.get() };
+            SLOT_LAST_DETACHED[idx].store(driver_id, Ordering::Release);
+            let next_gen = if handle.generation() == u16::MAX {
+                1
+            } else {
+                handle.generation() + 1
+            };
+            if next_gen > SLOT_NEXT_GEN[idx].load(Ordering::Acquire)
+                || handle.generation() == u16::MAX
+            {
+                SLOT_NEXT_GEN[idx].store(next_gen, Ordering::Release);
+            }
+            if !any_slot_active() {
+                STORAGE_REGISTERED.store(false, Ordering::Release);
+            }
+            // SAFETY: Detach tears down only this slot's DMA ring & controller descriptor.
+            let slots = unsafe { &mut *STORAGE_SLOTS.0.get() };
+            let st = &mut slots[idx];
             if !st.dma_virt.is_null() && st.dma_size > 0 {
                 let _ = KSVC.free_dma(st.dma_virt, st.dma_size);
             }
-            st.dma_virt = core::ptr::null_mut();
-            st.dma_phys = 0;
-            st.dma_size = 0;
-            st.mmio = MmioRegion::empty();
-            st.token = CapabilityToken::empty();
-            st.subclass = 0;
-            st.last_lba = 0;
-            st.last_crc32 = 0;
+            *st = StorageCtrlState::empty();
             AbiStatus::Ok as i32
         }
         Err(cur) => {
-            if LAST_DETACHED_ID.load(Ordering::Acquire) == driver_id {
+            if SLOT_LAST_DETACHED[idx].load(Ordering::Acquire) == driver_id
+                || handle.generation() < SLOT_NEXT_GEN[idx].load(Ordering::Acquire)
+            {
                 AbiStatus::StaleHandle as i32
             } else if let Some(cur_h) = DriverHandle::from_raw(cur) {
                 if cur_h.slot_index() == handle.slot_index() {
@@ -116,11 +151,32 @@ pub extern "C" fn adm_device_detach(driver_id: u32) -> i32 {
     }
 }
 
-extern "C" fn storage_irq_handler(_irq_vector: u32, _ctx: *mut c_void) -> i32 {
-    // SAFETY: Single controller state read in IRQ context to check completion queue status.
-    let st = unsafe { &*STORAGE_STATE.0.get() };
-    if st.mmio.is_valid() {
-        let _ = st.mmio.read_u32(0x00);
+fn active_storage_slot<'a>(ctx: *mut c_void) -> Option<&'a mut StorageCtrlState> {
+    if ctx.is_null() {
+        return None;
+    }
+    let slots = unsafe { &mut *ctx.cast::<[StorageCtrlState; MAX_DRIVER_SLOTS]>() };
+    let primary = (PRIMARY_SLOT.load(Ordering::Acquire) as usize).min(MAX_DRIVER_SLOTS - 1);
+    if slots[primary].token.active != 0 {
+        return Some(&mut slots[primary]);
+    }
+    let mut i = 0usize;
+    while i < MAX_DRIVER_SLOTS {
+        if slots[i].token.active != 0 {
+            return Some(&mut slots[i]);
+        }
+        i += 1;
+    }
+    Some(&mut slots[primary])
+}
+
+extern "C" fn storage_irq_handler(_irq_vector: u32, ctx: *mut c_void) -> i32 {
+    if !ctx.is_null() {
+        // SAFETY: `ctx` points to the specific slot's `StorageCtrlState`.
+        let st = unsafe { &*ctx.cast::<StorageCtrlState>() };
+        if st.mmio.is_valid() {
+            let _ = st.mmio.read_u32(0x00);
+        }
     }
     AbiStatus::Ok as i32
 }
@@ -138,8 +194,9 @@ extern "C" fn blk_read_sectors(
     if count == 0 || buf_len < (count as usize).saturating_mul(512) {
         return AbiStatus::InvalidBuffer as i32;
     }
-    // SAFETY: `ctx` points to `STORAGE_STATE`.
-    let st = unsafe { &*ctx.cast::<StorageCtrlState>() };
+    let Some(st) = active_storage_slot(ctx) else {
+        return AbiStatus::NullPointer as i32;
+    };
     if st.token.active == 0 || !st.token.has_perm(CapPerm::MMIO_READ | CapPerm::DMA_SUBMIT) {
         return AbiStatus::MissingProfileOrCap as i32;
     }
@@ -167,8 +224,9 @@ extern "C" fn blk_write_sectors(
     if count == 0 || buf_len == 0 {
         return AbiStatus::InvalidBuffer as i32;
     }
-    // SAFETY: `ctx` points to `STORAGE_STATE`.
-    let st = unsafe { &mut *ctx.cast::<StorageCtrlState>() };
+    let Some(st) = active_storage_slot(ctx) else {
+        return AbiStatus::NullPointer as i32;
+    };
     if st.token.active == 0 || !st.token.has_perm(CapPerm::MMIO_READ | CapPerm::DMA_SUBMIT) {
         return AbiStatus::MissingProfileOrCap as i32;
     }
@@ -195,15 +253,81 @@ extern "C" fn blk_flush(ctx: *mut c_void) -> i32 {
     if ctx.is_null() {
         return AbiStatus::NullPointer as i32;
     }
-    // SAFETY: `ctx` points to `STORAGE_STATE`.
-    let st = unsafe { &*ctx.cast::<StorageCtrlState>() };
+    let Some(st) = active_storage_slot(ctx) else {
+        return AbiStatus::NullPointer as i32;
+    };
     if st.mmio.is_valid() {
         let _ = st.mmio.read_u32(0x00);
     }
     AbiStatus::Ok as i32
 }
 
-static STORAGE_OPS: BlockDeviceOps = BlockDeviceOps {
+#[no_mangle]
+pub extern "C" fn storage_on_power_state_change(
+    ctx: *mut c_void,
+    driver_id: u32,
+    _action: u32,
+    target_state: u32,
+) -> i32 {
+    let Some(state) = PowerState::from_u32(target_state) else {
+        return AbiStatus::UnsupportedOp as i32;
+    };
+    let slots_ptr = if ctx.is_null() {
+        STORAGE_SLOTS.0.get()
+    } else {
+        ctx.cast::<[StorageCtrlState; MAX_DRIVER_SLOTS]>()
+    };
+    if driver_id != INVALID_DRIVER_ID && driver_id != 0 {
+        let Some(handle) = DriverHandle::from_raw(driver_id) else {
+            return AbiStatus::NotFound as i32;
+        };
+        let idx = handle.slot_index() as usize;
+        if idx >= MAX_DRIVER_SLOTS {
+            return AbiStatus::NotFound as i32;
+        }
+        if SLOT_DRIVER_IDS[idx].load(Ordering::Acquire) != driver_id {
+            return AbiStatus::StaleHandle as i32;
+        }
+        // SAFETY: Validated slot index within driver-owned `STORAGE_SLOTS`.
+        let st = unsafe { &mut (*slots_ptr)[idx] };
+        if st.token.active != 0 && state != PowerState::Active {
+            if st.mmio.is_valid() {
+                let _ = st.mmio.read_u32(0x00);
+            }
+            if !st.dma_virt.is_null() && st.dma_size >= 4 {
+                // SAFETY: `st.dma_virt` holds a 4-byte aligned controller command header.
+                unsafe { core::ptr::write_volatile(st.dma_virt.cast::<u32>(), 0) };
+            }
+        }
+        core::sync::atomic::fence(Ordering::SeqCst);
+        return AbiStatus::Ok as i32;
+    }
+
+    // SAFETY: Broadcast flush/quiesce across active storage controller slots prior to power transition.
+    let slots = unsafe { &mut *slots_ptr };
+    let mut i = 0usize;
+    while i < MAX_DRIVER_SLOTS {
+        let st = &mut slots[i];
+        if st.token.active != 0 && state != PowerState::Active {
+            if st.mmio.is_valid() {
+                let _ = st.mmio.read_u32(0x00);
+            }
+            if !st.dma_virt.is_null() && st.dma_size >= 4 {
+                // SAFETY: `st.dma_virt` holds an initialized DMA buffer of at least 4 bytes.
+                unsafe { core::ptr::write_volatile(st.dma_virt.cast::<u32>(), 0) };
+            }
+        }
+        i += 1;
+    }
+    core::sync::atomic::fence(Ordering::SeqCst);
+    AbiStatus::Ok as i32
+}
+
+struct SyncStorageOps(UnsafeCell<BlockDeviceOps>);
+// SAFETY: Initialized prior to `register_subsystem` and read-only afterwards.
+unsafe impl Sync for SyncStorageOps {}
+
+static STORAGE_OPS: SyncStorageOps = SyncStorageOps(UnsafeCell::new(BlockDeviceOps {
     abi_version: ABANTO_ABI_VERSION,
     struct_size: core::mem::size_of::<BlockDeviceOps>() as u32,
     sector_size: 512,
@@ -212,9 +336,9 @@ static STORAGE_OPS: BlockDeviceOps = BlockDeviceOps {
     read_sectors: blk_read_sectors,
     write_sectors: blk_write_sectors,
     flush: blk_flush,
-    ctx: STORAGE_STATE.0.get().cast::<c_void>(),
+    ctx: STORAGE_SLOTS.0.get().cast::<c_void>(),
     _reserved: [0; 4],
-};
+}));
 
 fn is_storage_node(class_code: u8, subclass: u8, prog_if: u8, logical: DeviceClass) -> bool {
     let exact_pci = class_code == PciClass::MASS_STORAGE
@@ -229,7 +353,14 @@ fn is_storage_node(class_code: u8, subclass: u8, prog_if: u8, logical: DeviceCla
         || logical == DeviceClass::StorageUfs
 }
 
-fn bind_storage_controller(token: &CapabilityToken, subclass: u8) -> bool {
+fn bind_storage_controller_slot(
+    slot_idx: usize,
+    token: &CapabilityToken,
+    subclass: u8,
+) -> bool {
+    if slot_idx >= MAX_DRIVER_SLOTS {
+        return false;
+    }
     if token.active == 0
         || !token.has_perm(CapPerm::MMIO_READ | CapPerm::DMA_SUBMIT)
         || token.mmio_base == 0
@@ -240,32 +371,47 @@ fn bind_storage_controller(token: &CapabilityToken, subclass: u8) -> bool {
         .map_mmio(token)
         .unwrap_or_else(|| MmioRegion::from_token(token, token.mmio_base));
 
-    let mut dma_phys = 0u64;
-    let dma_size = 4096usize;
-    let dma_virt = KSVC.alloc_dma(dma_size, 4096, &mut dma_phys);
-
-    // SAFETY: Single controller init path updating static storage descriptor.
-    let st = unsafe { &mut *STORAGE_STATE.0.get() };
-    if st.token.active == 0 {
-        st.token = *token;
-        st.mmio = mmio;
-        st.subclass = subclass;
+    // SAFETY: Updating exclusive slot entry sequentially.
+    let slots = unsafe { &mut *STORAGE_SLOTS.0.get() };
+    let st = &mut slots[slot_idx];
+    if st.dma_virt.is_null() {
+        let mut dma_phys = 0u64;
+        let dma_size = 4096usize;
+        let dma_virt = KSVC.alloc_dma(dma_size, 4096, &mut dma_phys);
         st.dma_virt = dma_virt;
         st.dma_phys = dma_phys;
         st.dma_size = if !dma_virt.is_null() { dma_size } else { 0 };
-        if mmio.is_valid() {
-            let _cap = mmio.read_u32(0x00);
-        }
-        if token.irq_vector != 0 {
-            let _ = KSVC.register_irq(
-                token,
-                token.irq_vector,
-                storage_irq_handler,
-                STORAGE_STATE.0.get().cast::<c_void>(),
-            );
-        }
     }
+    st.token = *token;
+    st.mmio = mmio;
+    st.subclass = subclass;
+    st.sector_size = 512;
+    st.capacity_sectors = 81920;
+    if mmio.is_valid() {
+        let _cap = mmio.read_u32(0x00);
+    }
+    if token.irq_vector != 0 {
+        let _ = KSVC.register_irq(
+            token,
+            token.irq_vector,
+            storage_irq_handler,
+            (st as *mut StorageCtrlState).cast::<c_void>(),
+        );
+    }
+    PRIMARY_SLOT.store(slot_idx as u32, Ordering::Release);
     true
+}
+
+fn allocate_driver_handle_for_slot() -> Option<DriverHandle> {
+    let mut i = 0usize;
+    while i < MAX_DRIVER_SLOTS {
+        if SLOT_DRIVER_IDS[i].load(Ordering::Acquire) == INVALID_DRIVER_ID {
+            let gen = SLOT_NEXT_GEN[i].load(Ordering::Acquire).max(1);
+            return DriverHandle::encode(gen, i as u16);
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Standardized `.adm` module initializer invoked with frozen `SavedHardwareProfile` & `KernelServiceVTable`.
@@ -295,17 +441,23 @@ pub extern "C" fn adm_module_init(
     let mut i = 0usize;
     while i < ncnt {
         let node = &prof.nodes[i];
-        if (node_matches_class(node, PciClass::MASS_STORAGE, PciClass::WILDCARD, PciClass::WILDCARD)
-            || is_storage_node(node.class_code, node.subclass, node.prog_if, node.logical_class))
-            && bind_storage_controller(&node.cap, node.subclass)
+        if node_matches_class(node, PciClass::MASS_STORAGE, PciClass::WILDCARD, PciClass::WILDCARD)
+            || is_storage_node(node.class_code, node.subclass, node.prog_if, node.logical_class)
         {
-            bound = bound.saturating_add(1);
+            let slot_idx = (bound as usize).min(MAX_DRIVER_SLOTS - 1);
+            if bind_storage_controller_slot(slot_idx, &node.cap, node.subclass) {
+                bound = bound.saturating_add(1);
+            }
         }
         i += 1;
     }
 
     if bound > 0 && !STORAGE_REGISTERED.swap(true, Ordering::AcqRel) {
-        let _ = KSVC.register_subsystem(SubsystemKind::Storage, &STORAGE_OPS);
+        // SAFETY: Populating `STORAGE_OPS` power hook prior to subsystem registration.
+        let ops = unsafe { &mut *STORAGE_OPS.0.get() };
+        ops.set_power_hook(storage_on_power_state_change);
+        let ops_ref: &'static BlockDeviceOps = unsafe { &*STORAGE_OPS.0.get() };
+        let _ = KSVC.register_subsystem(SubsystemKind::Storage, ops_ref);
         let _ = KSVC.klog(
             KlogLevel::INFO,
             b"[storage_nvme_ahci.adm] Bound class 0x01 storage controller & registered BlockDeviceOps.",
@@ -363,10 +515,11 @@ pub extern "C" fn abanto_drv_storage_entry(req_ptr: *mut DriverAbiRequest) -> i3
         let mut i = 0usize;
         while i < ncnt {
             let node = &prof.nodes[i];
-            if is_storage_node(node.class_code, node.subclass, node.prog_if, node.logical_class)
-                && bind_storage_controller(&node.cap, node.subclass)
-            {
-                bound = bound.saturating_add(1);
+            if is_storage_node(node.class_code, node.subclass, node.prog_if, node.logical_class) {
+                let slot_idx = (bound as usize).min(MAX_DRIVER_SLOTS - 1);
+                if bind_storage_controller_slot(slot_idx, &node.cap, node.subclass) {
+                    bound = bound.saturating_add(1);
+                }
             }
             i += 1;
         }
@@ -378,7 +531,7 @@ pub extern "C" fn abanto_drv_storage_entry(req_ptr: *mut DriverAbiRequest) -> i3
     if req.op == DriverAbiOp::BlockWrite as u32 {
         let count = ((req.buf_len + 511) / 512).max(1) as u32;
         let rc = blk_write_sectors(
-            STORAGE_STATE.0.get().cast::<c_void>(),
+            STORAGE_SLOTS.0.get().cast::<c_void>(),
             req.lba,
             count,
             req.buf_ptr,
@@ -394,10 +547,45 @@ pub extern "C" fn abanto_drv_storage_entry(req_ptr: *mut DriverAbiRequest) -> i3
             req.result = rc;
             return rc;
         }
-        let ok = bind_storage_controller(&req.hotplug.token, PciClass::STORAGE_NVME_SUB);
+        let handle = if req.bound_count == INVALID_DRIVER_ID {
+            let Some(h) = allocate_driver_handle_for_slot() else {
+                req.result = AbiStatus::InvalidRingOrStorage as i32;
+                return req.result;
+            };
+            req.bound_count = h.raw();
+            h
+        } else if let Some(h) = DriverHandle::from_raw(req.bound_count) {
+            h
+        } else {
+            req.result = AbiStatus::NotFound as i32;
+            return req.result;
+        };
+        let slot_idx = handle.slot_index() as usize;
+        if slot_idx >= MAX_DRIVER_SLOTS {
+            req.result = AbiStatus::NotFound as i32;
+            return req.result;
+        }
+        if handle.generation() < SLOT_NEXT_GEN[slot_idx].load(Ordering::Acquire) {
+            req.result = AbiStatus::StaleHandle as i32;
+            return req.result;
+        }
+        let subclass = match req.hotplug.token.class {
+            c if c == DeviceClass::StorageAhci as u8 => PciClass::STORAGE_AHCI_SUB,
+            c if c == DeviceClass::StorageUfs as u8 => PciClass::STORAGE_UFS_SUB,
+            _ => PciClass::STORAGE_NVME_SUB,
+        };
+        let ok = bind_storage_controller_slot(slot_idx, &req.hotplug.token, subclass);
         let rc = if ok {
-            if DriverHandle::from_raw(req.bound_count).is_some() {
-                ACTIVE_DRIVER_ID.store(req.bound_count, Ordering::Release);
+            SLOT_DRIVER_IDS[slot_idx].store(handle.raw(), Ordering::Release);
+            if handle.generation() > SLOT_NEXT_GEN[slot_idx].load(Ordering::Acquire) {
+                SLOT_NEXT_GEN[slot_idx].store(handle.generation(), Ordering::Release);
+            }
+            if !STORAGE_REGISTERED.swap(true, Ordering::AcqRel) {
+                // SAFETY: Populating `STORAGE_OPS` power hook prior to subsystem registration.
+                let ops = unsafe { &mut *STORAGE_OPS.0.get() };
+                ops.set_power_hook(storage_on_power_state_change);
+                let ops_ref: &'static BlockDeviceOps = unsafe { &*STORAGE_OPS.0.get() };
+                let _ = KSVC.register_subsystem(SubsystemKind::Storage, ops_ref);
             }
             AbiStatus::Ok as i32
         } else {
@@ -409,6 +597,17 @@ pub extern "C" fn abanto_drv_storage_entry(req_ptr: *mut DriverAbiRequest) -> i3
 
     if req.op == DriverAbiOp::Detach as u32 {
         let rc = adm_device_detach(req.bound_count);
+        req.result = rc;
+        return rc;
+    }
+
+    if req.op == DriverAbiOp::OnPowerStateChange as u32 {
+        let rc = storage_on_power_state_change(
+            STORAGE_SLOTS.0.get().cast::<c_void>(),
+            req.bound_count,
+            (req.lba & 0xFFFF_FFFF) as u32,
+            req.buf_len as u32,
+        );
         req.result = rc;
         return rc;
     }

@@ -20,6 +20,7 @@ pub mod aep_loader;
 pub mod compositor;
 pub mod core_util;
 pub mod font8x8;
+pub mod launcher;
 pub mod layout;
 pub mod personalize;
 pub mod trash;
@@ -77,6 +78,7 @@ pub extern "C" fn asutra_gui_abi_entry(handshake: *const GuiAbiHandshake) -> i32
     // Immediate Green (0x0000FF00) checkpoint confirming execution entered `asutra_gui_abi_entry`.
     draw_entry_green_bar(&hs.surface.fb);
 
+    compositor::sync_telemetry(&hs.telemetry);
     if !compositor::is_initialized() || hs.frame_seq == 0 {
         compositor::init(&hs.surface.fb);
         aep_loader::register_builtin_manifests();

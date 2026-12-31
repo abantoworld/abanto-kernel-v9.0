@@ -66,3 +66,16 @@ pub fn write_atomic_extent(
     let _ = cmd.dma_addr;
     0
 }
+
+#[no_mangle]
+pub extern "C" fn storage_on_power_state_change(
+    _ctx: *mut core::ffi::c_void,
+    _driver_id: u32,
+    _action: u32,
+    target_state: u32,
+) -> i32 {
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    let _ = target_state;
+    0
+}
+

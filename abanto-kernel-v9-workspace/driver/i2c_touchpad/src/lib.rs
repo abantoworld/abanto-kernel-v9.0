@@ -11,13 +11,13 @@ use abanto_abi::driver_base::MmioRegion;
 use abanto_abi::{
     ak_driver_base, node_matches_class, AbiStatus, Adm8Header, CapPerm, CapabilityToken,
     DeviceClass, DriverAbiOp, DriverAbiRequest, DriverHandle, HidInputOps, IpcMessage,
-    KernelServiceVTable, KlogLevel, PciClass, SavedHardwareProfile, SpscRing, SubsystemKind,
-    ABANTO_ABI_VERSION, ADM8_MAGIC, HID_OP_MOUSE, HID_OP_SCROLL, HID_OP_TOUCHPAD,
-    INVALID_DRIVER_ID, MAX_HARDWARE_NODES,
+    KernelServiceVTable, KlogLevel, PciClass, PowerState, SavedHardwareProfile, SpscRing,
+    SubsystemKind, ABANTO_ABI_VERSION, ADM8_MAGIC, HID_OP_MOUSE, HID_OP_SCROLL, HID_OP_TOUCHPAD,
+    INVALID_DRIVER_ID, MAX_DRIVER_SLOTS, MAX_HARDWARE_NODES,
 };
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 
 ak_driver_base!();
 
@@ -42,6 +42,7 @@ const DW_IC_STATUS: u64 = 0x70;
 const DW_IC_DATA_CMD: u64 = 0x10;
 const DW_IC_RXFLR: u64 = 0x78;
 
+#[derive(Clone, Copy)]
 struct TouchpadState {
     prev_contacts: u8,
     prev_x: i32,
@@ -52,23 +53,67 @@ struct TouchpadState {
     tap_active: bool,
     pkt_idx: usize,
     pkt: [u8; 8],
+    token: CapabilityToken,
 }
 
-struct SyncTouchpadState(UnsafeCell<TouchpadState>);
-// SAFETY: Polled sequentially from the single driver polling context.
-unsafe impl Sync for SyncTouchpadState {}
+impl TouchpadState {
+    const fn empty() -> Self {
+        Self {
+            prev_contacts: 0,
+            prev_x: 0,
+            prev_y: 0,
+            start_x: 0,
+            start_y: 0,
+            contact_frames: 0,
+            tap_active: false,
+            pkt_idx: 0,
+            pkt: [0; 8],
+            token: CapabilityToken::empty(),
+        }
+    }
+}
 
-static TP_STATE: SyncTouchpadState = SyncTouchpadState(UnsafeCell::new(TouchpadState {
-    prev_contacts: 0,
-    prev_x: 0,
-    prev_y: 0,
-    start_x: 0,
-    start_y: 0,
-    contact_frames: 0,
-    tap_active: false,
-    pkt_idx: 0,
-    pkt: [0; 8],
-}));
+struct SyncTouchpadSlots(UnsafeCell<[TouchpadState; MAX_DRIVER_SLOTS]>);
+// SAFETY: Polled sequentially from single driver polling context.
+unsafe impl Sync for SyncTouchpadSlots {}
+
+static TP_SLOTS: SyncTouchpadSlots =
+    SyncTouchpadSlots(UnsafeCell::new([const { TouchpadState::empty() }; MAX_DRIVER_SLOTS]));
+
+static I2C_REGISTERED: AtomicBool = AtomicBool::new(false);
+static SLOT_DRIVER_IDS: [AtomicU32; MAX_DRIVER_SLOTS] =
+    [const { AtomicU32::new(INVALID_DRIVER_ID) }; MAX_DRIVER_SLOTS];
+static SLOT_LAST_DETACHED: [AtomicU32; MAX_DRIVER_SLOTS] =
+    [const { AtomicU32::new(INVALID_DRIVER_ID) }; MAX_DRIVER_SLOTS];
+static SLOT_NEXT_GEN: [AtomicU16; MAX_DRIVER_SLOTS] =
+    [const { AtomicU16::new(1) }; MAX_DRIVER_SLOTS];
+static PRIMARY_SLOT: AtomicU32 = AtomicU32::new(0);
+
+fn any_slot_active() -> bool {
+    let mut i = 0usize;
+    while i < MAX_DRIVER_SLOTS {
+        if SLOT_DRIVER_IDS[i].load(Ordering::Acquire) != INVALID_DRIVER_ID {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn active_tp_slot_idx() -> usize {
+    let primary = (PRIMARY_SLOT.load(Ordering::Acquire) as usize).min(MAX_DRIVER_SLOTS - 1);
+    if SLOT_DRIVER_IDS[primary].load(Ordering::Acquire) != INVALID_DRIVER_ID {
+        return primary;
+    }
+    let mut i = 0usize;
+    while i < MAX_DRIVER_SLOTS {
+        if SLOT_DRIVER_IDS[i].load(Ordering::Acquire) != INVALID_DRIVER_ID {
+            return i;
+        }
+        i += 1;
+    }
+    primary
+}
 
 pub fn bind(token: &CapabilityToken) -> i32 {
     if token.active == 0
@@ -80,18 +125,29 @@ pub fn bind(token: &CapabilityToken) -> i32 {
     0
 }
 
-/// Decodes a standardized 8-byte HID-over-I2C Precision Touchpad report:
-/// `[report_id, buttons_contacts, x_lo, x_hi, y_lo, y_hi, tip2_contacts, scan_time]`
-/// Emits relative cursor motion (`HID_OP_MOUSE`/`HID_OP_TOUCHPAD`), tap-to-click,
-/// and two-finger scroll (`HID_OP_SCROLL`) into `SpscRing<IpcMessage, 64>`.
-pub fn decode_touchpad_report(
+fn bind_tp_slot(slot_idx: usize, token: &CapabilityToken) -> bool {
+    if slot_idx >= MAX_DRIVER_SLOTS || bind(token) != 0 {
+        return false;
+    }
+    // SAFETY: Sequential slot initialization path updating slot `slot_idx`.
+    let slots = unsafe { &mut *TP_SLOTS.0.get() };
+    slots[slot_idx] = TouchpadState::empty();
+    slots[slot_idx].token = *token;
+    PRIMARY_SLOT.store(slot_idx as u32, Ordering::Release);
+    true
+}
+
+fn decode_touchpad_report_slot(
+    slot_idx: usize,
     token: &CapabilityToken,
     ring: &SpscRing<IpcMessage, 64>,
     pkt: &[u8; 8],
     generation: u32,
 ) -> u32 {
-    // SAFETY: Single driver poll context mutating driver-private `TP_STATE`.
-    let st = unsafe { &mut *TP_STATE.0.get() };
+    let idx = slot_idx.min(MAX_DRIVER_SLOTS - 1);
+    // SAFETY: Single driver poll context mutating driver-private slot state.
+    let slots = unsafe { &mut *TP_SLOTS.0.get() };
+    let st = &mut slots[idx];
     let buttons = pkt[1] & 0x07;
     let contacts = ((pkt[1] >> 4) & 0x0F).max(if (pkt[6] & 0x01) != 0 { 2 } else { 0 });
     let x = i16::from_le_bytes([pkt[2], pkt[3]]) as i32;
@@ -181,35 +237,58 @@ pub fn decode_touchpad_report(
     pushed
 }
 
-static I2C_REGISTERED: AtomicBool = AtomicBool::new(false);
-static ACTIVE_DRIVER_ID: AtomicU32 = AtomicU32::new(INVALID_DRIVER_ID);
-static LAST_DETACHED_ID: AtomicU32 = AtomicU32::new(INVALID_DRIVER_ID);
+/// Decodes a standardized 8-byte HID-over-I2C Precision Touchpad report:
+/// `[report_id, buttons_contacts, x_lo, x_hi, y_lo, y_hi, tip2_contacts, scan_time]`
+/// Emits relative cursor motion (`HID_OP_MOUSE`/`HID_OP_TOUCHPAD`), tap-to-click,
+/// and two-finger scroll (`HID_OP_SCROLL`) into `SpscRing<IpcMessage, 64>`.
+pub fn decode_touchpad_report(
+    token: &CapabilityToken,
+    ring: &SpscRing<IpcMessage, 64>,
+    pkt: &[u8; 8],
+    generation: u32,
+) -> u32 {
+    decode_touchpad_report_slot(active_tp_slot_idx(), token, ring, pkt, generation)
+}
 
 #[no_mangle]
 pub extern "C" fn adm_device_detach(driver_id: u32) -> i32 {
     let Some(handle) = DriverHandle::from_raw(driver_id) else {
         return AbiStatus::NotFound as i32;
     };
-    match ACTIVE_DRIVER_ID.compare_exchange(
+    let idx = handle.slot_index() as usize;
+    if idx >= MAX_DRIVER_SLOTS {
+        return AbiStatus::NotFound as i32;
+    }
+    match SLOT_DRIVER_IDS[idx].compare_exchange(
         driver_id,
         INVALID_DRIVER_ID,
         Ordering::AcqRel,
         Ordering::Acquire,
     ) {
         Ok(_) => {
-            LAST_DETACHED_ID.store(driver_id, Ordering::Release);
-            I2C_REGISTERED.store(false, Ordering::Release);
-            // SAFETY: Detach clears I2C touchpad contact & packet accumulator state.
-            let st = unsafe { &mut *TP_STATE.0.get() };
-            st.prev_contacts = 0;
-            st.contact_frames = 0;
-            st.tap_active = false;
-            st.pkt_idx = 0;
-            st.pkt = [0; 8];
+            SLOT_LAST_DETACHED[idx].store(driver_id, Ordering::Release);
+            let next_gen = if handle.generation() == u16::MAX {
+                1
+            } else {
+                handle.generation() + 1
+            };
+            if next_gen > SLOT_NEXT_GEN[idx].load(Ordering::Acquire)
+                || handle.generation() == u16::MAX
+            {
+                SLOT_NEXT_GEN[idx].store(next_gen, Ordering::Release);
+            }
+            if !any_slot_active() {
+                I2C_REGISTERED.store(false, Ordering::Release);
+            }
+            // SAFETY: Detach clears only this slot's I2C touchpad contact & packet accumulator state.
+            let slots = unsafe { &mut *TP_SLOTS.0.get() };
+            slots[idx] = TouchpadState::empty();
             AbiStatus::Ok as i32
         }
         Err(cur) => {
-            if LAST_DETACHED_ID.load(Ordering::Acquire) == driver_id {
+            if SLOT_LAST_DETACHED[idx].load(Ordering::Acquire) == driver_id
+                || handle.generation() < SLOT_NEXT_GEN[idx].load(Ordering::Acquire)
+            {
                 AbiStatus::StaleHandle as i32
             } else if let Some(cur_h) = DriverHandle::from_raw(cur) {
                 if cur_h.slot_index() == handle.slot_index() {
@@ -241,26 +320,91 @@ extern "C" fn i2c_hid_poll(
     if token_ptr.is_null() || ring_ptr.is_null() {
         return AbiStatus::NullPointer as i32;
     }
+    let idx = active_tp_slot_idx();
     // SAFETY: Caller passes initialized `CapabilityToken` and `SpscRing<IpcMessage, 64>`.
-    poll_i2c_mmio(unsafe { &*token_ptr }, unsafe { &*ring_ptr }, generation) as i32
+    poll_i2c_mmio_slot(idx, unsafe { &*token_ptr }, unsafe { &*ring_ptr }, generation) as i32
 }
 
-static I2C_HID_OPS: HidInputOps = HidInputOps {
+#[no_mangle]
+pub extern "C" fn i2c_on_power_state_change(
+    ctx: *mut c_void,
+    driver_id: u32,
+    _action: u32,
+    target_state: u32,
+) -> i32 {
+    let Some(state) = PowerState::from_u32(target_state) else {
+        return AbiStatus::UnsupportedOp as i32;
+    };
+    let slots_ptr = if ctx.is_null() {
+        TP_SLOTS.0.get()
+    } else {
+        ctx.cast::<[TouchpadState; MAX_DRIVER_SLOTS]>()
+    };
+    let quiesce_tp = |st: &mut TouchpadState, pstate: PowerState| {
+        if st.token.active != 0 && pstate != PowerState::Active {
+            st.prev_contacts = 0;
+            st.contact_frames = 0;
+            st.pkt_idx = 0;
+            st.tap_active = false;
+            st.pkt = [0; 8];
+        }
+    };
+
+    if driver_id != INVALID_DRIVER_ID && driver_id != 0 {
+        let Some(handle) = DriverHandle::from_raw(driver_id) else {
+            return AbiStatus::NotFound as i32;
+        };
+        let idx = handle.slot_index() as usize;
+        if idx >= MAX_DRIVER_SLOTS {
+            return AbiStatus::NotFound as i32;
+        }
+        if SLOT_DRIVER_IDS[idx].load(Ordering::Acquire) != driver_id {
+            return AbiStatus::StaleHandle as i32;
+        }
+        // SAFETY: Validated slot index within driver-owned `TP_SLOTS`.
+        let st = unsafe { &mut (*slots_ptr)[idx] };
+        quiesce_tp(st, state);
+        core::sync::atomic::fence(Ordering::SeqCst);
+        return AbiStatus::Ok as i32;
+    }
+
+    // SAFETY: Broadcast power state transition across all active touchpad slots.
+    let slots = unsafe { &mut *slots_ptr };
+    let mut i = 0usize;
+    while i < MAX_DRIVER_SLOTS {
+        quiesce_tp(&mut slots[i], state);
+        i += 1;
+    }
+    core::sync::atomic::fence(Ordering::SeqCst);
+    AbiStatus::Ok as i32
+}
+
+struct SyncI2cHidOps(UnsafeCell<HidInputOps>);
+// SAFETY: Initialized prior to `register_subsystem` and read-only afterwards.
+unsafe impl Sync for SyncI2cHidOps {}
+
+static I2C_HID_OPS: SyncI2cHidOps = SyncI2cHidOps(UnsafeCell::new(HidInputOps {
     abi_version: ABANTO_ABI_VERSION,
     struct_size: core::mem::size_of::<HidInputOps>() as u32,
     hid_kind_mask: 0x04, // Precision Touchpad
     flags: 0x01,
     bind_device: i2c_hid_bind,
     poll_events: i2c_hid_poll,
-    ctx: TP_STATE.0.get().cast::<c_void>(),
+    ctx: TP_SLOTS.0.get().cast::<c_void>(),
     _reserved: [0; 4],
-};
+}));
 
-fn poll_i2c_mmio(token: &CapabilityToken, ring: &SpscRing<IpcMessage, 64>, generation: u32) -> u32 {
+fn poll_i2c_mmio_slot(
+    slot_idx: usize,
+    token: &CapabilityToken,
+    ring: &SpscRing<IpcMessage, 64>,
+    generation: u32,
+) -> u32 {
     if token.active == 0
         || !token.has_perm(CapPerm::MMIO_READ)
         || token.mmio_base == 0
         || token.mmio_size < 0x80
+        || slot_idx >= MAX_DRIVER_SLOTS
     {
         return 0;
     }
@@ -279,21 +423,46 @@ fn poll_i2c_mmio(token: &CapabilityToken, ring: &SpscRing<IpcMessage, 64>, gener
     }
 
     let mut pushed = 0u32;
-    // SAFETY: Single driver poll context mutating driver-private `TP_STATE`.
-    let st = unsafe { &mut *TP_STATE.0.get() };
     let mut i = 0u32;
     while i < rx_lvl {
         let word = mmio.read_u32(DW_IC_DATA_CMD).unwrap_or(0);
-        st.pkt[st.pkt_idx] = (word & 0xFF) as u8;
-        st.pkt_idx += 1;
-        if st.pkt_idx >= 8 {
-            st.pkt_idx = 0;
-            let copy = st.pkt;
-            pushed = pushed.saturating_add(decode_touchpad_report(token, ring, &copy, generation));
+        // SAFETY: Single driver poll context mutating driver-private slot state.
+        let copy_opt = unsafe {
+            let slots = &mut *TP_SLOTS.0.get();
+            let st = &mut slots[slot_idx];
+            st.pkt[st.pkt_idx] = (word & 0xFF) as u8;
+            st.pkt_idx += 1;
+            if st.pkt_idx >= 8 {
+                st.pkt_idx = 0;
+                Some(st.pkt)
+            } else {
+                None
+            }
+        };
+        if let Some(copy) = copy_opt {
+            pushed = pushed.saturating_add(decode_touchpad_report_slot(
+                slot_idx,
+                token,
+                ring,
+                &copy,
+                generation,
+            ));
         }
         i += 1;
     }
     pushed
+}
+
+fn allocate_driver_handle_for_slot() -> Option<DriverHandle> {
+    let mut i = 0usize;
+    while i < MAX_DRIVER_SLOTS {
+        if SLOT_DRIVER_IDS[i].load(Ordering::Acquire) == INVALID_DRIVER_ID {
+            let gen = SLOT_NEXT_GEN[i].load(Ordering::Acquire).max(1);
+            return DriverHandle::encode(gen, i as u16);
+        }
+        i += 1;
+    }
+    None
 }
 
 #[no_mangle]
@@ -323,17 +492,36 @@ pub extern "C" fn adm_module_init(
     while i < ncnt {
         let node = &prof.nodes[i];
         let tok = &node.cap;
-        let pci_i2c = node_matches_class(node, PciClass::SERIAL_BUS, PciClass::SERIAL_I2C_SUB, PciClass::WILDCARD)
-            || node_matches_class(node, PciClass::SERIAL_BUS, PciClass::SERIAL_SMBUS_SUB, PciClass::WILDCARD)
-            || node_matches_class(node, PciClass::INPUT, PciClass::INPUT_DIGITIZER_SUB, PciClass::WILDCARD);
-        if (pci_i2c || tok.class == DeviceClass::I2cBus as u8) && bind(tok) == 0 {
-            bound = bound.saturating_add(1);
+        let pci_i2c = node_matches_class(
+            node,
+            PciClass::SERIAL_BUS,
+            PciClass::SERIAL_I2C_SUB,
+            PciClass::WILDCARD,
+        ) || node_matches_class(
+            node,
+            PciClass::SERIAL_BUS,
+            PciClass::SERIAL_SMBUS_SUB,
+            PciClass::WILDCARD,
+        ) || node_matches_class(
+            node,
+            PciClass::INPUT,
+            PciClass::INPUT_DIGITIZER_SUB,
+            PciClass::WILDCARD,
+        );
+        if pci_i2c || tok.class == DeviceClass::I2cBus as u8 {
+            let slot_idx = (bound as usize).min(MAX_DRIVER_SLOTS - 1);
+            if bind_tp_slot(slot_idx, tok) {
+                bound = bound.saturating_add(1);
+            }
         }
         i += 1;
     }
 
     if bound > 0 && !I2C_REGISTERED.swap(true, Ordering::AcqRel) {
-        let _ = KSVC.register_subsystem(SubsystemKind::HidInput, &I2C_HID_OPS);
+        // SAFETY: Setting `on_power_state_change` hook prior to subsystem registration.
+        unsafe { (*I2C_HID_OPS.0.get()).set_power_hook(i2c_on_power_state_change) };
+        let ops_ref: &'static HidInputOps = unsafe { &*I2C_HID_OPS.0.get() };
+        let _ = KSVC.register_subsystem(SubsystemKind::HidInput, ops_ref);
         let _ = KSVC.klog(
             KlogLevel::INFO,
             b"[i2c_touchpad.adm] Bound I2C/HID precision touchpad & registered HidInputOps.",
@@ -395,8 +583,11 @@ pub extern "C" fn abanto_drv_i2c_touchpad_entry(req_ptr: *mut DriverAbiRequest) 
             let pci_i2c = node_matches_class(node, 0x0C, 0x80, 0xFF)
                 || node_matches_class(node, 0x0C, 0x05, 0xFF)
                 || node_matches_class(node, 0x09, 0x05, 0xFF);
-            if (pci_i2c || tok.class == DeviceClass::I2cBus as u8) && bind(tok) == 0 {
-                bound = bound.saturating_add(1);
+            if pci_i2c || tok.class == DeviceClass::I2cBus as u8 {
+                let slot_idx = (bound as usize).min(MAX_DRIVER_SLOTS - 1);
+                if bind_tp_slot(slot_idx, tok) {
+                    bound = bound.saturating_add(1);
+                }
             }
             i += 1;
         }
@@ -411,10 +602,39 @@ pub extern "C" fn abanto_drv_i2c_touchpad_entry(req_ptr: *mut DriverAbiRequest) 
             req.result = rc;
             return rc;
         }
-        let bind_rc = bind(&req.hotplug.token);
-        let rc = if bind_rc == 0 {
-            if DriverHandle::from_raw(req.bound_count).is_some() {
-                ACTIVE_DRIVER_ID.store(req.bound_count, Ordering::Release);
+        let handle = if req.bound_count == INVALID_DRIVER_ID {
+            let Some(h) = allocate_driver_handle_for_slot() else {
+                req.result = AbiStatus::InvalidRingOrStorage as i32;
+                return req.result;
+            };
+            req.bound_count = h.raw();
+            h
+        } else if let Some(h) = DriverHandle::from_raw(req.bound_count) {
+            h
+        } else {
+            req.result = AbiStatus::NotFound as i32;
+            return req.result;
+        };
+        let slot_idx = handle.slot_index() as usize;
+        if slot_idx >= MAX_DRIVER_SLOTS {
+            req.result = AbiStatus::NotFound as i32;
+            return req.result;
+        }
+        if handle.generation() < SLOT_NEXT_GEN[slot_idx].load(Ordering::Acquire) {
+            req.result = AbiStatus::StaleHandle as i32;
+            return req.result;
+        }
+        let ok = bind_tp_slot(slot_idx, &req.hotplug.token);
+        let rc = if ok {
+            SLOT_DRIVER_IDS[slot_idx].store(handle.raw(), Ordering::Release);
+            if handle.generation() > SLOT_NEXT_GEN[slot_idx].load(Ordering::Acquire) {
+                SLOT_NEXT_GEN[slot_idx].store(handle.generation(), Ordering::Release);
+            }
+            if !I2C_REGISTERED.swap(true, Ordering::AcqRel) {
+                // SAFETY: Setting `on_power_state_change` hook prior to subsystem registration.
+                unsafe { (*I2C_HID_OPS.0.get()).set_power_hook(i2c_on_power_state_change) };
+                let ops_ref: &'static HidInputOps = unsafe { &*I2C_HID_OPS.0.get() };
+                let _ = KSVC.register_subsystem(SubsystemKind::HidInput, ops_ref);
             }
             AbiStatus::Ok as i32
         } else {
@@ -430,18 +650,38 @@ pub extern "C" fn abanto_drv_i2c_touchpad_entry(req_ptr: *mut DriverAbiRequest) 
         return rc;
     }
 
+    if req.op == DriverAbiOp::OnPowerStateChange as u32 {
+        let rc = i2c_on_power_state_change(
+            TP_SLOTS.0.get().cast::<c_void>(),
+            req.bound_count,
+            (req.lba & 0xFFFF_FFFF) as u32,
+            req.buf_len as u32,
+        );
+        req.result = rc;
+        return rc;
+    }
+
     if req.op == DriverAbiOp::PollHid as u32 {
         if req.hid_ring.is_null() {
             req.result = AbiStatus::InvalidRingOrStorage as i32;
             return req.result;
         }
+        let slot_idx = DriverHandle::from_raw(req.bound_count)
+            .map(|h| (h.slot_index() as usize).min(MAX_DRIVER_SLOTS - 1))
+            .unwrap_or_else(active_tp_slot_idx);
         // SAFETY: Caller passes an initialized lock-free `SpscRing<IpcMessage, 64>`.
         let ring = unsafe { &*req.hid_ring };
-        let mut pushed = poll_i2c_mmio(&req.token, ring, req.hotplug.generation);
+        let mut pushed = poll_i2c_mmio_slot(slot_idx, &req.token, ring, req.hotplug.generation);
         if !req.buf_ptr.is_null() && req.buf_len >= 8 {
             // SAFETY: Caller supplies a valid 8-byte HID-over-I2C report in `buf_ptr`.
             let rep = unsafe { &*req.buf_ptr.cast::<[u8; 8]>() };
-            pushed = pushed.saturating_add(decode_touchpad_report(&req.token, ring, rep, req.hotplug.generation));
+            pushed = pushed.saturating_add(decode_touchpad_report_slot(
+                slot_idx,
+                &req.token,
+                ring,
+                rep,
+                req.hotplug.generation,
+            ));
         }
         req.bound_count = pushed;
         req.result = AbiStatus::Ok as i32;

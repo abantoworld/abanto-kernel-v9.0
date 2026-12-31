@@ -8,6 +8,11 @@ use crate::layout::{ShellParadigm, CORNER_RADIUS_DEFAULT};
 use crate::trash::DEFAULT_TRASH_RETENTION_DAYS;
 use crate::xml_ui::{parse_theme_xml, XmlTheme};
 
+pub const BREEZE_THEME_XML: &[u8] = include_bytes!("../ui/theme.xml");
+pub const DESKTOP_LAYOUT_XML: &[u8] = include_bytes!("../ui/desktop.xml");
+pub const PANEL_LAYOUT_XML: &[u8] = include_bytes!("../ui/panel.xml");
+pub const LAUNCHER_LAYOUT_XML: &[u8] = include_bytes!("../ui/launcher.xml");
+
 #[derive(Copy, Clone, Eq, PartialEq)]
 #[repr(u8)]
 pub enum ThemeId {
@@ -15,6 +20,7 @@ pub enum ThemeId {
     Light = 1,
     Neon = 2,
     Emerald = 3,
+    BreezeDark = 4,
 }
 
 impl ThemeId {
@@ -24,20 +30,24 @@ impl ThemeId {
             ThemeId::Light => b"LIGHT",
             ThemeId::Neon => b"NEON",
             ThemeId::Emerald => b"EMERALD",
+            ThemeId::BreezeDark => b"BREEZE",
         }
     }
 
     pub fn cycle(self) -> Self {
         match self {
+            ThemeId::BreezeDark => ThemeId::Cosmic,
             ThemeId::Cosmic => ThemeId::Light,
             ThemeId::Light => ThemeId::Neon,
             ThemeId::Neon => ThemeId::Emerald,
-            ThemeId::Emerald => ThemeId::Cosmic,
+            ThemeId::Emerald => ThemeId::BreezeDark,
         }
     }
 
     pub fn from_action(act: &[u8]) -> Option<Self> {
-        if act == b"theme:cosmic" {
+        if act == b"theme:breeze" {
+            Some(ThemeId::BreezeDark)
+        } else if act == b"theme:cosmic" {
             Some(ThemeId::Cosmic)
         } else if act == b"theme:light" {
             Some(ThemeId::Light)
@@ -52,6 +62,7 @@ impl ThemeId {
 
     pub fn xml_doc(self) -> &'static [u8] {
         match self {
+            ThemeId::BreezeDark => BREEZE_THEME_XML,
             ThemeId::Cosmic => {
                 b"<asutra-desktop><theme name=\"COSMIC\" grad_top=\"#0D2E5C\" grad_mid=\"#154C8A\" grad_bot=\"#07162D\" bg=\"#122747\" fg=\"#F8FAFC\" border=\"#38BDF8\" hover_bg=\"#0EA5E9\" pressed_bg=\"#0F172A\" radius=\"8\" alpha=\"232\"/></asutra-desktop>"
             }
@@ -81,9 +92,9 @@ pub struct PersonalizeState {
 impl PersonalizeState {
     pub const fn new() -> Self {
         Self {
-            theme_id: ThemeId::Cosmic,
-            theme: XmlTheme::COSMIC_DEFAULT,
-            shell: ShellParadigm::MacOsDock,
+            theme_id: ThemeId::BreezeDark,
+            theme: XmlTheme::BREEZE_DARK_DEFAULT,
+            shell: ShellParadigm::BreezePlasma,
             glass_enabled: true,
             corner_radius: CORNER_RADIUS_DEFAULT,
             trash_retention_days: DEFAULT_TRASH_RETENTION_DAYS,
@@ -95,6 +106,7 @@ impl PersonalizeState {
         if let Some(parsed) = parse_theme_xml(id.xml_doc()) {
             self.theme = parsed;
             match id {
+                ThemeId::BreezeDark => {}
                 ThemeId::Cosmic => {
                     self.theme.window_body = 0xFF11_1827;
                     self.theme.window_border_idle = 0xFF33_4155;
@@ -141,25 +153,33 @@ impl PersonalizeState {
     /// Generates the declarative XML UI fragment for the `ASUTRA PERSONALIZE` window.
     pub fn build_settings_xml(&self) -> &'static [u8] {
         b"<asutra-desktop>\
-<panel pad=\"6\" gap=\"6\" h=\"168\" bg=\"#182234\" border=\"#334155\">\
-<label text=\"XML THEME ENGINE (LIVE ZERO-HEAP PARSER)\" fg=\"#38BDF8\"/>\
-<row h=\"24\" gap=\"6\">\
-<button w=\"72\" text=\"COSMIC\" action=\"theme:cosmic\" bg=\"#1E3A8A\" border=\"#38BDF8\"/>\
-<button w=\"72\" text=\"LIGHT\" action=\"theme:light\" bg=\"#475569\" border=\"#93C5FD\"/>\
-<button w=\"72\" text=\"NEON\" action=\"theme:neon\" bg=\"#4C1D95\" border=\"#F472B6\"/>\
-<button w=\"72\" text=\"EMERALD\" action=\"theme:emerald\" bg=\"#065F46\" border=\"#34D399\"/>\
+<panel pad=\"6\" gap=\"6\" h=\"216\" bg=\"#232629\" border=\"#31363B\">\
+<label text=\"XML THEME ENGINE (LIVE ZERO-HEAP PARSER)\" fg=\"#3DAEE9\"/>\
+<row h=\"24\" gap=\"4\">\
+<button w=\"62\" text=\"BREEZE\" action=\"theme:breeze\" bg=\"#232629\" border=\"#3DAEE9\"/>\
+<button w=\"62\" text=\"COSMIC\" action=\"theme:cosmic\" bg=\"#1E3A8A\" border=\"#38BDF8\"/>\
+<button w=\"56\" text=\"LIGHT\" action=\"theme:light\" bg=\"#475569\" border=\"#93C5FD\"/>\
+<button w=\"56\" text=\"NEON\" action=\"theme:neon\" bg=\"#4C1D95\" border=\"#F472B6\"/>\
+<button w=\"62\" text=\"EMERLD\" action=\"theme:emerald\" bg=\"#065F46\" border=\"#34D399\"/>\
 </row>\
-<label text=\"SHELL PARADIGM (LIVE SWITCH)\" fg=\"#10B981\"/>\
-<row h=\"24\" gap=\"6\">\
-<button w=\"92\" text=\"MACOS DOCK\" action=\"shell:macos\" bg=\"#0F172A\" border=\"#7DD3FC\"/>\
-<button w=\"92\" text=\"WIN11 BAR\" action=\"shell:win11\" bg=\"#0F172A\" border=\"#60A5FA\"/>\
-<button w=\"92\" text=\"HYPR TILE\" action=\"shell:hyprland\" bg=\"#0F172A\" border=\"#34D399\"/>\
+<label text=\"SHELL PARADIGM (LIVE SWITCH)\" fg=\"#3DAEE9\"/>\
+<row h=\"24\" gap=\"4\">\
+<button w=\"74\" text=\"PLASMA\" action=\"shell:breeze\" bg=\"#232629\" border=\"#3DAEE9\"/>\
+<button w=\"74\" text=\"MACOS\" action=\"shell:macos\" bg=\"#1B1E20\" border=\"#7DD3FC\"/>\
+<button w=\"74\" text=\"WIN11\" action=\"shell:win11\" bg=\"#1B1E20\" border=\"#60A5FA\"/>\
+<button w=\"74\" text=\"HYPR\" action=\"shell:hyprland\" bg=\"#1B1E20\" border=\"#34D399\"/>\
 </row>\
-<label text=\"GLASS + 30-DAY RECYCLE BIN\" fg=\"#F59E0B\"/>\
+<label text=\"GLASS + 30-DAY RECYCLE BIN\" fg=\"#BDC3C7\"/>\
 <row h=\"24\" gap=\"6\">\
-<button w=\"96\" text=\"TOGGLE GLASS\" action=\"opt:glass\" bg=\"#1E293B\" border=\"#38BDF8\"/>\
-<button w=\"96\" text=\"RADIUS CYCLE\" action=\"opt:radius\" bg=\"#1E293B\" border=\"#A78BFA\"/>\
-<button w=\"96\" text=\"PURGE CYCLE\" action=\"opt:trash_days\" bg=\"#1E293B\" border=\"#F59E0B\"/>\
+<button w=\"96\" text=\"TOGGLE GLASS\" action=\"opt:glass\" bg=\"#1B1E20\" border=\"#3DAEE9\"/>\
+<button w=\"96\" text=\"RADIUS CYCLE\" action=\"opt:radius\" bg=\"#1B1E20\" border=\"#A78BFA\"/>\
+<button w=\"96\" text=\"PURGE CYCLE\" action=\"opt:trash_days\" bg=\"#1B1E20\" border=\"#F59E0B\"/>\
+</row>\
+<label text=\"UNIFIED ABI POWER MANAGEMENT\" fg=\"#EFF0F1\"/>\
+<row h=\"24\" gap=\"6\">\
+<button w=\"96\" text=\"SLEEP\" action=\"power:sleep\" bg=\"#1B1E20\" border=\"#3DAEE9\"/>\
+<button w=\"96\" text=\"RESTART\" action=\"power:restart\" bg=\"#1B1E20\" border=\"#F59E0B\"/>\
+<button w=\"96\" text=\"SHUT DOWN\" action=\"power:off\" bg=\"#7F1D1D\" border=\"#EF4444\"/>\
 </row>\
 </panel>\
 </asutra-desktop>"

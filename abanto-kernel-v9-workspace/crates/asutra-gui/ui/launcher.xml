@@ -1,0 +1,21 @@
+<asutra-desktop>
+  <launcher_menu w="540" h="420" sidebar_pct="28" bg="#232629" body_bg="#1B1E20" alpha="234" border="#31363B" accent="#3DAEE9" fg="#EFF0F1" muted="#BDC3C7">
+    <header user="Abanto" placeholder="Search..." border="#3DAEE9"/>
+    <category id="favorites" label="Favorites"/>
+    <category id="all" label="All Applications"/>
+    <category id="dev" label="Development"/>
+    <category id="graphics" label="Graphics"/>
+    <category id="internet" label="Internet"/>
+    <category id="media" label="Multimedia"/>
+    <category id="office" label="Office"/>
+    <category id="settings" label="Settings"/>
+    <category id="system" label="System"/>
+    <category id="utils" label="Utilities"/>
+    <category id="help" label="Help"/>
+    <footer_tab id="apps" label="Applications"/>
+    <footer_tab id="places" label="Places"/>
+    <power id="sleep" label="Sleep" action="power:sleep"/>
+    <power id="restart" label="Restart" action="power:restart"/>
+    <power id="off" label="Shut Down" action="power:off"/>
+  </launcher_menu>
+</asutra-desktop>

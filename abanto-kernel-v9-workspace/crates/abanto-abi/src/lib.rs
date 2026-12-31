@@ -1025,6 +1025,13 @@ pub const APP_IPC_OP_NAV_URL: u32 = 0x4150_0003;
 pub const ABI_OP_DEVICE_ADDED: u32 = 0x4445_0001;
 pub const ABI_OP_DEVICE_REMOVED: u32 = 0x4445_0002;
 
+/// Unified Power Management syscall, IOCTL, and GUI IPC opcodes.
+pub const SYS_DEV_IOCTL: u32 = 0x5359_4449;
+pub const DEV_IOCTL_POWER: u32 = 0x5057_5201;
+pub const DEV_IOCTL_POWER_PREPARE: u32 = 0x5057_5202;
+pub const ABI_OP_POWER_STATE: u32 = 0x5057_5203;
+pub const GUI_IPC_OP_POWER_EVENT: u32 = 0x4755_0004;
+
 /// Reserved invalid dynamic driver ID (`0` is never assigned by `DriverSlotTable`).
 pub const INVALID_DRIVER_ID: u32 = 0;
 pub const MAX_DRIVER_SLOTS: usize = 64;
@@ -1172,6 +1179,8 @@ pub enum DriverAbiOp {
     BlockWrite = 4,
     InitWithServices = 5,
     Detach = 6,
+    PowerTransition = 7,
+    OnPowerStateChange = 8,
 }
 
 /// Request block passed to standalone `.adm` driver modules (`ET_DYN` ELF64 PIE).
@@ -1235,6 +1244,76 @@ pub enum OsAbiOp {
     SpawnAep = 3,
     ListVfs = 4,
     HotPlugNotify = 5,
+    PollHotPlug = 6,
+    DevIoctl = 7,
+    PowerControl = 8,
+}
+
+/// C-ABI descriptor of an active Ring-3 `.aep` application endpoint registered with `abanto-os.aos`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct OsAppEndpointDesc {
+    pub pid: u16,
+    pub active: u8,
+    pub _pad: u8,
+    pub entry_addr: u64,
+    pub surface: AppSurfaceGrant,
+}
+
+impl OsAppEndpointDesc {
+    pub const fn empty() -> Self {
+        Self {
+            pid: 0,
+            active: 0,
+            _pad: 0,
+            entry_addr: 0,
+            surface: AppSurfaceGrant::empty(),
+        }
+    }
+}
+
+/// C-ABI hot-plug coordinator bridge passed to `abanto-os.aos` (`OsAbiOp::PollHotPlug`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct OsHotPlugBridge {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub hotplug_ring: *const SpscRing<HotPlugEvent, 64>,
+    pub persist_ring: *const SpscRing<IpcMessage, 32>,
+    pub gui_event_ring: *const SpscRing<IpcMessage, 64>,
+    pub driver_entry_addr: u64,
+    pub block_write_addr: u64,
+    pub profile_ptr: *const SavedHardwareProfile,
+    pub cache_ptr: *const NativeCacheHeader,
+    pub telemetry_ptr: *const KernelTelemetryView,
+    pub vfs_ptr: *const VfsDirSnapshot,
+    pub max_iterations: u32,
+    pub events_processed: u32,
+}
+
+impl OsHotPlugBridge {
+    pub const fn empty() -> Self {
+        Self {
+            abi_version: ABANTO_ABI_VERSION,
+            struct_size: core::mem::size_of::<Self>() as u32,
+            hotplug_ring: core::ptr::null(),
+            persist_ring: core::ptr::null(),
+            gui_event_ring: core::ptr::null(),
+            driver_entry_addr: 0,
+            block_write_addr: 0,
+            profile_ptr: core::ptr::null(),
+            cache_ptr: core::ptr::null(),
+            telemetry_ptr: core::ptr::null(),
+            vfs_ptr: core::ptr::null(),
+            max_iterations: 1,
+            events_processed: 0,
+        }
+    }
+
+    #[inline]
+    pub const fn validate_abi(&self) -> i32 {
+        abi_check_version_and_size(self.abi_version, self.struct_size, core::mem::size_of::<Self>())
+    }
 }
 
 /// Request block passed to standalone `abanto-os.aos` (`ET_DYN` ELF64 PIE).
@@ -1631,6 +1710,7 @@ pub enum SubsystemKind {
     Network = 4,
     Audio = 5,
     Display = 6,
+    Power = 7,
 }
 
 /// Log severity levels accepted by `KernelServiceVTable::klog`.
@@ -1713,6 +1793,16 @@ impl BlockDeviceOps {
     pub const fn validate_abi(&self) -> i32 {
         abi_check_version_and_size(self.abi_version, self.struct_size, core::mem::size_of::<Self>())
     }
+
+    #[inline]
+    pub fn set_power_hook(&mut self, hook: PowerStateChangeFn) {
+        self._reserved[0] = hook as usize as u64;
+    }
+
+    #[inline]
+    pub fn invoke_power_state_change(&self, driver_id: u32, action: u32, target_state: u32) -> i32 {
+        invoke_reserved_power_hook(self._reserved[0], self.ctx, driver_id, action, target_state)
+    }
 }
 
 /// Standardized USB Host Controller VTable (`UsbHostOps`: xHCI, EHCI, OHCI/UHCI).
@@ -1742,6 +1832,16 @@ impl UsbHostOps {
     pub const fn validate_abi(&self) -> i32 {
         abi_check_version_and_size(self.abi_version, self.struct_size, core::mem::size_of::<Self>())
     }
+
+    #[inline]
+    pub fn set_power_hook(&mut self, hook: PowerStateChangeFn) {
+        self._reserved[0] = hook as usize as u64;
+    }
+
+    #[inline]
+    pub fn invoke_power_state_change(&self, driver_id: u32, action: u32, target_state: u32) -> i32 {
+        invoke_reserved_power_hook(self._reserved[0], self.ctx, driver_id, action, target_state)
+    }
 }
 
 /// Standardized HID Input VTable (`HidInputOps`: USB HID, PS/2 i8042, I2C Precision Touchpad).
@@ -1768,6 +1868,16 @@ impl HidInputOps {
     #[inline]
     pub const fn validate_abi(&self) -> i32 {
         abi_check_version_and_size(self.abi_version, self.struct_size, core::mem::size_of::<Self>())
+    }
+
+    #[inline]
+    pub fn set_power_hook(&mut self, hook: PowerStateChangeFn) {
+        self._reserved[0] = hook as usize as u64;
+    }
+
+    #[inline]
+    pub fn invoke_power_state_change(&self, driver_id: u32, action: u32, target_state: u32) -> i32 {
+        invoke_reserved_power_hook(self._reserved[0], self.ctx, driver_id, action, target_state)
     }
 }
 
@@ -1799,6 +1909,16 @@ impl NetDeviceOps {
     #[inline]
     pub const fn validate_abi(&self) -> i32 {
         abi_check_version_and_size(self.abi_version, self.struct_size, core::mem::size_of::<Self>())
+    }
+
+    #[inline]
+    pub fn set_power_hook(&mut self, hook: PowerStateChangeFn) {
+        self._reserved[0] = hook as usize as u64;
+    }
+
+    #[inline]
+    pub fn invoke_power_state_change(&self, driver_id: u32, action: u32, target_state: u32) -> i32 {
+        invoke_reserved_power_hook(self._reserved[0], self.ctx, driver_id, action, target_state)
     }
 }
 
@@ -1832,6 +1952,16 @@ impl AudioDeviceOps {
     pub const fn validate_abi(&self) -> i32 {
         abi_check_version_and_size(self.abi_version, self.struct_size, core::mem::size_of::<Self>())
     }
+
+    #[inline]
+    pub fn set_power_hook(&mut self, hook: PowerStateChangeFn) {
+        self._reserved[0] = hook as usize as u64;
+    }
+
+    #[inline]
+    pub fn invoke_power_state_change(&self, driver_id: u32, action: u32, target_state: u32) -> i32 {
+        invoke_reserved_power_hook(self._reserved[0], self.ctx, driver_id, action, target_state)
+    }
 }
 
 /// Standardized Display / GPU VTable (`DisplayDeviceOps`: GOP Framebuffer, VirtIO-GPU, Modesetting).
@@ -1856,6 +1986,246 @@ pub struct DisplayDeviceOps {
 }
 
 impl DisplayDeviceOps {
+    #[inline]
+    pub const fn validate_abi(&self) -> i32 {
+        abi_check_version_and_size(self.abi_version, self.struct_size, core::mem::size_of::<Self>())
+    }
+
+    #[inline]
+    pub fn set_power_hook(&mut self, hook: PowerStateChangeFn) {
+        self._reserved[0] = hook as usize as u64;
+    }
+
+    #[inline]
+    pub fn invoke_power_state_change(&self, driver_id: u32, action: u32, target_state: u32) -> i32 {
+        invoke_reserved_power_hook(self._reserved[0], self.ctx, driver_id, action, target_state)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unified Power Management Contract (`abanto-abi` Core Extension)
+// ---------------------------------------------------------------------------
+
+/// Standardized unified system power transition actions exposed across the ABI.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowerAction {
+    PowerOff = 1,
+    Sleep = 2,
+    Restart = 3,
+}
+
+impl PowerAction {
+    #[inline]
+    pub const fn from_u32(val: u32) -> Option<Self> {
+        match val {
+            1 => Some(Self::PowerOff),
+            2 => Some(Self::Sleep),
+            3 => Some(Self::Restart),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn target_state(self) -> PowerState {
+        match self {
+            Self::PowerOff => PowerState::S5Off,
+            Self::Sleep => PowerState::S3Suspend,
+            Self::Restart => PowerState::Resetting,
+        }
+    }
+}
+
+/// Standardized device/system power state passed to unified driver `on_power_state_change` hooks.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowerState {
+    Active = 0,
+    D3Sleep = 1,
+    S3Suspend = 2,
+    S5Off = 3,
+    Resetting = 4,
+}
+
+impl PowerState {
+    #[inline]
+    pub const fn from_u32(val: u32) -> Option<Self> {
+        match val {
+            0 => Some(Self::Active),
+            1 => Some(Self::D3Sleep),
+            2 => Some(Self::S3Suspend),
+            3 => Some(Self::S5Off),
+            4 => Some(Self::Resetting),
+            _ => None,
+        }
+    }
+}
+
+#[allow(non_snake_case)]
+pub mod PowerActionFlags {
+    pub const POWER_OFF: u32 = 1 << 0;
+    pub const SLEEP: u32 = 1 << 1;
+    pub const RESTART: u32 = 1 << 2;
+    pub const ALL: u32 = POWER_OFF | SLEEP | RESTART;
+}
+
+/// Lifecycle hook invoked on every active driver device class prior to/after a power transition
+/// so caches flush, DMA engines halt cleanly, and suspend/resume state is synchronized.
+pub type PowerStateChangeFn = extern "C" fn(
+    ctx: *mut core::ffi::c_void,
+    driver_id: u32,
+    action: u32,
+    target_state: u32,
+) -> i32;
+
+/// Unified Power VTable hardware transition callback (`PowerOff`, `Sleep`, `Restart`).
+pub type PowerTriggerFn = extern "C" fn(
+    ctx: *mut core::ffi::c_void,
+    action: u32,
+    acpi_rsdp_or_dtb: u64,
+    flags: u32,
+) -> i32;
+
+/// Broadcasts `on_power_state_change` across all dynamically-assigned active `driver_id`s.
+pub type PowerNotifyDriversFn =
+    extern "C" fn(ctx: *mut core::ffi::c_void, action: u32, target_state: u32) -> i32;
+
+#[inline]
+fn invoke_reserved_power_hook(
+    hook_raw: u64,
+    ctx: *mut core::ffi::c_void,
+    driver_id: u32,
+    action: u32,
+    target_state: u32,
+) -> i32 {
+    if hook_raw == 0 {
+        return AbiStatus::Ok as i32;
+    }
+    // SAFETY: Caller installed a valid `PowerStateChangeFn` pointer in VTable `_reserved[0]`.
+    let hook: PowerStateChangeFn = unsafe { core::mem::transmute(hook_raw as usize) };
+    hook(ctx, driver_id, action, target_state)
+}
+
+extern "C" fn nop_power_trigger(
+    _ctx: *mut core::ffi::c_void,
+    _action: u32,
+    _acpi_rsdp_or_dtb: u64,
+    _flags: u32,
+) -> i32 {
+    AbiStatus::UnsupportedOp as i32
+}
+
+extern "C" fn nop_power_notify(
+    _ctx: *mut core::ffi::c_void,
+    _action: u32,
+    _target_state: u32,
+) -> i32 {
+    AbiStatus::Ok as i32
+}
+
+extern "C" fn nop_power_state_change(
+    _ctx: *mut core::ffi::c_void,
+    _driver_id: u32,
+    _action: u32,
+    _target_state: u32,
+) -> i32 {
+    AbiStatus::Ok as i32
+}
+
+/// Standardized Unified Power Management VTable (`PowerDeviceOps`: ACPI S5/S3/Reset, ARM PSCI).
+/// Registered under `SubsystemKind::Power` alongside Storage, USB, HID, Network, Audio, Display.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PowerDeviceOps {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub supported_actions: u32,
+    pub flags: u32,
+    pub acpi_rsdp_phys: u64,
+    pub pm1a_cnt_blk: u64,
+    pub pm1b_cnt_blk: u64,
+    pub reset_reg_addr: u64,
+    pub slp_typ_s5: u16,
+    pub slp_typ_s3: u16,
+    pub slp_typ_valid: u8,
+    pub reset_addr_space: u8,
+    pub reset_value: u8,
+    pub psci_conduit: u8,
+    pub trigger_power: PowerTriggerFn,
+    pub notify_drivers: PowerNotifyDriversFn,
+    pub on_power_state_change: PowerStateChangeFn,
+    pub ctx: *mut core::ffi::c_void,
+    pub _reserved: [u64; 4],
+}
+
+impl PowerDeviceOps {
+    pub const fn empty() -> Self {
+        Self {
+            abi_version: ABANTO_ABI_VERSION,
+            struct_size: core::mem::size_of::<Self>() as u32,
+            supported_actions: PowerActionFlags::ALL,
+            flags: 0,
+            acpi_rsdp_phys: 0,
+            pm1a_cnt_blk: 0,
+            pm1b_cnt_blk: 0,
+            reset_reg_addr: 0,
+            slp_typ_s5: 0,
+            slp_typ_s3: 0,
+            slp_typ_valid: 0,
+            reset_addr_space: 0,
+            reset_value: 0,
+            psci_conduit: 0,
+            trigger_power: nop_power_trigger,
+            notify_drivers: nop_power_notify,
+            on_power_state_change: nop_power_state_change,
+            ctx: core::ptr::null_mut(),
+            _reserved: [0; 4],
+        }
+    }
+
+    #[inline]
+    pub const fn validate_abi(&self) -> i32 {
+        abi_check_version_and_size(self.abi_version, self.struct_size, core::mem::size_of::<Self>())
+    }
+}
+
+/// Capability-gated user-space IOCTL request (`SYS_DEV_IOCTL`) exposing Unified Power Control
+/// to `abanto-os.aos` and `asutra-gui.aui` across the single ABI boundary.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DevIoctlRequest {
+    pub abi_version: u32,
+    pub struct_size: u32,
+    pub ioctl_cmd: u32,
+    pub action: u32,
+    pub driver_id: u32,
+    pub flags: u32,
+    pub result: i32,
+    pub target_state: u32,
+    pub acpi_rsdp_or_dtb: u64,
+    pub arg1: u64,
+    pub token: CapabilityToken,
+    pub _reserved: [u64; 2],
+}
+
+impl DevIoctlRequest {
+    pub const fn empty() -> Self {
+        Self {
+            abi_version: ABANTO_ABI_VERSION,
+            struct_size: core::mem::size_of::<Self>() as u32,
+            ioctl_cmd: DEV_IOCTL_POWER,
+            action: 0,
+            driver_id: 0,
+            flags: 0,
+            result: 0,
+            target_state: 0,
+            acpi_rsdp_or_dtb: 0,
+            arg1: 0,
+            token: CapabilityToken::empty(),
+            _reserved: [0; 2],
+        }
+    }
+
     #[inline]
     pub const fn validate_abi(&self) -> i32 {
         abi_check_version_and_size(self.abi_version, self.struct_size, core::mem::size_of::<Self>())
@@ -2446,6 +2816,94 @@ pub mod driver_base {
             })
         }
 
+        pub fn sync_external(
+            &self,
+            handle: DriverHandle,
+            class_code: u8,
+            subclass: u8,
+            prog_if: u8,
+            port_or_bus_id: u16,
+            mod_entry: u64,
+            detach_entry: u64,
+            token: CapabilityToken,
+        ) -> Result<(), AbiStatus> {
+            if !handle.is_valid() {
+                return Err(AbiStatus::NotFound);
+            }
+            let idx = handle.slot_index() as usize;
+            if idx >= N {
+                return Err(AbiStatus::NotFound);
+            }
+            let slot = &self.slots[idx];
+            loop {
+                let occ = slot.occupied.load(Ordering::Acquire);
+                if occ == 2 {
+                    core::hint::spin_loop();
+                    continue;
+                }
+                if slot
+                    .occupied
+                    .compare_exchange(occ, 2, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    let cur_gen = slot.generation.load(Ordering::Acquire);
+                    if handle.generation() < cur_gen {
+                        slot.occupied.store(occ, Ordering::Release);
+                        return Err(AbiStatus::StaleHandle);
+                    }
+                    slot.generation.store(handle.generation(), Ordering::Release);
+                    // SAFETY: Exclusive slot ownership guaranteed while `occupied == 2`.
+                    unsafe {
+                        *slot.meta.get() = DriverSlotMeta {
+                            class_code,
+                            subclass,
+                            prog_if,
+                            port_or_bus_id,
+                            mod_entry,
+                            detach_entry,
+                            token,
+                        };
+                    }
+                    slot.occupied.store(1, Ordering::Release);
+                    return Ok(());
+                }
+            }
+        }
+
+        pub fn find_by_port(&self, port_or_bus_id: u16) -> Option<DriverHandle> {
+            let mut i = 0usize;
+            while i < N {
+                let slot = &self.slots[i];
+                if slot.occupied.load(Ordering::Acquire) == 1 {
+                    let g = slot.generation.load(Ordering::Acquire);
+                    // SAFETY: Slot active; verified again below against torn reads.
+                    let meta = unsafe { *slot.meta.get() };
+                    if slot.occupied.load(Ordering::Acquire) == 1
+                        && slot.generation.load(Ordering::Acquire) == g
+                        && meta.port_or_bus_id == port_or_bus_id
+                    {
+                        return DriverHandle::encode(g, i as u16);
+                    }
+                }
+                i += 1;
+            }
+            None
+        }
+
+        pub fn resolve_slot_handle(&self, slot_idx: u16) -> Option<DriverHandle> {
+            let idx = slot_idx as usize;
+            if idx >= N {
+                return None;
+            }
+            let slot = &self.slots[idx];
+            if slot.occupied.load(Ordering::Acquire) == 1 {
+                let g = slot.generation.load(Ordering::Acquire);
+                DriverHandle::encode(g, slot_idx)
+            } else {
+                None
+            }
+        }
+
         pub fn active_count(&self) -> u32 {
             let mut cnt = 0u32;
             let mut i = 0usize;
@@ -2701,8 +3159,29 @@ const _: () = {
     assert!(offset_of!(DisplayDeviceOps, ctx) == 64);
     assert!(offset_of!(DisplayDeviceOps, _reserved) == 72);
 
+    assert!(size_of::<PowerDeviceOps>() == 120 && align_of::<PowerDeviceOps>() == 8);
+    assert!(offset_of!(PowerDeviceOps, acpi_rsdp_phys) == 16);
+    assert!(offset_of!(PowerDeviceOps, pm1a_cnt_blk) == 24);
+    assert!(offset_of!(PowerDeviceOps, pm1b_cnt_blk) == 32);
+    assert!(offset_of!(PowerDeviceOps, reset_reg_addr) == 40);
+    assert!(offset_of!(PowerDeviceOps, slp_typ_s5) == 48);
+    assert!(offset_of!(PowerDeviceOps, trigger_power) == 56);
+    assert!(offset_of!(PowerDeviceOps, notify_drivers) == 64);
+    assert!(offset_of!(PowerDeviceOps, on_power_state_change) == 72);
+    assert!(offset_of!(PowerDeviceOps, ctx) == 80);
+    assert!(offset_of!(PowerDeviceOps, _reserved) == 88);
+
+    assert!(size_of::<DevIoctlRequest>() == 104 && align_of::<DevIoctlRequest>() == 8);
+    assert!(offset_of!(DevIoctlRequest, ioctl_cmd) == 8);
+    assert!(offset_of!(DevIoctlRequest, action) == 12);
+    assert!(offset_of!(DevIoctlRequest, acpi_rsdp_or_dtb) == 32);
+    assert!(offset_of!(DevIoctlRequest, token) == 48);
+    assert!(offset_of!(DevIoctlRequest, _reserved) == 88);
+
     assert!(size_of::<DriverHandle>() == 4 && align_of::<DriverHandle>() == 4);
     assert!(size_of::<driver_base::DriverSlotInfo>() == 72 && align_of::<driver_base::DriverSlotInfo>() == 8);
+    assert!(size_of::<OsAppEndpointDesc>() == 96 && align_of::<OsAppEndpointDesc>() == 8);
+    assert!(size_of::<OsHotPlugBridge>() == 88 && align_of::<OsHotPlugBridge>() == 8);
 };
 
 

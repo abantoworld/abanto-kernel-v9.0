@@ -170,6 +170,28 @@ pub fn atomic_commit_system_files(
     vol.superblock.commit_generation as u32
 }
 
+/// Flushes pending AFS24 metadata barriers and updates superblock CRC32 prior to Power Off / Sleep / Restart.
+pub fn flush_journal_for_power(action: u32) -> u32 {
+    // SAFETY: Single filesystem service writer preparing persistent barrier before power transition.
+    let vol = unsafe { &mut *VOLUME.0.get() };
+    vol.superblock.commit_generation = vol.superblock.commit_generation.wrapping_add(1);
+    vol.entries[2] = Afs24Entry {
+        name_hash: 0x4146_5332_3450_5752, // "AFS24PWR"
+        slot_index: ACTIVE_SLOT as u32,
+        size_bytes: action,
+        crc32: vol.superblock.profile_crc32,
+        flags: 0x02,
+    };
+    let sb_bytes_len = core::mem::size_of::<Afs24Superblock>() - 4;
+    // SAFETY: Reads initialized superblock header excluding trailing CRC.
+    let sb_bytes = unsafe {
+        core::slice::from_raw_parts((&vol.superblock as *const Afs24Superblock).cast::<u8>(), sb_bytes_len)
+    };
+    vol.superblock.sb_crc32 = ieee_crc32(sb_bytes);
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    vol.superblock.commit_generation as u32
+}
+
 pub fn load_verified_profile() -> Option<SavedHardwareProfile> {
     // SAFETY: Reads active committed slot.
     let vol = unsafe { &*VOLUME.0.get() };

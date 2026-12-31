@@ -7,12 +7,13 @@
 pub const TOPBAR_H: i32 = 30;
 pub const DOCK_H: i32 = 52;
 pub const WIN11_TASKBAR_H: i32 = 34;
+pub const BREEZE_PANEL_H: i32 = 44;
 pub const TITLE_H: i32 = 26;
 pub const MIN_WIN_W: i32 = 260;
 pub const MIN_WIN_H: i32 = 160;
 pub const MAX_DOCK_ITEMS: usize = 10;
 pub const WIN11_PINNED_COUNT: usize = 8;
-pub const CORNER_RADIUS_DEFAULT: u8 = 8;
+pub const CORNER_RADIUS_DEFAULT: u8 = 6;
 pub const WORKSPACE_COUNT: usize = 4;
 
 #[derive(Copy, Clone, Eq, PartialEq)]
@@ -153,6 +154,7 @@ pub enum ShellParadigm {
     MacOsDock = 0,
     Windows11Bar = 1,
     HyprlandTile = 2,
+    BreezePlasma = 3,
 }
 
 impl ShellParadigm {
@@ -162,6 +164,7 @@ impl ShellParadigm {
             ShellParadigm::MacOsDock => b"MACOS",
             ShellParadigm::Windows11Bar => b"WIN11",
             ShellParadigm::HyprlandTile => b"HYPRLAND",
+            ShellParadigm::BreezePlasma => b"PLASMA",
         }
     }
 
@@ -173,6 +176,8 @@ impl ShellParadigm {
             Some(ShellParadigm::Windows11Bar)
         } else if act == b"shell:hyprland" {
             Some(ShellParadigm::HyprlandTile)
+        } else if act == b"shell:breeze" {
+            Some(ShellParadigm::BreezePlasma)
         } else {
             None
         }
@@ -181,9 +186,10 @@ impl ShellParadigm {
     #[inline]
     pub fn cycle(self) -> Self {
         match self {
+            ShellParadigm::BreezePlasma => ShellParadigm::MacOsDock,
             ShellParadigm::MacOsDock => ShellParadigm::Windows11Bar,
             ShellParadigm::Windows11Bar => ShellParadigm::HyprlandTile,
-            ShellParadigm::HyprlandTile => ShellParadigm::MacOsDock,
+            ShellParadigm::HyprlandTile => ShellParadigm::BreezePlasma,
         }
     }
 
@@ -203,6 +209,11 @@ impl ShellParadigm {
     }
 
     #[inline]
+    pub fn has_breeze_panel(self) -> bool {
+        matches!(self, ShellParadigm::BreezePlasma)
+    }
+
+    #[inline]
     pub fn top_inset(self) -> i32 {
         if self.has_topbar() { TOPBAR_H } else { 0 }
     }
@@ -213,6 +224,7 @@ impl ShellParadigm {
             ShellParadigm::MacOsDock => DOCK_H,
             ShellParadigm::Windows11Bar => WIN11_TASKBAR_H,
             ShellParadigm::HyprlandTile => 0,
+            ShellParadigm::BreezePlasma => BREEZE_PANEL_H,
         }
     }
 }
@@ -271,13 +283,28 @@ pub fn topbar_palette_rect() -> Rect {
 }
 
 #[inline]
+pub fn topbar_sleep_rect(screen_w: i32) -> Rect {
+    Rect { x: (screen_w - 294).max(422), y: 4, w: 40, h: TOPBAR_H - 8 }
+}
+
+#[inline]
+pub fn topbar_restart_rect(screen_w: i32) -> Rect {
+    Rect { x: (screen_w - 250).max(466), y: 4, w: 40, h: TOPBAR_H - 8 }
+}
+
+#[inline]
+pub fn topbar_poweroff_rect(screen_w: i32) -> Rect {
+    Rect { x: (screen_w - 206).max(510), y: 4, w: 40, h: TOPBAR_H - 8 }
+}
+
+#[inline]
 pub fn topbar_theme_rect(screen_w: i32) -> Rect {
-    Rect { x: (screen_w - 162).max(428), y: 4, w: 72, h: TOPBAR_H - 8 }
+    Rect { x: (screen_w - 162).max(554), y: 4, w: 72, h: TOPBAR_H - 8 }
 }
 
 #[inline]
 pub fn topbar_trash_rect(screen_w: i32) -> Rect {
-    Rect { x: (screen_w - 82).max(504), y: 4, w: 72, h: TOPBAR_H - 8 }
+    Rect { x: (screen_w - 82).max(630), y: 4, w: 72, h: TOPBAR_H - 8 }
 }
 
 #[inline]
@@ -301,6 +328,49 @@ pub fn win11_shell_switch_rect(screen_h: i32) -> Rect {
 pub fn win11_ws_rect(screen_w: i32, screen_h: i32, ws: usize) -> Rect {
     let base = (screen_w - 120).max(460);
     Rect { x: base + (ws as i32) * 26, y: screen_h - WIN11_TASKBAR_H + 5, w: 22, h: 24 }
+}
+
+#[inline]
+pub fn breeze_panel_rect(screen_w: i32, screen_h: i32, panel_h: i32) -> Rect {
+    let h = if panel_h > 0 { panel_h } else { BREEZE_PANEL_H };
+    Rect { x: 0, y: screen_h - h, w: screen_w, h }
+}
+
+#[inline]
+pub fn breeze_launcher_btn_rect(screen_h: i32, panel_h: i32) -> Rect {
+    let h = if panel_h > 0 { panel_h } else { BREEZE_PANEL_H };
+    Rect { x: 6, y: screen_h - h + 4, w: 42, h: h - 8 }
+}
+
+#[inline]
+pub fn breeze_task_rect(screen_w: i32, screen_h: i32, panel_h: i32, idx: usize, count: usize) -> Rect {
+    let h = if panel_h > 0 { panel_h } else { BREEZE_PANEL_H };
+    let start_x = 56;
+    let right_reserved = 224;
+    let avail = (screen_w - start_x - right_reserved).max(160);
+    let n = count.max(1) as i32;
+    let step = (avail / n).clamp(64, 118);
+    let w = (step - 4).max(58);
+    Rect { x: start_x + (idx as i32) * step, y: screen_h - h + 4, w, h: h - 8 }
+}
+
+#[inline]
+pub fn breeze_ws_rect(screen_w: i32, screen_h: i32, panel_h: i32) -> Rect {
+    let h = if panel_h > 0 { panel_h } else { BREEZE_PANEL_H };
+    Rect { x: (screen_w - 216).max(400), y: screen_h - h + 8, w: 30, h: h - 16 }
+}
+
+#[inline]
+pub fn breeze_tray_rect(screen_w: i32, screen_h: i32, panel_h: i32, idx: usize) -> Rect {
+    let h = if panel_h > 0 { panel_h } else { BREEZE_PANEL_H };
+    let base = (screen_w - 180).max(436);
+    Rect { x: base + (idx as i32) * 24, y: screen_h - h + 8, w: 22, h: h - 16 }
+}
+
+#[inline]
+pub fn breeze_clock_rect(screen_w: i32, screen_h: i32, panel_h: i32) -> Rect {
+    let h = if panel_h > 0 { panel_h } else { BREEZE_PANEL_H };
+    Rect { x: (screen_w - 82).max(534), y: screen_h - h + 4, w: 76, h: h - 8 }
 }
 
 #[inline]

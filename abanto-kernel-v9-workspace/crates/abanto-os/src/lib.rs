@@ -4,17 +4,80 @@
 
 //! ABANTO OS v9.0 (abanto-os.aos) — Independent Core 02.
 //! Ring-3 OS services: ABANTO-AFS24 journaled extent filesystem (with real block
-//! write-back across driver capability), zero-heap Network Stack, and SMP Process Manager.
+//! write-back across driver capability), zero-heap Network Stack, SMP Process Manager,
+//! and active hot-plug / `DriverSlotTable` runtime coordinator.
 
 pub mod afs24;
 pub mod net;
 pub mod proc_mgr;
 
 use abanto_abi::{
-    AbiStatus, BlockWriteFn, CapabilityToken, OsAbiOp, OsAbiRequest, SavedHardwareProfile,
-    VfsDirSnapshot,
+    AbiStatus, BlockWriteFn, CapabilityToken, DevIoctlRequest, DeviceEvent, OsAbiOp, OsAbiRequest,
+    OsAppEndpointDesc, OsHotPlugBridge, SavedHardwareProfile, VfsDirSnapshot, DEV_IOCTL_POWER,
 };
 use core::panic::PanicInfo;
+
+#[no_mangle]
+pub extern "C" fn abanto_os_bind_hotplug_bridge(bridge_ptr: *const OsHotPlugBridge) -> i32 {
+    if bridge_ptr.is_null() {
+        return AbiStatus::NullPointer as i32;
+    }
+    // SAFETY: Caller supplies a valid `OsHotPlugBridge` across C ABI.
+    proc_mgr::bind_hotplug_bridge(unsafe { &*bridge_ptr })
+}
+
+#[no_mangle]
+pub extern "C" fn abanto_os_register_app_endpoint(desc_ptr: *const OsAppEndpointDesc) -> i32 {
+    if desc_ptr.is_null() {
+        return AbiStatus::NullPointer as i32;
+    }
+    // SAFETY: Caller supplies a valid `OsAppEndpointDesc` across C ABI.
+    proc_mgr::register_app_endpoint(unsafe { &*desc_ptr })
+}
+
+#[no_mangle]
+pub extern "C" fn abanto_os_hotplug_poll_once(bridge_ptr: *mut OsHotPlugBridge) -> i32 {
+    if bridge_ptr.is_null() {
+        return proc_mgr::drain_bound_bridge_once() as i32;
+    }
+    // SAFETY: Caller supplies a valid mutable `OsHotPlugBridge` across C ABI.
+    let bridge = unsafe { &mut *bridge_ptr };
+    let rc = bridge.validate_abi();
+    if rc != AbiStatus::Ok as i32 {
+        return rc;
+    }
+    proc_mgr::sync_bound_bridge_if_needed(bridge);
+    bridge.max_iterations = 1;
+    proc_mgr::drain_hotplug_and_persist_rings(bridge) as i32
+}
+
+#[no_mangle]
+pub extern "C" fn abanto_os_sys_dev_ioctl(req_ptr: *mut DevIoctlRequest) -> i32 {
+    if req_ptr.is_null() {
+        return AbiStatus::NullPointer as i32;
+    }
+    // SAFETY: Caller passes a valid mutable `DevIoctlRequest` across C ABI.
+    proc_mgr::sys_dev_ioctl(unsafe { &mut *req_ptr })
+}
+
+#[no_mangle]
+pub extern "C" fn abanto_os_hotplug_service_loop(
+    bridge_ptr: *mut OsHotPlugBridge,
+    max_iters: u32,
+) -> i32 {
+    if bridge_ptr.is_null() {
+        return AbiStatus::NullPointer as i32;
+    }
+    // SAFETY: Caller supplies a valid mutable `OsHotPlugBridge` across C ABI.
+    let bridge = unsafe { &mut *bridge_ptr };
+    let rc = bridge.validate_abi();
+    if rc != AbiStatus::Ok as i32 {
+        return rc;
+    }
+    proc_mgr::sync_bound_bridge_if_needed(bridge);
+    bridge.max_iterations = max_iters.max(1);
+    proc_mgr::drain_hotplug_and_persist_rings(bridge) as i32
+}
 
 #[no_mangle]
 #[link_section = ".text.entry"]
@@ -98,6 +161,11 @@ pub extern "C" fn abanto_os_abi_entry(req_ptr: *mut OsAbiRequest) -> i32 {
         return 0;
     }
     if req.op == OsAbiOp::HotPlugNotify as u32 {
+        if req.active_procs == u32::MAX && req.block_write_addr != 0 {
+            let rc = abanto_os_register_app_endpoint(req.block_write_addr as usize as *const OsAppEndpointDesc);
+            req.result = rc;
+            return rc;
+        }
         let driver_id = req.afs24_generation;
         let attached = ((req.active_procs >> 8) & 0xFF) as u8;
         let class_code = (req.active_procs & 0xFF) as u8;
@@ -106,7 +174,69 @@ pub extern "C" fn abanto_os_abi_entry(req_ptr: *mut OsAbiRequest) -> i32 {
         } else {
             proc_mgr::detach_hotplug_driver(driver_id)
         };
+        if rc == AbiStatus::Ok as i32 {
+            let ev = if attached != 0 {
+                DeviceEvent::Added { driver_id, class_code }
+            } else {
+                DeviceEvent::Removed { driver_id }
+            };
+            proc_mgr::broadcast_hotplug_to_gui_and_apps(
+                ev,
+                req.storage_cap,
+                driver_id,
+                req.block_write_addr != 0,
+            );
+        }
         req.active_procs = proc_mgr::active_driver_count();
+        req.result = rc;
+        return rc;
+    }
+    if req.op == OsAbiOp::PollHotPlug as u32 {
+        if req.block_write_addr != 0 {
+            let bridge_ptr = req.block_write_addr as usize as *mut OsHotPlugBridge;
+            // SAFETY: Caller passes valid `OsHotPlugBridge` pointer in `block_write_addr`.
+            let bridge = unsafe { &mut *bridge_ptr };
+            let iters = bridge.max_iterations.max(req.afs24_generation).max(1);
+            let rc = if iters > 1 {
+                abanto_os_hotplug_service_loop(bridge_ptr, iters)
+            } else {
+                abanto_os_hotplug_poll_once(bridge_ptr)
+            };
+            if rc < 0 {
+                req.result = rc;
+                return rc;
+            }
+            req.afs24_generation = rc as u32;
+        } else {
+            let rc = abanto_os_hotplug_poll_once(core::ptr::null_mut());
+            req.afs24_generation = rc.max(0) as u32;
+        }
+        req.active_procs = proc_mgr::active_driver_count();
+        req.result = AbiStatus::Ok as i32;
+        return AbiStatus::Ok as i32;
+    }
+    if req.op == OsAbiOp::DevIoctl as u32 {
+        if req.block_write_addr == 0 {
+            req.result = AbiStatus::NullPointer as i32;
+            return req.result;
+        }
+        let ioctl_ptr = req.block_write_addr as usize as *mut DevIoctlRequest;
+        let rc = abanto_os_sys_dev_ioctl(ioctl_ptr);
+        // SAFETY: Validated non-null `DevIoctlRequest` pointer supplied in `block_write_addr`.
+        let ioctl = unsafe { &*ioctl_ptr };
+        req.afs24_generation = ioctl.target_state;
+        req.result = rc;
+        return rc;
+    }
+    if req.op == OsAbiOp::PowerControl as u32 {
+        let mut ioctl = DevIoctlRequest::empty();
+        ioctl.ioctl_cmd = DEV_IOCTL_POWER;
+        ioctl.action = req.afs24_generation;
+        ioctl.flags = req.active_procs;
+        ioctl.acpi_rsdp_or_dtb = req.block_write_addr;
+        ioctl.token = req.storage_cap;
+        let rc = proc_mgr::sys_dev_ioctl(&mut ioctl);
+        req.afs24_generation = ioctl.target_state;
         req.result = rc;
         return rc;
     }

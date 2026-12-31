@@ -60,7 +60,7 @@ pub fn reset_hotplug_state() {
     st.shift_down = false;
     st.extended_e0 = false;
     st.mouse_idx = 0;
-    st.mouse_pkt = [0; 4];
+    st.mouse_pkt = [0; 3];
 }
 
 pub fn decode_boot_keyboard(report: &[u8; 8]) -> HidInputEvent {
@@ -359,3 +359,18 @@ pub fn poll_into_ring(
     }
     pushed
 }
+
+#[no_mangle]
+pub extern "C" fn usb_hid_on_power_state_change(
+    _ctx: *mut core::ffi::c_void,
+    _driver_id: u32,
+    _action: u32,
+    target_state: u32,
+) -> i32 {
+    if target_state != abanto_abi::PowerState::Active as u32 {
+        reset_hotplug_state();
+    }
+    core::sync::atomic::fence(Ordering::SeqCst);
+    0
+}
+

@@ -33,6 +33,7 @@ pub static AEP8_FIREFOX_HEADER: Aep8Header = Aep8Header {
 struct FfDriverSlot {
     driver_id: u32,
     last_detached_id: u32,
+    next_gen: u16,
     class_code: u8,
     active: u8,
 }
@@ -42,6 +43,7 @@ impl FfDriverSlot {
         Self {
             driver_id: INVALID_DRIVER_ID,
             last_detached_id: INVALID_DRIVER_ID,
+            next_gen: 1,
             class_code: 0,
             active: 0,
         }
@@ -277,22 +279,35 @@ pub extern "C" fn abanto_app_firefox_entry(req_ptr: *mut AppAbiRequest) -> i32 {
             return req.result;
         }
         if attached {
+            if handle.generation() < st.drivers[idx].next_gen {
+                req.result = AbiStatus::StaleHandle as i32;
+                return req.result;
+            }
             if st.drivers[idx].active == 0 {
                 st.live_count = st.live_count.saturating_add(1);
             }
             st.drivers[idx].driver_id = driver_id;
+            st.drivers[idx].next_gen = handle.generation();
             st.drivers[idx].class_code = class_code;
             st.drivers[idx].active = 1;
         } else {
             let slot = &mut st.drivers[idx];
             if slot.active != 0 && slot.driver_id == driver_id {
                 slot.last_detached_id = driver_id;
+                slot.next_gen = if handle.generation() == u16::MAX {
+                    1
+                } else {
+                    handle.generation() + 1
+                };
                 slot.driver_id = INVALID_DRIVER_ID;
                 slot.class_code = 0;
                 slot.active = 0;
                 st.live_count = st.live_count.saturating_sub(1);
             } else {
-                req.result = if slot.last_detached_id == driver_id || slot.active != 0 {
+                req.result = if slot.last_detached_id == driver_id
+                    || handle.generation() < slot.next_gen
+                    || slot.active != 0
+                {
                     AbiStatus::StaleHandle as i32
                 } else {
                     AbiStatus::NotFound as i32

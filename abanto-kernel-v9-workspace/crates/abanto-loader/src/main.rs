@@ -12,14 +12,15 @@ mod synth;
 use abanto_abi::{
     driver_base::{DriverSlotInfo, DriverSlotTable},
     ieee_crc32, AbiStatus, Akb9FatHeader, Akb9IrHeader, AppAbiOp, AppAbiRequest, AppSurfaceGrant,
-    AudioDeviceOps, BlockDeviceOps, BootHandoff, CapPerm, CapabilityToken, DeviceClass,
-    DeviceEvent, DisplayDeviceOps, DriverAbiOp, DriverAbiRequest, DriverHandle, FbInfo,
-    GuiAbiHandshake, GuiSurfaceGrant, HidInputOps, HotPlugEvent, HotPlugKind, IpcMessage,
+    AudioDeviceOps, BlockDeviceOps, BootHandoff, CapPerm, CapabilityToken, DevIoctlRequest,
+    DeviceClass, DeviceEvent, DisplayDeviceOps, DriverAbiOp, DriverAbiRequest, DriverHandle,
+    FbInfo, GuiAbiHandshake, GuiSurfaceGrant, HidInputOps, HotPlugEvent, HotPlugKind, IpcMessage,
     IrqHandlerFn, IsaKind, KernelServiceVTable, KernelTelemetryView, MemRegion, NativeCacheHeader,
-    NetDeviceOps, OsAbiOp, OsAbiRequest, PciClass, SavedHardwareProfile, SpscRing, SubsystemKind,
-    TelemetryNodeSummary, UsbHostOps, VfsDirKind, VfsDirSnapshot, ABANTO_ABI_VERSION,
-    ABI_OP_ATTACH_APP_SURFACE, ADM9_MAGIC, AEP9_MAGIC, AOS9_MAGIC, APP_IPC_OP_VFS_SYNC, AUI9_MAGIC,
-    CACHE_STATUS_HIT, CACHE_STATUS_READY, GUI_ABI_VERSION, HID_OP_HOTPLUG, HID_OP_KEY,
+    NetDeviceOps, OsAbiOp, OsAbiRequest, PciClass, PowerAction, PowerDeviceOps, SavedHardwareProfile,
+    SpscRing, SubsystemKind, TelemetryNodeSummary, UsbHostOps, VfsDirKind, VfsDirSnapshot,
+    ABANTO_ABI_VERSION, ABI_OP_ATTACH_APP_SURFACE, ABI_OP_POWER_STATE, ADM9_MAGIC, AEP9_MAGIC,
+    AOS9_MAGIC, APP_IPC_OP_VFS_SYNC, AUI9_MAGIC, CACHE_STATUS_HIT, CACHE_STATUS_READY,
+    DEV_IOCTL_POWER, GUI_ABI_VERSION, GUI_IPC_OP_POWER_EVENT, HID_OP_HOTPLUG, HID_OP_KEY,
     HID_OP_SCROLL, INVALID_DRIVER_ID, MAX_DRIVER_SLOTS, MAX_HARDWARE_NODES, MAX_TELEMETRY_NODES,
 };
 use core::cell::UnsafeCell;
@@ -649,6 +650,7 @@ static SUBSYS_HID_OPS: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut())
 static SUBSYS_NET_OPS: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static SUBSYS_AUDIO_OPS: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static SUBSYS_DISPLAY_OPS: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+static SUBSYS_POWER_OPS: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 
 #[cfg(target_arch = "x86_64")]
 type SysvBlockWriteSectorsFn = extern "sysv64" fn(*mut c_void, u64, u32, *const u8, usize) -> i32;
@@ -852,7 +854,76 @@ fn ksvc_register_subsystem_impl(kind: SubsystemKind, ops_ptr: *const c_void, ops
             SUBSYS_DISPLAY_OPS.store(ops_ptr.cast_mut(), Ordering::Release);
             AbiStatus::Ok as i32
         }
+        SubsystemKind::Power => {
+            if (ops_size as usize) < core::mem::size_of::<PowerDeviceOps>() {
+                return AbiStatus::StructSizeMismatch as i32;
+            }
+            let rc = unsafe { (&*ops_ptr.cast::<PowerDeviceOps>()).validate_abi() };
+            if rc != AbiStatus::Ok as i32 {
+                return rc;
+            }
+            SUBSYS_POWER_OPS.store(ops_ptr.cast_mut(), Ordering::Release);
+            AbiStatus::Ok as i32
+        }
     }
+}
+
+fn dispatch_power_ioctl(os_entry_addr: u64, req: &mut DevIoctlRequest) -> i32 {
+    let abi_rc = req.validate_abi();
+    if abi_rc != AbiStatus::Ok as i32 {
+        req.result = abi_rc;
+        return abi_rc;
+    }
+    let Some(action) = PowerAction::from_u32(req.action) else {
+        req.result = AbiStatus::UnsupportedOp as i32;
+        return req.result;
+    };
+    let target_state = action.target_state() as u32;
+    req.target_state = target_state;
+
+    if os_entry_addr != 0 {
+        let mut os_req = OsAbiRequest {
+            abi_version: GUI_ABI_VERSION,
+            op: OsAbiOp::DevIoctl as u32,
+            smp_cpu_count: 1,
+            _pad: [0; 3],
+            result: 0,
+            afs24_generation: req.action,
+            active_procs: req.flags,
+            storage_cap: req.token,
+            profile_ptr: core::ptr::null(),
+            cache_ptr: core::ptr::null(),
+            block_write_addr: (req as *mut DevIoctlRequest as usize) as u64,
+            struct_size: core::mem::size_of::<OsAbiRequest>() as u32,
+            _reserved: 0,
+        };
+        let os_fn: ModOsEntryFn = unsafe { core::mem::transmute(os_entry_addr) };
+        let rc = os_fn(&mut os_req);
+        req.result = rc;
+        return rc;
+    }
+
+    let pwr_ptr = SUBSYS_POWER_OPS.load(Ordering::Acquire);
+    if !pwr_ptr.is_null() {
+        // SAFETY: Validated `PowerDeviceOps` registered via `SubsystemKind::Power`.
+        let pwr = unsafe { &*pwr_ptr.cast::<PowerDeviceOps>() };
+        let _ = (pwr.notify_drivers)(pwr.ctx, req.action, target_state);
+        let rc = (pwr.trigger_power)(pwr.ctx, req.action, req.acpi_rsdp_or_dtb, req.flags);
+        req.result = rc;
+        return rc;
+    }
+    req.result = AbiStatus::UnsupportedOp as i32;
+    req.result
+}
+
+#[no_mangle]
+pub extern "C" fn abanto_loader_sys_dev_ioctl(req_ptr: *mut DevIoctlRequest) -> i32 {
+    if req_ptr.is_null() {
+        return AbiStatus::NullPointer as i32;
+    }
+    let sctx = unsafe { &*SYNTH_CTX.0.get() };
+    // SAFETY: Caller passes valid mutable `DevIoctlRequest` across C ABI.
+    dispatch_power_ioctl(sctx.os_entry_addr, unsafe { &mut *req_ptr })
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -2162,7 +2233,21 @@ fn op_hotplug_daemon_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
     total_events = total_events.saturating_add(ps2_fwd).saturating_add(i2c_fwd);
 
     while let Some(app_msg) = APP_TX_RING.pop() {
-        if app_msg.opcode == APP_IPC_OP_VFS_SYNC && ctx.os_entry_addr != 0 {
+        if app_msg.opcode == GUI_IPC_OP_POWER_EVENT || app_msg.opcode == ABI_OP_POWER_STATE {
+            let mut pwr_ioctl = DevIoctlRequest::empty();
+            pwr_ioctl.ioctl_cmd = DEV_IOCTL_POWER;
+            pwr_ioctl.action = (app_msg.arg0 & 0xFFFF_FFFF) as u32;
+            pwr_ioctl.acpi_rsdp_or_dtb = if app_msg.arg1 != 0 {
+                app_msg.arg1
+            } else if ctx.handoff.rsdp_phys != 0 {
+                ctx.handoff.rsdp_phys
+            } else {
+                ctx.handoff.dtb_phys
+            };
+            pwr_ioctl.flags = app_msg.payload_crc;
+            pwr_ioctl.token = app_msg.token;
+            let _ = dispatch_power_ioctl(ctx.os_entry_addr, &mut pwr_ioctl);
+        } else if app_msg.opcode == APP_IPC_OP_VFS_SYNC && ctx.os_entry_addr != 0 {
             let mut vfs_req = OsAbiRequest {
                 abi_version: GUI_ABI_VERSION,
                 op: OsAbiOp::ListVfs as u32,

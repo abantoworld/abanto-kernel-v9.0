@@ -17,7 +17,7 @@ pub const PALETTE_H: i32 = 216;
 pub const PALETTE_MAX_QUERY: usize = 24;
 pub const PALETTE_VISIBLE_ROWS: usize = 6;
 pub const PALETTE_ROW_H: i32 = 22;
-pub const COMMAND_COUNT: usize = 14;
+pub const COMMAND_COUNT: usize = 19;
 
 #[derive(Copy, Clone, Eq, PartialEq)]
 #[repr(u8)]
@@ -215,8 +215,13 @@ pub enum CommandAction {
     ThemeLight,
     ThemeNeon,
     ThemeEmerald,
+    ThemeBreezeDark,
     ShellMacOs,
     ShellHyprland,
+    ShellBreezePlasma,
+    PowerSleep,
+    PowerRestart,
+    PowerOff,
 }
 
 #[derive(Copy, Clone)]
@@ -229,20 +234,25 @@ pub struct PaletteItem {
 }
 
 pub const PALETTE_ITEMS: [PaletteItem; COMMAND_COUNT] = [
-    PaletteItem { action: CommandAction::LaunchTelemetry, label: b"AK v9.0 Telemetry", category: b"APP", keywords: b"telemetry kernel hardware ahwp9", accent: 0xFF0E_A5E9 },
+    PaletteItem { action: CommandAction::LaunchTelemetry, label: b"AK v9.0 Telemetry", category: b"APP", keywords: b"telemetry kernel hardware ahwp9", accent: 0xFF3D_AEE9 },
     PaletteItem { action: CommandAction::LaunchTerminal, label: b"terminal.aep", category: b"APP", keywords: b"terminal term shell cli console", accent: 0xFF10_B981 },
     PaletteItem { action: CommandAction::LaunchFirefox, label: b"firefox.aep", category: b"APP", keywords: b"firefox ff browser web aep8", accent: 0xFFFB_923C },
-    PaletteItem { action: CommandAction::LaunchExplorer, label: b"filemanager.aep", category: b"APP", keywords: b"filemanager explorer files afs24 abanto", accent: 0xFF60_A5FA },
+    PaletteItem { action: CommandAction::LaunchExplorer, label: b"filemanager.aep", category: b"APP", keywords: b"filemanager explorer files afs24 abanto", accent: 0xFF3D_AEE9 },
     PaletteItem { action: CommandAction::LaunchSettings, label: b"XML Personalize", category: b"APP", keywords: b"settings personalize xml theme", accent: 0xFF2D_D4BF },
     PaletteItem { action: CommandAction::LaunchRecycleBin, label: b"Recycle Bin (30d)", category: b"APP", keywords: b"trash recycle bin 30 day delete", accent: 0xFFA7_8BFA },
-    PaletteItem { action: CommandAction::ToggleOverview, label: b"3D Overview", category: b"WM", keywords: b"3d overview workspaces activities", accent: 0xFF38_BDF8 },
+    PaletteItem { action: CommandAction::ToggleOverview, label: b"3D Overview", category: b"WM", keywords: b"3d overview workspaces activities", accent: 0xFF3D_AEE9 },
     PaletteItem { action: CommandAction::ToggleLayout, label: b"Toggle Auto-Tile", category: b"WM", keywords: b"tile autotile floating snap", accent: 0xFF34_D399 },
+    PaletteItem { action: CommandAction::ThemeBreezeDark, label: b"Theme: Breeze Dark", category: b"XML", keywords: b"theme breeze dark kde plasma", accent: 0xFF3D_AEE9 },
     PaletteItem { action: CommandAction::ThemeCosmic, label: b"Theme: Cosmic", category: b"XML", keywords: b"theme cosmic blue dark glass", accent: 0xFF38_BDF8 },
     PaletteItem { action: CommandAction::ThemeLight, label: b"Theme: Light", category: b"XML", keywords: b"theme light bright daylight", accent: 0xFF93_C5FD },
     PaletteItem { action: CommandAction::ThemeNeon, label: b"Theme: Neon", category: b"XML", keywords: b"theme neon cyber purple pink", accent: 0xFFF4_72B6 },
     PaletteItem { action: CommandAction::ThemeEmerald, label: b"Theme: Emerald", category: b"XML", keywords: b"theme emerald green teal", accent: 0xFF34_D399 },
+    PaletteItem { action: CommandAction::ShellBreezePlasma, label: b"Shell: Breeze Plasma", category: b"SHELL", keywords: b"shell breeze plasma panel launcher", accent: 0xFF3D_AEE9 },
     PaletteItem { action: CommandAction::ShellMacOs, label: b"Shell: macOS Dock", category: b"SHELL", keywords: b"shell macos dock topbar", accent: 0xFF7D_D3FC },
     PaletteItem { action: CommandAction::ShellHyprland, label: b"Shell: Hyprland", category: b"SHELL", keywords: b"shell hyprland tile tiling", accent: 0xFF34_D399 },
+    PaletteItem { action: CommandAction::PowerSleep, label: b"Power: Sleep (S3/PSCI)", category: b"PWR", keywords: b"power sleep suspend s3 psci", accent: 0xFF3D_AEE9 },
+    PaletteItem { action: CommandAction::PowerRestart, label: b"Power: Restart System", category: b"PWR", keywords: b"power restart reboot reset acpi psci", accent: 0xFFF5_9E0B },
+    PaletteItem { action: CommandAction::PowerOff, label: b"Power: Shut Down", category: b"PWR", keywords: b"power off shutdown halt s5 acpi psci", accent: 0xFFEF_4444 },
 ];
 
 #[derive(Copy, Clone)]
@@ -373,26 +383,28 @@ impl WindowManager {
 
         let desk = usable_desktop_rect(self.screen_w, self.screen_h, paradigm);
         let pad = if desk.w >= 900 { 16 } else { 8 };
-        let avail_w = desk.w.saturating_sub(pad * 3);
+        let icon_gutter = if paradigm == ShellParadigm::BreezePlasma { 184 } else { 0 };
+        let avail_w = desk.w.saturating_sub(pad * 3 + icon_gutter);
         let left_w = (avail_w * 42) / 100;
         let right_w = avail_w.saturating_sub(left_w);
         let total_h = desk.h.saturating_sub(pad * 2);
         let term_h = (total_h * 52) / 100;
         let ff_h = total_h.saturating_sub(term_h + 10);
+        let base_x = desk.x + icon_gutter;
 
-        // Workspace 0: Telemetry + terminal.aep + firefox.aep
+        // Workspace 0: Telemetry + terminal.aep + firefox.aep (clear of top-left desktop icon grid)
         self.spawn_window(
             WindowKind::Telemetry,
             0,
-            Rect::new(desk.x + pad, desk.y + pad, left_w, total_h),
+            Rect::new(base_x + pad, desk.y + pad, left_w, total_h),
             b"AK v9.0 Hardware Telemetry",
-            0xFF0E_A5E9,
+            0xFF3D_AEE9,
             -1,
         );
         self.spawn_window(
             WindowKind::Terminal,
             0,
-            Rect::new(desk.x + pad * 2 + left_w, desk.y + pad, right_w, term_h),
+            Rect::new(base_x + pad * 2 + left_w, desk.y + pad, right_w, term_h),
             b"terminal.aep  [Ring-3 Sandbox | PID 5]",
             0xFF10_B981,
             1,
@@ -400,9 +412,9 @@ impl WindowManager {
         self.spawn_window(
             WindowKind::Firefox,
             0,
-            Rect::new(desk.x + pad * 2 + left_w, desk.y + pad + term_h + 10, right_w, ff_h),
+            Rect::new(base_x + pad * 2 + left_w, desk.y + pad + term_h + 10, right_w, ff_h),
             b"firefox.aep  [Ring-3 Sandbox | PID 4]",
-            0xFF8B_5CF6,
+            0xFF3D_AEE9,
             0,
         );
 

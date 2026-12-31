@@ -34,6 +34,7 @@ pub static AEP8_FILEMANAGER_HEADER: Aep8Header = Aep8Header {
 struct FmDriverSlot {
     driver_id: u32,
     last_detached_id: u32,
+    next_gen: u16,
     active: u8,
 }
 
@@ -42,6 +43,7 @@ impl FmDriverSlot {
         Self {
             driver_id: INVALID_DRIVER_ID,
             last_detached_id: INVALID_DRIVER_ID,
+            next_gen: 1,
             active: 0,
         }
     }
@@ -52,6 +54,7 @@ struct FileManagerState {
     active_dir: u8, // 1=/system, 2=/driver, 3=/app
     selected_row: usize,
     scroll_row: usize,
+    live_drivers: u32,
     drivers: [FmDriverSlot; MAX_DRIVER_SLOTS],
 }
 
@@ -64,6 +67,7 @@ static FM_STATE: SyncFileManager = SyncFileManager(UnsafeCell::new(FileManagerSt
     active_dir: VfsDirKind::System as u8,
     selected_row: 0,
     scroll_row: 0,
+    live_drivers: 0,
     drivers: [FmDriverSlot::empty(); MAX_DRIVER_SLOTS],
 }));
 
@@ -163,7 +167,9 @@ fn render_filemanager(
     let mut ft = FmtLine::new();
     ft.push_bytes(b"Entries: ");
     ft.push_u64(matching_idx as u64);
-    ft.push_bytes(b"  |  Zero-POSIX Extent VFS");
+    ft.push_bytes(b" | LiveDrv: ");
+    ft.push_u64(st.live_drivers as u64);
+    ft.push_bytes(b" | AFS24");
     draw_text(s, list_x, h - 14, ft.as_bytes(), 0xFF94_A3B8);
 }
 
@@ -252,16 +258,33 @@ pub extern "C" fn abanto_app_filemanager_entry(req_ptr: *mut AppAbiRequest) -> i
             return req.result;
         }
         if attached {
+            if handle.generation() < st.drivers[idx].next_gen {
+                req.result = AbiStatus::StaleHandle as i32;
+                return req.result;
+            }
+            if st.drivers[idx].active == 0 {
+                st.live_drivers = st.live_drivers.saturating_add(1);
+            }
             st.drivers[idx].driver_id = driver_id;
+            st.drivers[idx].next_gen = handle.generation();
             st.drivers[idx].active = 1;
         } else {
             let slot = &mut st.drivers[idx];
             if slot.active != 0 && slot.driver_id == driver_id {
                 slot.last_detached_id = driver_id;
+                slot.next_gen = if handle.generation() == u16::MAX {
+                    1
+                } else {
+                    handle.generation() + 1
+                };
                 slot.driver_id = INVALID_DRIVER_ID;
                 slot.active = 0;
+                st.live_drivers = st.live_drivers.saturating_sub(1);
             } else {
-                req.result = if slot.last_detached_id == driver_id || slot.active != 0 {
+                req.result = if slot.last_detached_id == driver_id
+                    || handle.generation() < slot.next_gen
+                    || slot.active != 0
+                {
                     AbiStatus::StaleHandle as i32
                 } else {
                     AbiStatus::NotFound as i32
