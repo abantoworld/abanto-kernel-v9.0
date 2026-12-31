@@ -384,6 +384,64 @@ static DIAG_FB_BASE: StaticCell<u64> = StaticCell(UnsafeCell::new(0));
 static DIAG_FB_STRIDE: StaticCell<u32> = StaticCell(UnsafeCell::new(0));
 static DIAG_FB_SIZE: StaticCell<u64> = StaticCell(UnsafeCell::new(0));
 
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn aa64_clean_dcache_poc(base: u64, size: usize) {
+    if base == 0 || size == 0 {
+        return;
+    }
+    let ctr: u64;
+    unsafe {
+        core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags));
+    }
+    let dmin_shift = ((ctr >> 16) & 0xF) as u32;
+    let line_size = (4usize << dmin_shift).max(16);
+    let start = (base as usize) & !(line_size - 1);
+    let end = (base as usize).saturating_add(size);
+    let mut addr = start;
+    while addr < end {
+        unsafe {
+            core::arch::asm!("dc cvac, {}", in(reg) addr, options(nostack, preserves_flags));
+        }
+        addr = addr.saturating_add(line_size);
+    }
+    unsafe {
+        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn aa64_sync_icache_range(base: u64, size: usize) {
+    if base == 0 || size == 0 {
+        return;
+    }
+    let ctr: u64;
+    unsafe {
+        core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags));
+    }
+    let dmin_shift = ((ctr >> 16) & 0xF) as u32;
+    let line_size = (4usize << dmin_shift).max(16);
+    let start = (base as usize) & !(line_size - 1);
+    let end = (base as usize).saturating_add(size);
+    let mut addr = start;
+    while addr < end {
+        unsafe {
+            core::arch::asm!("dc cvau, {}", in(reg) addr, options(nostack, preserves_flags));
+        }
+        addr = addr.saturating_add(line_size);
+    }
+    unsafe {
+        core::arch::asm!(
+            "dsb ish",
+            "ic iallu",
+            "dsb ish",
+            "isb",
+            options(nostack, preserves_flags),
+        );
+    }
+}
+
 #[inline(always)]
 unsafe fn diag_bar(fb_base: u64, stride: u32, row_idx: u32, color: u32) {
     if fb_base == 0 || stride == 0 {
@@ -401,13 +459,23 @@ unsafe fn diag_bar(fb_base: u64, stride: u32, row_idx: u32, color: u32) {
         while x < width {
             let idx = row_off.saturating_add(x as usize);
             if max_px != 0 && idx >= max_px {
-                return;
+                break;
             }
             // SAFETY: Caller supplies the GOP linear framebuffer base & stride captured before ExitBootServices.
             unsafe { write_volatile(base.add(idx), color) };
             x += 1;
         }
         dy += 1;
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let off_bytes = (y_start as usize).saturating_mul(stride as usize).saturating_mul(4);
+        let len_bytes = 4usize.saturating_mul(stride as usize).saturating_mul(4);
+        aa64_clean_dcache_poc(fb_base.saturating_add(off_bytes as u64), len_bytes);
+    }
+    #[cfg(target_arch = "riscv64")]
+    unsafe {
+        core::arch::asm!("fence rw, rw", options(nostack, preserves_flags));
     }
 }
 
@@ -442,13 +510,23 @@ unsafe fn diag_segment(
         while x < x_end {
             let idx = row_off.saturating_add(x as usize);
             if max_px != 0 && idx >= max_px {
-                return;
+                break;
             }
             // SAFETY: Caller supplies the GOP linear framebuffer base & stride captured before ExitBootServices.
             unsafe { write_volatile(base.add(idx), color) };
             x += 1;
         }
         dy += 1;
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let off_bytes = (y_start as usize).saturating_mul(stride as usize).saturating_mul(4);
+        let len_bytes = 4usize.saturating_mul(stride as usize).saturating_mul(4);
+        aa64_clean_dcache_poc(fb_base.saturating_add(off_bytes as u64), len_bytes);
+    }
+    #[cfg(target_arch = "riscv64")]
+    unsafe {
+        core::arch::asm!("fence rw, rw", options(nostack, preserves_flags));
     }
 }
 
@@ -574,6 +652,14 @@ extern "C" {
 
 #[cfg(target_arch = "aarch64")]
 static AA64_L1_TABLE: StaticCell<PtPage> = StaticCell(UnsafeCell::new(ZERO_PT));
+#[cfg(target_arch = "aarch64")]
+const AA64_L2_SLOTS: usize = 4;
+#[cfg(target_arch = "aarch64")]
+static AA64_L2_FB_TABLES: StaticCell<[PtPage; AA64_L2_SLOTS]> =
+    StaticCell(UnsafeCell::new([ZERO_PT; AA64_L2_SLOTS]));
+#[cfg(target_arch = "aarch64")]
+static AA64_L2_FB_GB: StaticCell<[u16; AA64_L2_SLOTS]> =
+    StaticCell(UnsafeCell::new([0xFFFF; AA64_L2_SLOTS]));
 
 #[cfg(target_arch = "aarch64")]
 core::arch::global_asm!(
@@ -1227,61 +1313,329 @@ fn op_init_mmu_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
 
     #[cfg(target_arch = "aarch64")]
     unsafe {
+        // Mask Debug, SError, IRQ, FIQ before switching vector base or translation tables.
+        core::arch::asm!("msr daifset, #0xF", "isb", options(nomem, nostack));
         let cur_el: u64;
         core::arch::asm!("mrs {}, CurrentEL", out(reg) cur_el, options(nomem, nostack));
         let el = (cur_el >> 2) & 0x3;
         let vbar = (&ak_loader_aa64_vbar as *const u8) as u64;
+        let fb_phys = ctx.handoff.fb.phys_addr;
+        let fb_min_bytes = (ctx.handoff.fb.stride_pixels as u64)
+            .saturating_mul(ctx.handoff.fb.height as u64)
+            .saturating_mul(4);
+        let fb_size = ctx.handoff.fb.size_bytes.max(fb_min_bytes).max(0x20_0000);
+        let fb_end = fb_phys.saturating_add(fb_size);
+
+        let range_overlaps_crit = |addr: u64, sz: u64| -> bool {
+            let end = addr.saturating_add(sz.max(0x1000));
+            let cnt = (*CRITICAL_MAP_COUNT.0.get()).min(MAX_CRITICAL_RANGES);
+            let ranges = *CRITICAL_MAP_RANGES.0.get();
+            let mut k = 0usize;
+            while k < cnt {
+                let r = ranges[k];
+                if r.base != 0 && r.size != 0 && addr < r.base.saturating_add(r.size) && r.base < end {
+                    return true;
+                }
+                k += 1;
+            }
+            false
+        };
+
         if el == 2 {
             core::arch::asm!("msr vbar_el2, {}", "isb", in(reg) vbar, options(nostack));
             mapped = 64 * 512;
         } else if el == 1 {
             core::arch::asm!("msr vbar_el1, {}", "isb", in(reg) vbar, options(nostack));
             let l1 = &mut *AA64_L1_TABLE.0.get();
-            let mut gb = 0usize;
-            while gb < 64 {
-                let phys = (gb as u64) << 30;
-                let fb = ctx.handoff.fb.phys_addr;
-                let is_dev = fb >= phys && fb < phys.saturating_add(1u64 << 30);
-                let attr = if is_dev {
-                    0x01 | (1 << 10) | (1 << 2) | (1u64 << 54) | (1u64 << 53)
+            let l2_pool = &mut *AA64_L2_FB_TABLES.0.get();
+            let l2_gb = &mut *AA64_L2_FB_GB.0.get();
+            *l1 = ZERO_PT;
+            *l2_gb = [0xFFFF; AA64_L2_SLOTS];
+
+            // MAIR_EL1:
+            //   AttrIdx 0 = 0xFF (Normal, Inner/Outer Write-Back Read/Write-Allocate)
+            //   AttrIdx 1 = 0x00 (Device-nGnRnE for MMIO/ECAM/INTC/BARs)
+            //   AttrIdx 2 = 0x44 (Normal Non-Cacheable / Write-Combining for GOP / ramfb)
+            let attr_ram_wb: u64 = 0x01 | (1 << 10) | (0b11 << 8) | (0 << 2);
+            let attr_dev_nc: u64 = 0x01 | (1 << 10) | (0b00 << 8) | (1 << 2) | (1u64 << 54) | (1u64 << 53);
+            let attr_fb_wc: u64 = 0x01 | (1 << 10) | (0b11 << 8) | (2 << 2);
+            let attr_fb_wc_xn: u64 = attr_fb_wc | (1u64 << 54) | (1u64 << 53);
+
+            // Dynamically map every 1 GiB slot reported by UEFI GetMemoryMap(), critical code ranges,
+            // stack, runtime context, page tables, peripherals, and the GOP framebuffer.
+            let mut map_gb_slot = |gb_slot: usize, is_dev: bool| {
+                if gb_slot >= 512 {
+                    return;
+                }
+                let phys = (gb_slot as u64) << 30;
+                let existing = l1.0[gb_slot];
+                if (existing & 0x3) == 0b11 {
+                    return; // Already split into fine-grained 2 MiB L2 blocks
+                }
+                let is_exec = range_overlaps_crit(phys, 1u64 << 30);
+                let attr = if is_dev && !is_exec {
+                    attr_dev_nc
                 } else {
-                    0x01 | (1 << 10) | (0b11 << 8)
+                    attr_ram_wb
                 };
-                l1.0[gb] = phys | attr;
-                gb += 1;
+                if existing == 0 || (!is_dev && (existing & (1 << 2)) != 0) || is_exec {
+                    l1.0[gb_slot] = phys | attr;
+                    mapped = mapped.saturating_add(512);
+                }
+            };
+            let mut map_dyn_range = |base: u64, size: u64, is_dev: bool| {
+                if size == 0 {
+                    return;
+                }
+                let start_gb = (base >> 30) as usize;
+                let end_addr = base.saturating_add(size.saturating_sub(1));
+                let end_gb = (end_addr >> 30) as usize;
+                let mut g = start_gb;
+                while g <= end_gb && g < 512 {
+                    map_gb_slot(g, is_dev);
+                    g += 1;
+                }
+            };
+
+            let mut r = 0usize;
+            while r < ctx.handoff.region_count && r < ctx.handoff.regions.len() {
+                let reg = ctx.handoff.regions[r];
+                map_dyn_range(reg.base, reg.length, reg.kind == 2);
+                r += 1;
             }
-            let mair: u64 = 0x00FF;
-            let tcr: u64 = (16u64 << 0) | (0b01 << 8) | (0b01 << 10) | (0b11 << 12) | (0b101u64 << 32);
+            let cnt = (*CRITICAL_MAP_COUNT.0.get()).min(MAX_CRITICAL_RANGES);
+            let crit_ranges = *CRITICAL_MAP_RANGES.0.get();
+            let mut c = 0usize;
+            while c < cnt {
+                map_dyn_range(crit_ranges[c].base, crit_ranges[c].size, false);
+                c += 1;
+            }
+            let cur_sp: u64;
+            core::arch::asm!("mov {}, sp", out(reg) cur_sp, options(nomem, nostack));
+            map_dyn_range(cur_sp.saturating_sub(0x20_0000), 0x40_0000, false);
+            map_dyn_range((l1 as *const PtPage) as u64, core::mem::size_of::<PtPage>() as u64, false);
+            map_dyn_range(ctx_ptr as u64, core::mem::size_of::<SynthRuntimeCtx>() as u64, false);
+            if ctx.profile.intc_base != 0 {
+                map_dyn_range(ctx.profile.intc_base, 0x10_0000, true);
+            }
+            if ctx.profile.timer_base != 0 {
+                map_dyn_range(ctx.profile.timer_base, 0x1000, true);
+            }
+            let mut s = 0usize;
+            while s < ctx.profile.segment_count as usize && s < abanto_abi::MAX_PCIE_SEGMENTS {
+                let seg = ctx.profile.segments[s];
+                if seg.active != 0 {
+                    let sz = (seg.end_bus.saturating_sub(seg.start_bus) as u64 + 1) << 20;
+                    map_dyn_range(seg.ecam_base, sz, true);
+                }
+                s += 1;
+            }
+            let ncnt = (ctx.profile.node_count as usize).min(abanto_abi::MAX_HARDWARE_NODES);
+            let mut n = 0usize;
+            while n < ncnt {
+                let mut b = 0usize;
+                while b < (ctx.profile.nodes[n].bar_count as usize).min(abanto_abi::MAX_MMIO_BARS) {
+                    let bar = ctx.profile.nodes[n].bars[b];
+                    if bar.active != 0 {
+                        map_dyn_range(bar.phys_addr, bar.size, true);
+                    }
+                    b += 1;
+                }
+                n += 1;
+            }
+
+            // Split the 1 GiB slot(s) overlapping GOP / ramfb into 2 MiB L2 blocks so ONLY the
+            // framebuffer pages get Normal Non-Cacheable (WC) attributes, while adjacent RAM/code
+            // (such as ramfb-in-RAM setups) stays WB + executable!
+            if fb_phys != 0 {
+                let fb_start_gb = (fb_phys >> 30) as usize;
+                let fb_end_gb = (fb_end.saturating_sub(1) >> 30) as usize;
+                let mut slot_used = 0usize;
+                let mut g = fb_start_gb;
+                while g <= fb_end_gb && g < 512 && slot_used < AA64_L2_SLOTS {
+                    let gb_base = (g as u64) << 30;
+                    let l2 = &mut l2_pool[slot_used];
+                    *l2 = ZERO_PT;
+                    let mut j = 0usize;
+                    while j < 512 {
+                        let p2m = gb_base | ((j as u64) << 21);
+                        let p2m_end = p2m.saturating_add(0x20_0000);
+                        let is_fb = p2m < fb_end && fb_phys < p2m_end;
+                        let is_exec = range_overlaps_crit(p2m, 0x20_0000);
+                        let attr = if is_fb {
+                            if is_exec { attr_fb_wc } else { attr_fb_wc_xn }
+                        } else {
+                            attr_ram_wb
+                        };
+                        l2.0[j] = p2m | attr;
+                        j += 1;
+                    }
+                    l2_gb[slot_used] = g as u16;
+                    l1.0[g] = ((l2 as *const PtPage) as u64) | 0b11; // Table descriptor -> L2
+                    mapped = mapped.saturating_add(512);
+                    slot_used += 1;
+                    g += 1;
+                }
+            }
+
+            // Ensure all freshly constructed page table lines are visible to the MMU walker.
+            aa64_clean_dcache_poc((l1 as *const PtPage) as u64, core::mem::size_of::<PtPage>());
+            aa64_clean_dcache_poc(
+                (l2_pool as *const [PtPage; AA64_L2_SLOTS]) as u64,
+                core::mem::size_of::<[PtPage; AA64_L2_SLOTS]>(),
+            );
+
+            // T0SZ = 25 (39-bit VA, 4 KiB granule -> walk starts directly at L1, 512 GiB identity!).
+            let mair: u64 = 0x0000_0000_0044_00FF;
+            let tcr: u64 = (25u64 << 0) | (0b01 << 8) | (0b01 << 10) | (0b11 << 12) | (0b101u64 << 32);
             core::arch::asm!(
                 "msr mair_el1, {mair}",
                 "msr tcr_el1, {tcr}",
                 "msr ttbr0_el1, {ttbr}",
                 "dsb ish",
                 "tlbi vmalle1",
+                "ic iallu",
+                "dsb ish",
                 "isb",
                 mair = in(reg) mair,
                 tcr = in(reg) tcr,
                 ttbr = in(reg) (l1 as *const PtPage as u64),
                 options(nostack),
             );
-            mapped = 64 * 512;
+        }
+        // Milestone 2 (Yellow): Immediately after TTBR0_EL1 / exception vector setup.
+        diag_bar(*DIAG_FB_BASE.0.get(), *DIAG_FB_STRIDE.0.get(), 1, DIAG_YELLOW);
+        if *MODULES_VALIDATED.0.get() != 0 {
+            // Milestone 3 (Cyan): All 3 module slices (AOS9, ADM9, AUI9) relocated, synced, and mapped.
+            diag_bar(*DIAG_FB_BASE.0.get(), *DIAG_FB_STRIDE.0.get(), 2, DIAG_CYAN);
         }
     }
 
     #[cfg(target_arch = "riscv64")]
     unsafe {
+        // Mask supervisor interrupts before changing stvec or switching satp.
+        core::arch::asm!(
+            "csrci sstatus, 0x2",
+            "csrw sie, zero",
+            options(nomem, nostack),
+        );
         let stvec_addr = ((&ak_loader_rv64_stvec as *const u8) as u64) & !0x3;
         core::arch::asm!("csrw stvec, {}", in(reg) stvec_addr, options(nostack));
-        let root = &mut *RV64_SV39_ROOT.0.get();
-        let mut i = 0usize;
-        while i < 64 {
-            let ppn = ((i as u64) << 18) << 10;
-            root.0[i] = ppn | 0xCF; // V|R|W|X|A|D
-            i += 1;
+
+        if ctx.handoff.region_count > 0 {
+            let root = &mut *RV64_SV39_ROOT.0.get();
+            *root = ZERO_PT;
+
+            let range_overlaps_crit = |addr: u64, sz: u64| -> bool {
+                let end = addr.saturating_add(sz.max(0x1000));
+                let cnt = (*CRITICAL_MAP_COUNT.0.get()).min(MAX_CRITICAL_RANGES);
+                let ranges = *CRITICAL_MAP_RANGES.0.get();
+                let mut k = 0usize;
+                while k < cnt {
+                    let r = ranges[k];
+                    if r.base != 0 && r.size != 0 && addr < r.base.saturating_add(r.size) && r.base < end {
+                        return true;
+                    }
+                    k += 1;
+                }
+                false
+            };
+
+            let mut map_rv64_range = |base: u64, size: u64, is_dev: bool| {
+                if size == 0 {
+                    return;
+                }
+                let start_gb = (base >> 30) as usize;
+                let end_gb = (base.saturating_add(size.saturating_sub(1)) >> 30) as usize;
+                let mut g = start_gb;
+                while g <= end_gb && g < 512 {
+                    let phys = (g as u64) << 30;
+                    let ppn = ((g as u64) << 18) << 10;
+                    let is_exec = range_overlaps_crit(phys, 1u64 << 30);
+                    // Preserve X (0x08) on any 1 GiB slot overlapping executable code or RAM/ramfb.
+                    let flags = if is_dev && !is_exec {
+                        0xC7u64 // V|R|W|A|D
+                    } else {
+                        0xCFu64 // V|R|W|X|A|D
+                    };
+                    if root.0[g] == 0 || (flags & 0x08) != 0 {
+                        root.0[g] = ppn | flags;
+                        mapped = mapped.saturating_add(512);
+                    }
+                    g += 1;
+                }
+            };
+
+            let mut r = 0usize;
+            while r < ctx.handoff.region_count && r < ctx.handoff.regions.len() {
+                let reg = ctx.handoff.regions[r];
+                map_rv64_range(reg.base, reg.length, reg.kind == 2);
+                r += 1;
+            }
+            if ctx.handoff.fb.phys_addr != 0 {
+                let fb_min_bytes = (ctx.handoff.fb.stride_pixels as u64)
+                    .saturating_mul(ctx.handoff.fb.height as u64)
+                    .saturating_mul(4);
+                let fb_size = ctx.handoff.fb.size_bytes.max(fb_min_bytes).max(0x20_0000);
+                map_rv64_range(ctx.handoff.fb.phys_addr, fb_size, false);
+            }
+            let cnt = (*CRITICAL_MAP_COUNT.0.get()).min(MAX_CRITICAL_RANGES);
+            let crit_ranges = *CRITICAL_MAP_RANGES.0.get();
+            let mut c = 0usize;
+            while c < cnt {
+                map_rv64_range(crit_ranges[c].base, crit_ranges[c].size, false);
+                c += 1;
+            }
+            let cur_sp: u64;
+            core::arch::asm!("mv {}, sp", out(reg) cur_sp, options(nomem, nostack));
+            map_rv64_range(cur_sp.saturating_sub(0x20_0000), 0x40_0000, false);
+            map_rv64_range((root as *const PtPage) as u64, core::mem::size_of::<PtPage>() as u64, false);
+            map_rv64_range(ctx_ptr as u64, core::mem::size_of::<SynthRuntimeCtx>() as u64, false);
+            if ctx.profile.intc_base != 0 {
+                map_rv64_range(ctx.profile.intc_base, 0x40_0000, true);
+            }
+            if ctx.profile.timer_base != 0 {
+                map_rv64_range(ctx.profile.timer_base, 0x10_0000, true);
+            }
+            let mut s = 0usize;
+            while s < ctx.profile.segment_count as usize && s < abanto_abi::MAX_PCIE_SEGMENTS {
+                let seg = ctx.profile.segments[s];
+                if seg.active != 0 {
+                    let sz = (seg.end_bus.saturating_sub(seg.start_bus) as u64 + 1) << 20;
+                    map_rv64_range(seg.ecam_base, sz, true);
+                }
+                s += 1;
+            }
+            let ncnt = (ctx.profile.node_count as usize).min(abanto_abi::MAX_HARDWARE_NODES);
+            let mut n = 0usize;
+            while n < ncnt {
+                let mut b = 0usize;
+                while b < (ctx.profile.nodes[n].bar_count as usize).min(abanto_abi::MAX_MMIO_BARS) {
+                    let bar = ctx.profile.nodes[n].bars[b];
+                    if bar.active != 0 {
+                        map_rv64_range(bar.phys_addr, bar.size, true);
+                    }
+                    b += 1;
+                }
+                n += 1;
+            }
+
+            let satp_val = (8u64 << 60) | ((root as *const PtPage as u64) >> 12);
+            core::arch::asm!(
+                "fence rw, rw",
+                "csrw satp, {}",
+                "sfence.vma zero, zero",
+                "fence.i",
+                in(reg) satp_val,
+                options(nostack),
+            );
         }
-        let satp_val = (8u64 << 60) | ((root as *const PtPage as u64) >> 12);
-        core::arch::asm!("csrw satp, {}", "sfence.vma zero, zero", in(reg) satp_val, options(nostack));
-        mapped = 64 * 512;
+        // Milestone 2 (Yellow): Immediately after satp / trap vector setup.
+        diag_bar(*DIAG_FB_BASE.0.get(), *DIAG_FB_STRIDE.0.get(), 1, DIAG_YELLOW);
+        if *MODULES_VALIDATED.0.get() != 0 {
+            // Milestone 3 (Cyan): All 3 module slices (AOS9, ADM9, AUI9) relocated, synced, and mapped.
+            diag_bar(*DIAG_FB_BASE.0.get(), *DIAG_FB_STRIDE.0.get(), 2, DIAG_CYAN);
+        }
     }
 
     ctx.mmu_mapped_pages = mapped.max(1);
@@ -2048,9 +2402,9 @@ fn load_elf64_pie_exec(bs: *mut EfiBootServices, slice: &[u8]) -> Option<LoadedM
     #[cfg(target_arch = "x86_64")]
     unsafe { core::arch::asm!("mfence", options(nostack, preserves_flags)); }
     #[cfg(target_arch = "aarch64")]
-    unsafe { core::arch::asm!("dsb ish", "isb", options(nostack, preserves_flags)); }
+    unsafe { aa64_sync_icache_range(alloc_phys, alloc_size); }
     #[cfg(target_arch = "riscv64")]
-    unsafe { core::arch::asm!("fence.i", options(nostack, preserves_flags)); }
+    unsafe { core::arch::asm!("fence rw, rw", "fence.i", options(nostack, preserves_flags)); }
 
     Some(LoadedModule {
         entry: alloc_phys.wrapping_add(ehdr.e_entry),

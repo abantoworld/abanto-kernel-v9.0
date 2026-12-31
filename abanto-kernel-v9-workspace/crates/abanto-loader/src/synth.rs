@@ -448,14 +448,31 @@ pub fn synthesize_from_ir(
     };
 
     #[cfg(target_arch = "aarch64")]
-    // SAFETY: Ensure freshly emitted instructions are visible to the instruction fetcher.
+    // SAFETY: Ensure freshly emitted instructions are cleaned to PoU and visible to I-cache.
     unsafe {
-        core::arch::asm!("dsb ish", "isb", options(nostack, preserves_flags));
+        let ctr: u64;
+        core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags));
+        let dmin_shift = ((ctr >> 16) & 0xF) as u32;
+        let line_size = (4usize << dmin_shift).max(16);
+        let start = (out_ptr as usize) & !(line_size - 1);
+        let end = (out_ptr as usize).saturating_add(written);
+        let mut addr = start;
+        while addr < end {
+            core::arch::asm!("dc cvau, {}", in(reg) addr, options(nostack, preserves_flags));
+            addr = addr.saturating_add(line_size);
+        }
+        core::arch::asm!(
+            "dsb ish",
+            "ic iallu",
+            "dsb ish",
+            "isb",
+            options(nostack, preserves_flags),
+        );
     }
     #[cfg(target_arch = "riscv64")]
-    // SAFETY: Synchronize instruction fetch stream after writing emitted RV64I bytes.
+    // SAFETY: Order data stores before synchronizing instruction fetch stream for emitted RV64I bytes.
     unsafe {
-        core::arch::asm!("fence.i", options(nostack, preserves_flags));
+        core::arch::asm!("fence rw, rw", "fence.i", options(nostack, preserves_flags));
     }
 
     Some(written)
