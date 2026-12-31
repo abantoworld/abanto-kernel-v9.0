@@ -11,8 +11,7 @@ pub mod net;
 pub mod proc_mgr;
 
 use abanto_abi::{
-    BlockWriteFn, CapabilityToken, NativeCacheHeader, OsAbiOp, OsAbiRequest, SavedHardwareProfile,
-    GUI_ABI_VERSION,
+    BlockWriteFn, CapabilityToken, OsAbiOp, OsAbiRequest, SavedHardwareProfile, GUI_ABI_VERSION,
 };
 use core::panic::PanicInfo;
 

@@ -10,17 +10,20 @@ mod scan;
 mod synth;
 
 use abanto_abi::{
-    ieee_crc32, Akb9FatHeader, Akb9IrHeader, BootHandoff, BootModule, CapPerm, CapabilityToken,
+    ieee_crc32, Akb9FatHeader, Akb9IrHeader, BootHandoff, CapPerm, CapabilityToken,
     DeviceClass, DriverAbiOp, DriverAbiRequest, FbInfo, GuiAbiHandshake, GuiSurfaceGrant,
     HotPlugEvent, HotPlugKind, IpcMessage, IsaKind, KernelTelemetryView, MemRegion,
     NativeCacheHeader, OsAbiOp, OsAbiRequest, SavedHardwareProfile, SpscRing, TelemetryNodeSummary,
     ADM9_MAGIC, AOS9_MAGIC, AUI9_MAGIC, CACHE_STATUS_HIT, CACHE_STATUS_READY, GUI_ABI_VERSION,
-    MAX_BOOT_MODULES, MAX_TELEMETRY_NODES,
+    MAX_TELEMETRY_NODES,
 };
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::panic::PanicInfo;
-use core::ptr::{copy_nonoverlapping, null_mut, read_unaligned, write_bytes, write_unaligned, write_volatile};
+use core::ptr::{
+    copy_nonoverlapping, null_mut, read_unaligned, read_volatile, write_bytes, write_unaligned,
+    write_volatile,
+};
 use synth::{SynthEntryFn, SynthOps, SynthRuntimeCtx};
 
 type Status = usize;

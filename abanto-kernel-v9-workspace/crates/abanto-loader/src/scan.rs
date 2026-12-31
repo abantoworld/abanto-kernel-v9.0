@@ -1191,6 +1191,17 @@ unsafe fn probe_pci_bar_size(
     }
 }
 
+fn write_hex4(dst: &mut [u8], pos: &mut usize, v: u16) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    if *pos + 4 <= dst.len() {
+        dst[*pos] = HEX[((v >> 12) & 0xF) as usize];
+        dst[*pos + 1] = HEX[((v >> 8) & 0xF) as usize];
+        dst[*pos + 2] = HEX[((v >> 4) & 0xF) as usize];
+        dst[*pos + 3] = HEX[(v & 0xF) as usize];
+        *pos += 4;
+    }
+}
+
 fn format_pci_raw_ident(
     dst: &mut [u8; 64],
     vid: u16,
@@ -1202,18 +1213,9 @@ fn format_pci_raw_ident(
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let prefix = b"PCI\\VEN_";
     let mut pos = copy_trunc(dst, prefix);
-    let mut push_hex4 = |v: u16| {
-        if pos + 4 <= dst.len() {
-            dst[pos] = HEX[((v >> 12) & 0xF) as usize];
-            dst[pos + 1] = HEX[((v >> 8) & 0xF) as usize];
-            dst[pos + 2] = HEX[((v >> 4) & 0xF) as usize];
-            dst[pos + 3] = HEX[(v & 0xF) as usize];
-            pos += 4;
-        }
-    };
-    push_hex4(vid);
+    write_hex4(dst, &mut pos, vid);
     pos += copy_trunc(&mut dst[pos..], b"&DEV_");
-    push_hex4(did);
+    write_hex4(dst, &mut pos, did);
     pos += copy_trunc(&mut dst[pos..], b"&CC_");
     if pos + 6 <= dst.len() {
         dst[pos] = HEX[(cc >> 4) as usize];
@@ -1512,14 +1514,15 @@ pub fn perform_full_scan(handoff: &mut BootHandoff, isa: IsaKind) -> SavedHardwa
         s += 1;
     }
 
-    if prof.node_count == 0 && handoff.fb.phys_addr != 0 {
+    let fb = handoff.fb;
+    if prof.node_count == 0 && fb.phys_addr != 0 {
         let mut node = HardwareNode::empty();
         node.logical_class = DeviceClass::DisplayGpu;
         node.present = 1;
         node.bar_count = 1;
         node.bars[0] = MmioBar {
-            phys_addr: handoff.fb.phys_addr,
-            size: handoff.fb.size_bytes,
+            phys_addr: fb.phys_addr,
+            size: fb.size_bytes,
             is_prefetchable: 1,
             is_64bit: 1,
             active: 1,
@@ -1535,8 +1538,8 @@ pub fn perform_full_scan(handoff: &mut BootHandoff, isa: IsaKind) -> SavedHardwa
             udev.bar_count = 1;
             let _ = copy_trunc(&mut udev.raw_identifier, b"UEFI\\GOP_FRAMEBUFFER");
             udev.bars[0] = DeviceResource {
-                phys_addr: handoff.fb.phys_addr,
-                size: handoff.fb.size_bytes,
+                phys_addr: fb.phys_addr,
+                size: fb.size_bytes,
                 flags: ResFlags::MMIO | ResFlags::PREFETCHABLE | ResFlags::BIT64 | ResFlags::ACTIVE,
                 active: 1,
                 is_io: 0,
