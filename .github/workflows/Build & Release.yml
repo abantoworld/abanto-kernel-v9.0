@@ -192,13 +192,43 @@ jobs:
           wait $QEMU_PID 2>/dev/null || true
           convert_ppm boot_aarch64.ppm boot_screen_aarch64.png
 
-          # 3. Test RISC-V 64 (UEFI + ramfb GPU)
+          # 3. Test RISC-V 64 (UEFI pflash + ramfb GPU)
           echo "=== Testing RISC-V 64 (riscv64) ==="
-          rm -f qemu-mon-rv64.sock boot_riscv64.ppm boot_screen_riscv64.png qemu_boot_riscv64.log
-          RISCV_EFI="$(find /usr/share/qemu-efi-riscv64 /usr/share -maxdepth 3 \( -iname '*RISCV64*.fd' -o -iname '*RISCV_VIRT_CODE*.fd' -o -iname '*riscv*.fd' \) 2>/dev/null | head -n 1 || true)"
-          if [ -n "$RISCV_EFI" ]; then
-            echo "Using RISC-V UEFI firmware: $RISCV_EFI"
-            timeout 35 qemu-system-riscv64 \
+          rm -f qemu-mon-rv64.sock boot_riscv64.ppm boot_screen_riscv64.png qemu_boot_riscv64.log /tmp/riscv_vars.fd
+          RISCV_CODE="$(find /usr/share/qemu-efi-riscv64 /usr/share -maxdepth 3 -iname '*RISCV_VIRT_CODE*.fd' 2>/dev/null | head -n 1 || true)"
+          RISCV_VARS="$(find /usr/share/qemu-efi-riscv64 /usr/share -maxdepth 3 -iname '*RISCV_VIRT_VARS*.fd' 2>/dev/null | head -n 1 || true)"
+          RISCV_EFI="$(find /usr/share/qemu-efi-riscv64 /usr/share -maxdepth 3 \( -iname '*RISCV64*.fd' -o -iname '*riscv*.fd' \) ! -iname '*VARS*' 2>/dev/null | head -n 1 || true)"
+          if [ -n "$RISCV_CODE" ]; then
+            echo "Using RISC-V UEFI pflash code: $RISCV_CODE"
+            if [ -n "$RISCV_VARS" ]; then
+              cp "$RISCV_VARS" /tmp/riscv_vars.fd
+              chmod u+w /tmp/riscv_vars.fd
+              echo "Using RISC-V UEFI pflash vars: $RISCV_VARS"
+            else
+              truncate -s 32M /tmp/riscv_vars.fd
+            fi
+            timeout 40 qemu-system-riscv64 \
+              -machine virt -m 512M -smp 4 \
+              -drive if=pflash,format=raw,unit=0,readonly=on,file="$RISCV_CODE" \
+              -drive if=pflash,format=raw,unit=1,file=/tmp/riscv_vars.fd \
+              -device ramfb \
+              -device qemu-xhci -device usb-kbd -device usb-mouse \
+              -drive if=none,id=hd0,format=raw,file="$IMG_PATH" \
+              -device virtio-blk-pci,drive=hd0 \
+              -display none \
+              -monitor unix:qemu-mon-rv64.sock,server,nowait \
+              -serial file:qemu_boot_riscv64.log \
+              -no-reboot &
+            QEMU_PID=$!
+            sleep 16
+            echo "screendump boot_riscv64.ppm" | socat - UNIX-CONNECT:qemu-mon-rv64.sock || true
+            sleep 1
+            echo "quit" | socat - UNIX-CONNECT:qemu-mon-rv64.sock || true
+            wait $QEMU_PID 2>/dev/null || true
+            convert_ppm boot_riscv64.ppm boot_screen_riscv64.png
+          elif [ -n "$RISCV_EFI" ]; then
+            echo "Using RISC-V UEFI firmware (-bios): $RISCV_EFI"
+            timeout 40 qemu-system-riscv64 \
               -machine virt -m 512M -smp 4 \
               -bios "$RISCV_EFI" \
               -device ramfb \
@@ -210,7 +240,7 @@ jobs:
               -serial file:qemu_boot_riscv64.log \
               -no-reboot &
             QEMU_PID=$!
-            sleep 14
+            sleep 16
             echo "screendump boot_riscv64.ppm" | socat - UNIX-CONNECT:qemu-mon-rv64.sock || true
             sleep 1
             echo "quit" | socat - UNIX-CONNECT:qemu-mon-rv64.sock || true
@@ -218,10 +248,17 @@ jobs:
             convert_ppm boot_riscv64.ppm boot_screen_riscv64.png
           else
             echo "[WARN] No RISC-V 64 UEFI firmware (.fd) found under /usr/share"
+            ls -la /usr/share/qemu-efi-riscv64 2>/dev/null || true
           fi
 
           echo "=== Multi-Arch Serial Logs & Screenshots ==="
           ls -lh boot_screen_*.png qemu_boot_*.log || true
+          for arch in x86_64 aarch64 riscv64; do
+            if [ ! -s "boot_screen_${arch}.png" ] && [ -f "qemu_boot_${arch}.log" ]; then
+              echo "--- ${arch} serial log (missing screenshot) ---"
+              tail -n 60 "qemu_boot_${arch}.log" || true
+            fi
+          done
           test -s boot_screen_x86_64.png
 
       - name: 8. Upload Build Artifacts

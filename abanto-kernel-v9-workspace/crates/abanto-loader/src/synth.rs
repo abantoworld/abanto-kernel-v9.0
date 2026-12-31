@@ -447,6 +447,11 @@ pub fn synthesize_from_ir(
         IsaKind::Unknown => return None,
     };
 
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: Serialize freshly emitted machine-code stores before transferring control.
+    unsafe {
+        core::arch::asm!("mfence", options(nostack, preserves_flags));
+    }
     #[cfg(target_arch = "aarch64")]
     // SAFETY: Ensure freshly emitted instructions are cleaned to PoU and visible to I-cache.
     unsafe {

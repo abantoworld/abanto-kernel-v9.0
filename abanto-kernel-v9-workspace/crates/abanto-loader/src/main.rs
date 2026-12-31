@@ -858,6 +858,10 @@ fn ensure_x86_pd_for_gb(
         pdpt.0[gb_slot] = (ptr as u64) | 0x03;
         return Some(unsafe { &mut *ptr });
     }
+    // Never reinterpret a 1 GiB huge-page leaf entry as a PD table pointer.
+    if (pdpt.0[gb_slot] & 0x81) == 0x81 {
+        return None;
+    }
     let mut h = 0usize;
     while h < X86_HIGH_PD_SLOTS {
         if pd_high_gb[h] == gb_slot as u16 {
@@ -924,10 +928,43 @@ fn map_x86_high_2m(
 }
 
 #[cfg(target_arch = "x86_64")]
+fn map_x86_high_1g_fallback(
+    base: u64,
+    size: u64,
+    uc: bool,
+    caps: X86CpuCaps,
+    pdpt: &mut PtPage,
+) -> u32 {
+    if !caps.pdpe1gb || base == 0 || size == 0 {
+        return 0;
+    }
+    let max_phys = 1u64 << (caps.phys_bits.clamp(36, 39) as u32);
+    let start_gb = (base >> 30) as usize;
+    let end_gb = (base.saturating_add(size.saturating_sub(1)) >> 30) as usize;
+    let mut g = start_gb;
+    let mut pages = 0u32;
+    while g <= end_gb && g < 512 {
+        let paddr = (g as u64) << 30;
+        if paddr >= max_phys {
+            break;
+        }
+        if g >= 4 && (pdpt.0[g] & 0x01) == 0 {
+            let is_exec = overlaps_critical_exec(paddr, 1u64 << 30);
+            let eff_nx = if is_exec { 0 } else { caps.nx_bit };
+            let flags = if uc { 0x9B | eff_nx } else { 0x83 }; // P|RW|(PWT|PCD)|PS (+NX on non-exec)
+            pdpt.0[g] = paddr | flags;
+            pages = pages.saturating_add(512 * 512);
+        }
+        g += 1;
+    }
+    pages
+}
+
+#[cfg(target_arch = "x86_64")]
 fn force_exec_range_x86(
     base: u64,
     size: u64,
-    pdpt: &PtPage,
+    pdpt: &mut PtPage,
     pd_low: &mut [PtPage; 4],
     pd_high: &mut [PtPage; X86_HIGH_PD_SLOTS],
     pd_high_gb: &[u16; X86_HIGH_PD_SLOTS],
@@ -943,6 +980,9 @@ fn force_exec_range_x86(
         let pd_idx = ((cur >> 21) & 0x1FF) as usize;
         if gb_slot < 4 {
             pd_low[gb_slot].0[pd_idx] &= !(1u64 << 63);
+        } else if (pdpt.0[gb_slot] & 0x81) == 0x81 {
+            // 1 GiB huge page leaf entry in PDPT: clear NX directly.
+            pdpt.0[gb_slot] &= !(1u64 << 63);
         } else if (pdpt.0[gb_slot] & 0x01) != 0 {
             let mut h = 0usize;
             while h < X86_HIGH_PD_SLOTS {
@@ -974,6 +1014,11 @@ fn is_x86_addr_mapped(addr: u64) -> bool {
         // SAFETY: `X86_PD_LOW` is always populated for 0..4 GiB once MMU init runs.
         let pd_low = unsafe { &*X86_PD_LOW.0.get() };
         return (pd_low[gb_slot].0[pd_idx] & 0x01) != 0;
+    }
+    // Check for 1 GiB PDPT leaf entry before searching 2 MiB PD pool.
+    let pdpt = unsafe { &*X86_PDPT.0.get() };
+    if (pdpt.0[gb_slot] & 0x81) == 0x81 {
+        return true;
     }
     // SAFETY: Single-core bootstrap read of static PD high pool.
     let pd_high_gb = unsafe { &*X86_PD_HIGH_GB.0.get() };
@@ -1009,12 +1054,25 @@ unsafe fn x86_wrmsr(msr: u32, val: u64) {
     }
 }
 
-/// Checks CPUID extended leaf `0x8000_0001` EDX bit 20 (NX/XD) and enables `IA32_EFER.NXE`
-/// (MSR `0xC000_0080` bit 11) when supported. Returns `1u64 << 63` if NX PTE bits are legal,
-/// or `0` otherwise so UC page entries never trigger a reserved-bit `#PF`.
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy)]
+struct X86CpuCaps {
+    nx_bit: u64,
+    pdpe1gb: bool,
+    phys_bits: u8,
+}
+
+/// Dynamically probes x86_64 CPUID extended leaves (`0x8000_0001` for `NX/XD` & `PDPE1GB`,
+/// `0x8000_0008` for `MAXPHYADDR`) and enables `IA32_EFER.NXE` (MSR `0xC000_0080` bit 11)
+/// when supported. Returns zero `nx_bit` otherwise so PTEs never trigger reserved-bit `#PF`.
 #[cfg(target_arch = "x86_64")]
 #[inline]
-unsafe fn x86_enable_nxe_if_supported() -> u64 {
+unsafe fn x86_probe_cpu_caps() -> X86CpuCaps {
+    let mut caps = X86CpuCaps {
+        nx_bit: 0,
+        pdpe1gb: false,
+        phys_bits: 39,
+    };
     let max_ext: u32;
     // SAFETY: CPUID is always available on x86_64; `rbx` is saved/restored for LLVM.
     unsafe {
@@ -1028,34 +1086,53 @@ unsafe fn x86_enable_nxe_if_supported() -> u64 {
             options(preserves_flags),
         );
     }
-    if max_ext < 0x8000_0001 {
-        return 0;
+    if max_ext >= 0x8000_0001 {
+        let ext_edx: u32;
+        // SAFETY: Extended leaf `0x8000_0001` is supported per `max_ext`.
+        unsafe {
+            core::arch::asm!(
+                "push rbx",
+                "cpuid",
+                "pop rbx",
+                inout("eax") 0x8000_0001u32 => _,
+                out("ecx") _,
+                out("edx") ext_edx,
+                options(preserves_flags),
+            );
+        }
+        caps.pdpe1gb = (ext_edx & (1u32 << 26)) != 0;
+        if (ext_edx & (1u32 << 20)) != 0 {
+            const IA32_EFER_MSR: u32 = 0xC000_0080;
+            const EFER_NXE: u64 = 1u64 << 11;
+            // SAFETY: CPU advertises NX support, guaranteeing `IA32_EFER` MSR exists.
+            let efer = unsafe { x86_rdmsr(IA32_EFER_MSR) };
+            if (efer & EFER_NXE) == 0 {
+                // SAFETY: Enable `IA32_EFER.NXE` before loading any page table with bit 63 set.
+                unsafe { x86_wrmsr(IA32_EFER_MSR, efer | EFER_NXE) };
+            }
+            caps.nx_bit = 1u64 << 63;
+        }
     }
-    let ext_edx: u32;
-    // SAFETY: Extended leaf `0x8000_0001` is supported per `max_ext`.
-    unsafe {
-        core::arch::asm!(
-            "push rbx",
-            "cpuid",
-            "pop rbx",
-            inout("eax") 0x8000_0001u32 => _,
-            out("ecx") _,
-            out("edx") ext_edx,
-            options(preserves_flags),
-        );
+    if max_ext >= 0x8000_0008 {
+        let addr_sizes: u32;
+        // SAFETY: Extended leaf `0x8000_0008` is supported per `max_ext`.
+        unsafe {
+            core::arch::asm!(
+                "push rbx",
+                "cpuid",
+                "pop rbx",
+                inout("eax") 0x8000_0008u32 => addr_sizes,
+                out("ecx") _,
+                out("edx") _,
+                options(preserves_flags),
+            );
+        }
+        let pb = (addr_sizes & 0xFF) as u8;
+        if (36..=52).contains(&pb) {
+            caps.phys_bits = pb;
+        }
     }
-    if (ext_edx & (1u32 << 20)) == 0 {
-        return 0;
-    }
-    const IA32_EFER_MSR: u32 = 0xC000_0080;
-    const EFER_NXE: u64 = 1u64 << 11;
-    // SAFETY: CPU advertises NX support, guaranteeing `IA32_EFER` MSR exists.
-    let efer = unsafe { x86_rdmsr(IA32_EFER_MSR) };
-    if (efer & EFER_NXE) == 0 {
-        // SAFETY: Enable `IA32_EFER.NXE` before loading any page table with bit 63 set.
-        unsafe { x86_wrmsr(IA32_EFER_MSR, efer | EFER_NXE) };
-    }
-    1u64 << 63
+    caps
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1076,8 +1153,9 @@ fn op_init_mmu_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
         // 0. Disable maskable firmware interrupts before switching IDT and CR3.
         core::arch::asm!("cli", options(nomem, nostack));
 
-        // 1. Verify NX support and enable IA32_EFER.NXE before setting bit 63 in any PTE.
-        let nx_bit = x86_enable_nxe_if_supported();
+        // 1. Dynamically probe CPUID (NX/XD, PDPE1GB, MAXPHYADDR) and enable IA32_EFER.NXE if supported.
+        let cpu_caps = x86_probe_cpu_caps();
+        let nx_bit = cpu_caps.nx_bit;
 
         // 2. Load 256-entry IDT using dynamic active CS selector + iretq stubs.
         let cs: u16;
@@ -1211,7 +1289,7 @@ fn op_init_mmu_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
         let mut r = 0usize;
         while r < ctx.handoff.region_count && r < ctx.handoff.regions.len() {
             let reg = ctx.handoff.regions[r];
-            mapped = mapped.saturating_add(map_x86_high_2m(
+            let add_2m = map_x86_high_2m(
                 reg.base,
                 reg.length,
                 reg.kind == 2,
@@ -1220,7 +1298,19 @@ fn op_init_mmu_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
                 pd_low,
                 pd_high,
                 pd_high_gb,
-            ));
+            );
+            mapped = mapped.saturating_add(add_2m);
+            // Future-proof fallback: if >32 GiB high-memory slots exhaust the 2 MiB PD pool,
+            // map remaining unmapped 1 GiB spans dynamically when CPUID advertises PDPE1GB.
+            if add_2m == 0 && reg.base >= (4u64 << 30) {
+                mapped = mapped.saturating_add(map_x86_high_1g_fallback(
+                    reg.base,
+                    reg.length,
+                    reg.kind == 2,
+                    cpu_caps,
+                    pdpt,
+                ));
+            }
             r += 1;
         }
         let mut s = 0usize;
@@ -1342,9 +1432,90 @@ fn op_init_mmu_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
         };
 
         if el == 2 {
-            core::arch::asm!("msr vbar_el2, {}", "isb", in(reg) vbar, options(nostack));
-            mapped = 64 * 512;
-        } else if el == 1 {
+            // Dynamically drop from EL2 to EL1h on any ARMv8/v9 system (zero board assumptions).
+            // First clean critical code/stack/runtime context to PoC before switching to EL1 with M=0,C=0,I=0.
+            let cnt = (*CRITICAL_MAP_COUNT.0.get()).min(MAX_CRITICAL_RANGES);
+            let crit_ranges = *CRITICAL_MAP_RANGES.0.get();
+            let mut c = 0usize;
+            while c < cnt {
+                aa64_clean_dcache_poc(crit_ranges[c].base, crit_ranges[c].size as usize);
+                c += 1;
+            }
+            let cur_sp: u64;
+            core::arch::asm!("mov {}, sp", out(reg) cur_sp, options(nomem, nostack));
+            aa64_clean_dcache_poc(cur_sp.saturating_sub(0x4_0000), 0x5_0000);
+            aa64_clean_dcache_poc(ctx_ptr as u64, core::mem::size_of::<SynthRuntimeCtx>());
+
+            let hcr_old: u64;
+            let cnthctl_old: u64;
+            let cptr_old: u64;
+            core::arch::asm!("mrs {}, hcr_el2", out(reg) hcr_old, options(nomem, nostack));
+            core::arch::asm!("mrs {}, cnthctl_el2", out(reg) cnthctl_old, options(nomem, nostack));
+            core::arch::asm!("mrs {}, cptr_el2", out(reg) cptr_old, options(nomem, nostack));
+
+            // RW=1 (bit 31: AArch64 EL1), clear TGE (bit 27) and E2H (bit 34) for standard EL1h layout.
+            let hcr_new: u64 = (hcr_old | (1u64 << 31)) & !((1u64 << 27) | (1u64 << 34));
+            // Enable EL1 physical counter & timer access (EL1PCTEN | EL1PCEN = 0x3).
+            let cnthctl_new: u64 = cnthctl_old | 0x3;
+            // Clear TFP (bit 10) and TCPAC (bit 31) so FP/SIMD/CPACR accesses do not trap to EL2.
+            let cptr_new: u64 = cptr_old & !((1u64 << 10) | (1u64 << 31));
+            // Standard EL1 RES1 bits with M=0, C=0, I=0 until our dynamic TTBR0_EL1 table is loaded.
+            let sctlr_init: u64 = 0x0000_0000_30D0_0800;
+            // Enable FP/SIMD at EL1 (CPACR_EL1.FPEN = 0b11).
+            let cpacr_init: u64 = 0x0000_0000_0030_0000;
+            // EL1h (0b0101) with D, A, I, F masked (0x3C0).
+            let spsr_el1h: u64 = 0x3C5;
+
+            let ctr_el0: u64;
+            core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr_el0, options(nomem, nostack, preserves_flags));
+            let line_sz: u64 = (4u64 << (((ctr_el0 >> 16) & 0xF) as u32)).max(16);
+
+            core::arch::asm!(
+                "msr vbar_el2, {vbar}",
+                "msr hcr_el2, {hcr}",
+                "msr cnthctl_el2, {cnthctl}",
+                "msr cntvoff_el2, xzr",
+                "msr cptr_el2, {cptr}",
+                "msr cpacr_el1, {cpacr}",
+                "msr sctlr_el1, {sctlr}",
+                // Clean active stack frame to PoC right before eret so EL1 (C=0) sees every spilled slot.
+                "sub x10, sp, #4096",
+                "add x11, sp, #8192",
+                "sub x9, {line}, #1",
+                "bic x10, x10, x9",
+                "1:",
+                "dc cvac, x10",
+                "add x10, x10, {line}",
+                "cmp x10, x11",
+                "b.lo 1b",
+                "dsb sy",
+                "mov x9, sp",
+                "msr sp_el1, x9",
+                "msr spsr_el2, {spsr}",
+                "adr x9, 2f",
+                "msr elr_el2, x9",
+                "isb",
+                "eret",
+                "2:",
+                vbar = in(reg) vbar,
+                hcr = in(reg) hcr_new,
+                cnthctl = in(reg) cnthctl_new,
+                cptr = in(reg) cptr_new,
+                cpacr = in(reg) cpacr_init,
+                sctlr = in(reg) sctlr_init,
+                spsr = in(reg) spsr_el1h,
+                line = in(reg) line_sz,
+                out("x9") _,
+                out("x10") _,
+                out("x11") _,
+                options(nostack),
+            );
+        }
+
+        // Re-verify active exception level after optional EL2 -> EL1h drop.
+        let post_el: u64;
+        core::arch::asm!("mrs {}, CurrentEL", out(reg) post_el, options(nomem, nostack));
+        if ((post_el >> 2) & 0x3) == 1 {
             core::arch::asm!("msr vbar_el1, {}", "isb", in(reg) vbar, options(nostack));
             let l1 = &mut *AA64_L1_TABLE.0.get();
             let l2_pool = &mut *AA64_L2_FB_TABLES.0.get();
@@ -1486,9 +1657,17 @@ fn op_init_mmu_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
                 core::mem::size_of::<[PtPage; AA64_L2_SLOTS]>(),
             );
 
+            // Dynamically probe physical address range from ID_AA64MMFR0_EL1.PARange (clamped to 48-bit).
+            let mmfr0: u64;
+            core::arch::asm!("mrs {}, id_aa64mmfr0_el1", out(reg) mmfr0, options(nomem, nostack));
+            let ips = (mmfr0 & 0xF).min(5);
             // T0SZ = 25 (39-bit VA, 4 KiB granule -> walk starts directly at L1, 512 GiB identity!).
             let mair: u64 = 0x0000_0000_0044_00FF;
-            let tcr: u64 = (25u64 << 0) | (0b01 << 8) | (0b01 << 10) | (0b11 << 12) | (0b101u64 << 32);
+            let tcr: u64 = (25u64 << 0) | (0b01 << 8) | (0b01 << 10) | (0b11 << 12) | (ips << 32);
+            let sctlr_cur: u64;
+            core::arch::asm!("mrs {}, sctlr_el1", out(reg) sctlr_cur, options(nomem, nostack));
+            // Enable MMU (M=bit 0), Data cache (C=bit 2), and Instruction cache (I=bit 12).
+            let sctlr_on: u64 = (sctlr_cur | 0x1005) & !(1u64 << 19); // Clear WXN so executable RAM runs
             core::arch::asm!(
                 "msr mair_el1, {mair}",
                 "msr tcr_el1, {tcr}",
@@ -1498,9 +1677,13 @@ fn op_init_mmu_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
                 "ic iallu",
                 "dsb ish",
                 "isb",
+                "msr sctlr_el1, {sctlr}",
+                "dsb ish",
+                "isb",
                 mair = in(reg) mair,
                 tcr = in(reg) tcr,
                 ttbr = in(reg) (l1 as *const PtPage as u64),
+                sctlr = in(reg) sctlr_on,
                 options(nostack),
             );
         }
@@ -1623,14 +1806,26 @@ fn op_init_mmu_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
             }
 
             let satp_val = (8u64 << 60) | ((root as *const PtPage as u64) >> 12);
+            let actual_satp: u64;
             core::arch::asm!(
                 "fence rw, rw",
-                "csrw satp, {}",
+                "csrw satp, {val}",
+                "csrr {out}, satp",
                 "sfence.vma zero, zero",
                 "fence.i",
-                in(reg) satp_val,
+                val = in(reg) satp_val,
+                out = out(reg) actual_satp,
                 options(nostack),
             );
+            // Dynamically verify hardware accepted Sv39 (mode == 8); otherwise remain safely in Bare mode.
+            if (actual_satp >> 60) != 8 {
+                core::arch::asm!(
+                    "csrw satp, zero",
+                    "sfence.vma zero, zero",
+                    "fence.i",
+                    options(nomem, nostack),
+                );
+            }
         }
         // Milestone 2 (Yellow): Immediately after satp / trap vector setup.
         diag_bar(*DIAG_FB_BASE.0.get(), *DIAG_FB_STRIDE.0.get(), 1, DIAG_YELLOW);
