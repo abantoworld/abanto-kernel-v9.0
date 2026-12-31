@@ -57,34 +57,31 @@ jobs:
       - name: 6. Verify AKB9 Header & Generated Artifacts
         run: |
           python3 -c '
-          import glob
-          akb_files = glob.glob("**/abanto-kernel.akb", recursive=True)
-          assert akb_files, "ERROR: abanto-kernel.akb not found!"
-          with open(akb_files[0], "rb") as f:
-              data = f.read()
-              assert data[:4] == b"\x7fELF", f"Not an ELF binary: {data[:4]!r}"
-              assert b"AKB9" in data, "AKB9 header missing inside kernel!"
-              print(f"Verified {akb_files[0]} (ELF64 + AKB9, {len(data)} bytes)")
+          from pathlib import Path
+          akb_path = Path("abanto-kernel-v9-workspace/dist/abanto-kernel.akb")
+          assert akb_path.exists(), f"ERROR: {akb_path} not found!"
+          data = akb_path.read_bytes()
+          assert data[:4] == b"\x7fELF", f"Not an ELF binary: {data[:4]!r}"
+          assert b"AKB9" in data, "AKB9 header missing inside kernel!"
+          print(f"Verified {akb_path} (ELF64 + AKB9, {len(data)} bytes)")
           '
 
       - name: 7. QEMU Bare-Metal Cold Boot & Zero-Knowledge Scan Test (x86_64 UEFI)
         run: |
-          IMG_PATH=$(find . -maxdepth 4 -name "*.img" | head -n 1)
+          IMG_PATH="abanto-kernel-v9-workspace/dist/abanto-v9-uefi.img"
           echo "Booting image: $IMG_PATH"
-          if [ -n "$IMG_PATH" ]; then
-            timeout 25s qemu-system-x86_64 \
-              -bios /usr/share/ovmf/OVMF.fd \
-              -machine q35 \
-              -m 512M \
-              -smp 4 \
-              -drive format=raw,file="$IMG_PATH" \
-              -usb -device qemu-xhci -device usb-kbd \
-              -display none \
-              -serial file:qemu_v9_boot.log \
-              -no-reboot || true
-            echo "=== QEMU Serial Boot Log ==="
-            cat qemu_v9_boot.log || true
-          fi
+          timeout 25s qemu-system-x86_64 \
+            -bios /usr/share/ovmf/OVMF.fd \
+            -machine q35 \
+            -m 512M \
+            -smp 4 \
+            -drive format=raw,file="$IMG_PATH" \
+            -usb -device qemu-xhci -device usb-kbd \
+            -display none \
+            -serial file:qemu_v9_boot.log \
+            -no-reboot || true
+          echo "=== QEMU Serial Boot Log ==="
+          cat qemu_v9_boot.log || true
 
       - name: 8. Upload AK v9.0 Build Artifacts & Boot Logs
         uses: actions/upload-artifact@v4
