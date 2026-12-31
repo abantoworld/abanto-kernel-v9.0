@@ -598,6 +598,9 @@ fn ensure_x86_pd_for_gb(
     pd_high: &mut [PtPage; 8],
     pd_high_gb: &mut [u16; 8],
 ) -> Option<&'static mut PtPage> {
+    if gb_slot >= 512 {
+        return None;
+    }
     if gb_slot < 4 {
         let ptr = (&mut pd_low[gb_slot]) as *mut PtPage;
         pdpt.0[gb_slot] = (ptr as u64) | 0x03;
@@ -611,6 +614,7 @@ fn ensure_x86_pd_for_gb(
         }
         if pd_high_gb[h] == 0xFFFF {
             pd_high_gb[h] = gb_slot as u16;
+            pd_high[h] = ZERO_PT;
             let ptr = (&mut pd_high[h]) as *mut PtPage;
             pdpt.0[gb_slot] = (ptr as u64) | 0x03;
             return Some(unsafe { &mut *ptr });
@@ -625,6 +629,7 @@ fn map_x86_high_2m(
     base: u64,
     size: u64,
     uc: bool,
+    nx_bit: u64,
     pdpt: &mut PtPage,
     pd_low: &mut [PtPage; 4],
     pd_high: &mut [PtPage; 8],
@@ -633,7 +638,7 @@ fn map_x86_high_2m(
     if base == 0 || size == 0 {
         return 0;
     }
-    let flags = if uc { 0x9B | (1u64 << 63) } else { 0x83 }; // P|RW|PS (+PWT|PCD|NX if UC)
+    let flags = if uc { 0x9B | nx_bit } else { 0x83 }; // P|RW|PWT|PCD|PS (+NX if supported)
     let start = base & !0x1F_FFFF;
     let end = base.saturating_add(size.max(0x1000)).saturating_add(0x1F_FFFF) & !0x1F_FFFF;
     let mut cur = start;
@@ -647,7 +652,10 @@ fn map_x86_high_2m(
                 pages = pages.saturating_add(512);
             }
         }
-        cur = cur.saturating_add(0x20_0000);
+        match cur.checked_add(0x20_0000) {
+            Some(next) => cur = next,
+            None => break,
+        }
     }
     pages
 }
@@ -673,6 +681,55 @@ unsafe fn x86_wrmsr(msr: u32, val: u64) {
     }
 }
 
+/// Checks CPUID extended leaf `0x8000_0001` EDX bit 20 (NX/XD) and enables `IA32_EFER.NXE`
+/// (MSR `0xC000_0080` bit 11) when supported. Returns `1u64 << 63` if NX PTE bits are legal,
+/// or `0` otherwise so UC page entries never trigger a reserved-bit `#PF`.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn x86_enable_nxe_if_supported() -> u64 {
+    let max_ext: u32;
+    // SAFETY: CPUID is always available on x86_64; `rbx` is saved/restored for LLVM.
+    unsafe {
+        core::arch::asm!(
+            "push rbx",
+            "cpuid",
+            "pop rbx",
+            inout("eax") 0x8000_0000u32 => max_ext,
+            out("ecx") _,
+            out("edx") _,
+            options(preserves_flags),
+        );
+    }
+    if max_ext < 0x8000_0001 {
+        return 0;
+    }
+    let ext_edx: u32;
+    // SAFETY: Extended leaf `0x8000_0001` is supported per `max_ext`.
+    unsafe {
+        core::arch::asm!(
+            "push rbx",
+            "cpuid",
+            "pop rbx",
+            inout("eax") 0x8000_0001u32 => _,
+            out("ecx") _,
+            out("edx") ext_edx,
+            options(preserves_flags),
+        );
+    }
+    if (ext_edx & (1u32 << 20)) == 0 {
+        return 0;
+    }
+    const IA32_EFER_MSR: u32 = 0xC000_0080;
+    const EFER_NXE: u64 = 1u64 << 11;
+    // SAFETY: CPU advertises NX support, guaranteeing `IA32_EFER` MSR exists.
+    let efer = unsafe { x86_rdmsr(IA32_EFER_MSR) };
+    if (efer & EFER_NXE) == 0 {
+        // SAFETY: Enable `IA32_EFER.NXE` before loading any page table with bit 63 set.
+        unsafe { x86_wrmsr(IA32_EFER_MSR, efer | EFER_NXE) };
+    }
+    1u64 << 63
+}
+
 #[cfg(target_arch = "x86_64")]
 extern "efiapi" fn op_init_mmu(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
     op_init_mmu_impl(ctx_ptr)
@@ -688,7 +745,13 @@ fn op_init_mmu_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
 
     #[cfg(target_arch = "x86_64")]
     unsafe {
-        // 1. Load 256-entry IDT using dynamic active CS selector + iretq stubs.
+        // 0. Disable maskable firmware interrupts before switching IDT and CR3.
+        core::arch::asm!("cli", options(nomem, nostack));
+
+        // 1. Verify NX support and enable IA32_EFER.NXE before setting bit 63 in any PTE.
+        let nx_bit = x86_enable_nxe_if_supported();
+
+        // 2. Load 256-entry IDT using dynamic active CS selector + iretq stubs.
         let cs: u16;
         core::arch::asm!("mov {0:x}, cs", out(reg) cs, options(nomem, nostack));
         let idt = &mut *X86_IDT.0.get();
@@ -715,7 +778,7 @@ fn op_init_mmu_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
         };
         core::arch::asm!("lidt [{}]", in(reg) &idtr, options(nostack));
 
-        // 2. Build 4KB-aligned identity page tables covering 0..4 GiB + >4 GiB RAM/MMIO.
+        // 3. Build 4KB-aligned identity page tables covering 0..4 GiB + >4 GiB GOP/RAM/MMIO.
         let pml4 = &mut *X86_PML4.0.get();
         let pdpt = &mut *X86_PDPT.0.get();
         let pd_low = &mut *X86_PD_LOW.0.get();
@@ -733,7 +796,7 @@ fn op_init_mmu_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
             while j < 512 {
                 let paddr = ((gb as u64) << 30) | ((j as u64) << 21);
                 let flags = if is_uc_2m_range(paddr, ctx) {
-                    0x9B | (1u64 << 63) // P|RW|PWT|PCD|PS|NX
+                    0x9B | nx_bit // P|RW|PWT|PCD|PS (+NX if supported)
                 } else {
                     0x83 // P|RW|PS
                 };
@@ -744,6 +807,22 @@ fn op_init_mmu_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
             gb += 1;
         }
 
+        // Prioritize GOP framebuffer high-memory mapping FIRST so the 8-slot pool is never exhausted before FB.
+        let fb_min_bytes = (ctx.handoff.fb.stride_pixels as u64)
+            .saturating_mul(ctx.handoff.fb.height as u64)
+            .saturating_mul(4);
+        let fb_map_size = ctx.handoff.fb.size_bytes.max(fb_min_bytes).max(0x20_0000);
+        mapped = mapped.saturating_add(map_x86_high_2m(
+            ctx.handoff.fb.phys_addr,
+            fb_map_size,
+            true,
+            nx_bit,
+            pdpt,
+            pd_low,
+            pd_high,
+            pd_high_gb,
+        ));
+
         let mut r = 0usize;
         while r < ctx.handoff.region_count && r < ctx.handoff.regions.len() {
             let reg = ctx.handoff.regions[r];
@@ -751,6 +830,7 @@ fn op_init_mmu_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
                 reg.base,
                 reg.length,
                 reg.kind == 2,
+                nx_bit,
                 pdpt,
                 pd_low,
                 pd_high,
@@ -758,15 +838,6 @@ fn op_init_mmu_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
             ));
             r += 1;
         }
-        mapped = mapped.saturating_add(map_x86_high_2m(
-            ctx.handoff.fb.phys_addr,
-            ctx.handoff.fb.size_bytes.max(0x20_0000),
-            true,
-            pdpt,
-            pd_low,
-            pd_high,
-            pd_high_gb,
-        ));
         let mut s = 0usize;
         while s < ctx.profile.segment_count as usize && s < abanto_abi::MAX_PCIE_SEGMENTS {
             let seg = ctx.profile.segments[s];
@@ -776,6 +847,7 @@ fn op_init_mmu_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
                     seg.ecam_base,
                     sz,
                     true,
+                    nx_bit,
                     pdpt,
                     pd_low,
                     pd_high,
@@ -795,6 +867,7 @@ fn op_init_mmu_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
                         bar.phys_addr,
                         bar.size,
                         true,
+                        nx_bit,
                         pdpt,
                         pd_low,
                         pd_high,
@@ -818,6 +891,7 @@ fn op_init_mmu_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
                         bar.phys_addr,
                         bar.size,
                         true,
+                        nx_bit,
                         pdpt,
                         pd_low,
                         pd_high,
@@ -1678,12 +1752,17 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
         let mode = unsafe { (*gop).mode };
         if !mode.is_null() && unsafe { !(*mode).info.is_null() } {
             let info = unsafe { &*(*mode).info };
+            let stride = info.pixels_per_scan_line.max(info.horizontal_resolution);
+            let min_bytes = (stride as u64)
+                .saturating_mul(info.vertical_resolution as u64)
+                .saturating_mul(4);
+            let reported_bytes = unsafe { (*mode).frame_buffer_size as u64 };
             ctx.handoff.fb = FbInfo {
                 phys_addr: unsafe { (*mode).frame_buffer_base },
-                size_bytes: unsafe { (*mode).frame_buffer_size as u64 },
+                size_bytes: reported_bytes.max(min_bytes),
                 width: info.horizontal_resolution,
                 height: info.vertical_resolution,
-                stride_pixels: info.pixels_per_scan_line,
+                stride_pixels: stride,
                 pixel_format: 32,
             };
         }

@@ -2641,7 +2641,2013 @@ name = "abanto-loader"
 path = "src/main.rs"
 test = false
 bench = false
-""",
+"""
+)
+
+reg(
+    "crates/abanto-loader/src/main.rs",
+    r"""
+#![no_std]
+#![no_main]
+#![deny(unsafe_op_in_unsafe_fn)]
+#![allow(private_interfaces)]
+
+//! Pure `#![no_std]` Self-Synthesizing Universal UEFI Bootstrapper (`BOOTX64.EFI`,
+//! `BOOTAA64.EFI`, `BOOTRISCV64.EFI`). Zero external crates, zero heap.
+
+mod scan;
+mod synth;
+
+use abanto_abi::{
+    ieee_crc32, Akb9FatHeader, Akb9IrHeader, BootHandoff, CapPerm, CapabilityToken,
+    DeviceClass, DriverAbiOp, DriverAbiRequest, FbInfo, GuiAbiHandshake, GuiSurfaceGrant,
+    HotPlugEvent, HotPlugKind, IpcMessage, IsaKind, KernelTelemetryView, MemRegion,
+    NativeCacheHeader, OsAbiOp, OsAbiRequest, SavedHardwareProfile, SpscRing, TelemetryNodeSummary,
+    ADM9_MAGIC, AOS9_MAGIC, AUI9_MAGIC, CACHE_STATUS_HIT, CACHE_STATUS_READY, GUI_ABI_VERSION,
+    MAX_TELEMETRY_NODES,
+};
+use core::cell::UnsafeCell;
+use core::ffi::c_void;
+use core::panic::PanicInfo;
+use core::ptr::{
+    copy_nonoverlapping, null_mut, read_unaligned, read_volatile, write_bytes, write_unaligned,
+    write_volatile,
+};
+use synth::{SynthEntryFn, SynthOps, SynthRuntimeCtx};
+
+type Status = usize;
+type Handle = *mut c_void;
+
+const EFI_SUCCESS: Status = 0;
+const EFI_ALLOCATE_ANY_PAGES: u32 = 0;
+const EFI_LOADER_CODE: u32 = 1;
+const EFI_LOADER_DATA: u32 = 2;
+const EFI_BOOT_SERVICES_CODE: u32 = 3;
+const EFI_BOOT_SERVICES_DATA: u32 = 4;
+const EFI_RUNTIME_SERVICES_CODE: u32 = 5;
+const EFI_RUNTIME_SERVICES_DATA: u32 = 6;
+const EFI_CONVENTIONAL_MEMORY: u32 = 7;
+const EFI_ACPI_RECLAIM_MEMORY: u32 = 9;
+const EFI_ACPI_MEMORY_NVS: u32 = 10;
+const EFI_MEMORY_MAPPED_IO: u32 = 11;
+const EFI_MEMORY_MAPPED_IO_PORT_SPACE: u32 = 12;
+const EFI_FILE_MODE_READ: u64 = 0x0000_0000_0000_0001;
+const EFI_FILE_MODE_WRITE: u64 = 0x0000_0000_0000_0002;
+const EFI_FILE_MODE_CREATE: u64 = 0x8000_0000_0000_0000;
+
+const ELF_MAGIC: [u8; 4] = [0x7F, b'E', b'L', b'F'];
+const ELFCLASS64: u8 = 2;
+const ELFDATA2LSB: u8 = 1;
+const ET_DYN: u16 = 3;
+const PT_LOAD: u32 = 1;
+const PT_DYNAMIC: u32 = 2;
+const DT_NULL: i64 = 0;
+const DT_RELA: i64 = 7;
+const DT_RELASZ: i64 = 8;
+const DT_RELAENT: i64 = 9;
+
+#[cfg(target_arch = "x86_64")]
+const R_RELATIVE: u32 = 8;
+#[cfg(target_arch = "aarch64")]
+const R_RELATIVE: u32 = 1027;
+#[cfg(target_arch = "riscv64")]
+const R_RELATIVE: u32 = 3;
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")))]
+const R_RELATIVE: u32 = 0;
+
+#[cfg(target_arch = "x86_64")]
+type ModOsEntryFn = extern "sysv64" fn(*mut OsAbiRequest) -> i32;
+#[cfg(not(target_arch = "x86_64"))]
+type ModOsEntryFn = extern "C" fn(*mut OsAbiRequest) -> i32;
+
+#[cfg(target_arch = "x86_64")]
+type ModDrvEntryFn = extern "sysv64" fn(*mut DriverAbiRequest) -> i32;
+#[cfg(not(target_arch = "x86_64"))]
+type ModDrvEntryFn = extern "C" fn(*mut DriverAbiRequest) -> i32;
+
+#[cfg(target_arch = "x86_64")]
+type ModGuiEntryFn = extern "sysv64" fn(*const GuiAbiHandshake) -> i32;
+#[cfg(not(target_arch = "x86_64"))]
+type ModGuiEntryFn = extern "C" fn(*const GuiAbiHandshake) -> i32;
+
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Guid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+const LOADED_IMAGE_GUID: Guid = Guid {
+    data1: 0x5B1B_31A1,
+    data2: 0x9562,
+    data3: 0x11D2,
+    data4: [0x8E, 0x3F, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B],
+};
+const SIMPLE_FS_GUID: Guid = Guid {
+    data1: 0x964E_5B22,
+    data2: 0x6459,
+    data3: 0x11D2,
+    data4: [0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B],
+};
+const FILE_INFO_GUID: Guid = Guid {
+    data1: 0x0957_6E92,
+    data2: 0x6D3F,
+    data3: 0x11D2,
+    data4: [0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B],
+};
+const GOP_GUID: Guid = Guid {
+    data1: 0x9042_A9DE,
+    data2: 0x23DC,
+    data3: 0x4A38,
+    data4: [0x96, 0xFB, 0x7A, 0xDE, 0xD0, 0x80, 0x51, 0x6A],
+};
+const ACPI_20_GUID: Guid = Guid {
+    data1: 0x8868_E871,
+    data2: 0xE4F1,
+    data3: 0x11D3,
+    data4: [0xBC, 0x22, 0x00, 0x80, 0xC7, 0x3C, 0x88, 0x81],
+};
+const ACPI_10_GUID: Guid = Guid {
+    data1: 0xEB9D_2D30,
+    data2: 0x2D88,
+    data3: 0x11D3,
+    data4: [0x9A, 0x16, 0x00, 0x90, 0x27, 0x3F, 0xC1, 0x4D],
+};
+const DTB_TABLE_GUID: Guid = Guid {
+    data1: 0xB1B6_21D5,
+    data2: 0xF19C,
+    data3: 0x41A5,
+    data4: [0x83, 0x0B, 0xD9, 0x15, 0x2C, 0x69, 0xAA, 0xE0],
+};
+
+#[repr(C)]
+struct EfiTableHeader {
+    signature: u64,
+    revision: u32,
+    header_size: u32,
+    crc32: u32,
+    reserved: u32,
+}
+
+#[repr(C)]
+struct EfiConfigurationTable {
+    vendor_guid: Guid,
+    vendor_table: *const c_void,
+}
+
+#[repr(C)]
+struct EfiSimpleTextOutput {
+    reset: extern "efiapi" fn(*mut EfiSimpleTextOutput, u8) -> Status,
+    output_string: extern "efiapi" fn(*mut EfiSimpleTextOutput, *const u16) -> Status,
+}
+
+#[repr(C)]
+struct EfiMemoryDescriptor {
+    ty: u32,
+    _pad: u32,
+    physical_start: u64,
+    virtual_start: u64,
+    number_of_pages: u64,
+    attribute: u64,
+}
+
+#[repr(C)]
+struct EfiBootServices {
+    hdr: EfiTableHeader,
+    raise_tpl: *const c_void,
+    restore_tpl: *const c_void,
+    allocate_pages: extern "efiapi" fn(u32, u32, usize, *mut u64) -> Status,
+    free_pages: extern "efiapi" fn(u64, usize) -> Status,
+    get_memory_map: extern "efiapi" fn(*mut usize, *mut u8, *mut usize, *mut usize, *mut u32) -> Status,
+    allocate_pool: extern "efiapi" fn(u32, usize, *mut *mut u8) -> Status,
+    free_pool: extern "efiapi" fn(*mut u8) -> Status,
+    _events_and_protocols: [*const c_void; 9],
+    handle_protocol: extern "efiapi" fn(Handle, *const Guid, *mut *mut c_void) -> Status,
+    _reserved_and_misc: [*const c_void; 9],
+    exit_boot_services: extern "efiapi" fn(Handle, usize) -> Status,
+    _misc2: [*const c_void; 10],
+    locate_protocol: extern "efiapi" fn(*const Guid, *mut c_void, *mut *mut c_void) -> Status,
+}
+
+#[repr(C)]
+struct EfiSystemTable {
+    hdr: EfiTableHeader,
+    firmware_vendor: *const u16,
+    firmware_revision: u32,
+    _pad: u32,
+    console_in_handle: Handle,
+    con_in: *mut c_void,
+    console_out_handle: Handle,
+    con_out: *mut EfiSimpleTextOutput,
+    standard_error_handle: Handle,
+    std_err: *mut EfiSimpleTextOutput,
+    runtime_services: *mut c_void,
+    boot_services: *mut EfiBootServices,
+    number_of_table_entries: usize,
+    configuration_table: *const EfiConfigurationTable,
+}
+
+#[repr(C)]
+struct EfiLoadedImage {
+    revision: u32,
+    _pad: u32,
+    parent_handle: Handle,
+    system_table: *mut EfiSystemTable,
+    device_handle: Handle,
+}
+
+#[repr(C)]
+struct EfiSimpleFileSystem {
+    revision: u64,
+    open_volume: extern "efiapi" fn(*mut EfiSimpleFileSystem, *mut *mut EfiFileProtocol) -> Status,
+}
+
+#[repr(C)]
+struct EfiFileProtocol {
+    revision: u64,
+    open: extern "efiapi" fn(*mut EfiFileProtocol, *mut *mut EfiFileProtocol, *const u16, u64, u64) -> Status,
+    close: extern "efiapi" fn(*mut EfiFileProtocol) -> Status,
+    delete: *const c_void,
+    read: extern "efiapi" fn(*mut EfiFileProtocol, *mut usize, *mut u8) -> Status,
+    write: extern "efiapi" fn(*mut EfiFileProtocol, *mut usize, *const u8) -> Status,
+    get_position: *const c_void,
+    set_position: *const c_void,
+    get_info: extern "efiapi" fn(*mut EfiFileProtocol, *const Guid, *mut usize, *mut u8) -> Status,
+}
+
+#[repr(C)]
+struct EfiFileInfo {
+    size: u64,
+    file_size: u64,
+    physical_size: u64,
+    _times: [u8; 48],
+    attribute: u64,
+    file_name: [u16; 128],
+}
+
+#[repr(C)]
+struct EfiGopModeInfo {
+    version: u32,
+    horizontal_resolution: u32,
+    vertical_resolution: u32,
+    pixel_format: u32,
+    _pixel_info: [u8; 16],
+    pixels_per_scan_line: u32,
+}
+
+#[repr(C)]
+struct EfiGopMode {
+    max_mode: u32,
+    mode: u32,
+    info: *mut EfiGopModeInfo,
+    size_of_info: usize,
+    frame_buffer_base: u64,
+    frame_buffer_size: usize,
+}
+
+#[repr(C)]
+struct EfiGop {
+    query_mode: *const c_void,
+    set_mode: *const c_void,
+    blt: *const c_void,
+    mode: *mut EfiGopMode,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Elf64Ehdr {
+    e_ident: [u8; 16],
+    e_type: u16,
+    e_machine: u16,
+    e_version: u32,
+    e_entry: u64,
+    e_phoff: u64,
+    e_shoff: u64,
+    e_flags: u32,
+    e_ehsize: u16,
+    e_phentsize: u16,
+    e_phnum: u16,
+    e_shentsize: u16,
+    e_shnum: u16,
+    e_shstrndx: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Elf64Phdr {
+    p_type: u32,
+    p_flags: u32,
+    p_offset: u64,
+    p_vaddr: u64,
+    p_paddr: u64,
+    p_filesz: u64,
+    p_memsz: u64,
+    p_align: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Elf64Dyn {
+    d_tag: i64,
+    d_val: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Elf64Rela {
+    r_offset: u64,
+    r_info: u64,
+    r_addend: i64,
+}
+
+struct StaticCell<T>(UnsafeCell<T>);
+// SAFETY: Single-core bootstrap state prior to OS handoff.
+unsafe impl<T> Sync for StaticCell<T> {}
+
+static SYNTH_CTX: StaticCell<SynthRuntimeCtx> = StaticCell(UnsafeCell::new(SynthRuntimeCtx {
+    handoff: BootHandoff::empty(),
+    profile: SavedHardwareProfile::empty(),
+    os_entry_addr: 0,
+    drv_entry_addr: 0,
+    gui_entry_addr: 0,
+    gui_fb_cap_slot: 0,
+    minted_caps: 0,
+    bound_drivers: 0,
+    mmu_mapped_pages: 0,
+    irq_vectors_configured: 0,
+    active_tasks: 0,
+    afs24_generation: 0,
+    hotplug_events: 0,
+    os_handoff_ok: 0,
+    mmu_ready: 0,
+    intc_timer_ready: 0,
+    hotplug_ready: 0,
+    cache_status: 0,
+    _pad0: [0; 3],
+    ir_inst_count: 0,
+    ir_crc32: 0,
+    synthesized_bytes: 0,
+    steps_executed: 0,
+    gui_rc: 0,
+    gui_frame_seq: 0,
+}));
+
+static NATIVE_CACHE_HDR: StaticCell<NativeCacheHeader> = StaticCell(UnsafeCell::new(NativeCacheHeader {
+    magic: [0; 8],
+    isa_id: 0,
+    ir_crc32: 0,
+    profile_crc32: 0,
+    synth_bytes: 0,
+    flags: 0,
+    header_crc32: 0,
+}));
+
+static GUI_EVENT_RING: SpscRing<IpcMessage, 64> = SpscRing::new();
+static MMAP_BUF: StaticCell<[u8; 65536]> = StaticCell(UnsafeCell::new([0u8; 65536]));
+static STORAGE_CAP: StaticCell<CapabilityToken> = StaticCell(UnsafeCell::new(CapabilityToken::empty()));
+
+// Zero-heap hardware MMU tables (4KB-aligned) + SMP per-core runqueues + CPU trap tables
+const MAX_SMP_CORES: usize = 16;
+static SMP_RUNQUEUE_LOAD: StaticCell<[u32; MAX_SMP_CORES]> = StaticCell(UnsafeCell::new([0u32; MAX_SMP_CORES]));
+
+#[repr(C, align(4096))]
+struct PtPage([u64; 512]);
+const ZERO_PT: PtPage = PtPage([0; 512]);
+
+#[cfg(target_arch = "x86_64")]
+static X86_PML4: StaticCell<PtPage> = StaticCell(UnsafeCell::new(ZERO_PT));
+#[cfg(target_arch = "x86_64")]
+static X86_PDPT: StaticCell<PtPage> = StaticCell(UnsafeCell::new(ZERO_PT));
+#[cfg(target_arch = "x86_64")]
+static X86_PD_LOW: StaticCell<[PtPage; 4]> = StaticCell(UnsafeCell::new([ZERO_PT; 4]));
+#[cfg(target_arch = "x86_64")]
+static X86_PD_HIGH: StaticCell<[PtPage; 8]> = StaticCell(UnsafeCell::new([ZERO_PT; 8]));
+#[cfg(target_arch = "x86_64")]
+static X86_PD_HIGH_GB: StaticCell<[u16; 8]> = StaticCell(UnsafeCell::new([0xFFFF; 8]));
+
+#[cfg(target_arch = "x86_64")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct X86IdtEntry {
+    offset_lo: u16,
+    selector: u16,
+    ist: u8,
+    type_attr: u8,
+    offset_mid: u16,
+    offset_hi: u32,
+    zero: u32,
+}
+
+#[cfg(target_arch = "x86_64")]
+#[repr(C, packed)]
+struct X86Idtr {
+    limit: u16,
+    base: u64,
+}
+
+#[cfg(target_arch = "x86_64")]
+static X86_IDT: StaticCell<[X86IdtEntry; 256]> = StaticCell(UnsafeCell::new([X86IdtEntry {
+    offset_lo: 0,
+    selector: 0,
+    ist: 0,
+    type_attr: 0,
+    offset_mid: 0,
+    offset_hi: 0,
+    zero: 0,
+}; 256]));
+
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    ".global ak_loader_x86_isr_noerr",
+    "ak_loader_x86_isr_noerr:",
+    "iretq",
+    ".global ak_loader_x86_isr_err",
+    "ak_loader_x86_isr_err:",
+    "add rsp, 8",
+    "iretq",
+);
+
+#[cfg(target_arch = "x86_64")]
+extern "C" {
+    fn ak_loader_x86_isr_noerr();
+    fn ak_loader_x86_isr_err();
+}
+
+#[cfg(target_arch = "aarch64")]
+static AA64_L1_TABLE: StaticCell<PtPage> = StaticCell(UnsafeCell::new(ZERO_PT));
+
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    ".balign 2048",
+    ".global ak_loader_aa64_vbar",
+    "ak_loader_aa64_vbar:",
+    ".rept 16",
+    "eret",
+    ".balign 128",
+    ".endr",
+);
+
+#[cfg(target_arch = "aarch64")]
+extern "C" {
+    static ak_loader_aa64_vbar: u8;
+}
+
+#[cfg(target_arch = "riscv64")]
+static RV64_SV39_ROOT: StaticCell<PtPage> = StaticCell(UnsafeCell::new(ZERO_PT));
+
+#[cfg(target_arch = "riscv64")]
+core::arch::global_asm!(
+    ".balign 4",
+    ".global ak_loader_rv64_stvec",
+    "ak_loader_rv64_stvec:",
+    "sret",
+);
+
+#[cfg(target_arch = "riscv64")]
+extern "C" {
+    static ak_loader_rv64_stvec: u8;
+}
+
+// ---------------------------------------------------------------------------
+// Cross-Module Driver Block Bridge (OS -> Bootloader -> abanto-drivers.adm)
+// ---------------------------------------------------------------------------
+
+#[cfg(target_arch = "x86_64")]
+extern "sysv64" fn block_write_bridge(tok: *const CapabilityToken, lba: u64, buf: *const u8, len: usize) -> i32 {
+    block_write_bridge_impl(tok, lba, buf, len)
+}
+#[cfg(not(target_arch = "x86_64"))]
+extern "C" fn block_write_bridge(tok: *const CapabilityToken, lba: u64, buf: *const u8, len: usize) -> i32 {
+    block_write_bridge_impl(tok, lba, buf, len)
+}
+
+fn block_write_bridge_impl(tok: *const CapabilityToken, lba: u64, buf: *const u8, len: usize) -> i32 {
+    if tok.is_null() {
+        return -1;
+    }
+    let ctx = unsafe { &*SYNTH_CTX.0.get() };
+    if ctx.drv_entry_addr == 0 {
+        return -2;
+    }
+    let mut req = DriverAbiRequest {
+        abi_version: GUI_ABI_VERSION,
+        op: DriverAbiOp::BlockWrite as u32,
+        result: 0,
+        bound_count: 0,
+        lba,
+        buf_len: len as u64,
+        token: unsafe { *tok },
+        hotplug: HotPlugEvent {
+            kind: HotPlugKind::PcieHotPlug,
+            attached: 1,
+            port_id: 0,
+            generation: ctx.profile.generation,
+            token: unsafe { *tok },
+        },
+        profile_ptr: &ctx.profile,
+        hid_ring: &GUI_EVENT_RING,
+        buf_ptr: buf,
+    };
+    let entry: ModDrvEntryFn = unsafe { core::mem::transmute(ctx.drv_entry_addr) };
+    entry(&mut req)
+}
+
+// ---------------------------------------------------------------------------
+// Host Runtime Operations Invoked Directly by Synthesized Native Machine Code
+// ---------------------------------------------------------------------------
+
+#[cfg(target_arch = "x86_64")]
+extern "efiapi" fn op_scan_check(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
+    op_scan_check_impl(ctx_ptr)
+}
+#[cfg(not(target_arch = "x86_64"))]
+extern "C" fn op_scan_check(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
+    op_scan_check_impl(ctx_ptr)
+}
+fn op_scan_check_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
+    let ctx = unsafe { &mut *ctx_ptr };
+    ctx.steps_executed = ctx.steps_executed.saturating_add(1);
+    if ctx.profile.verify() { 0 } else { -1 }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn is_uc_2m_range(addr: u64, ctx: &SynthRuntimeCtx) -> bool {
+    let p_end = addr.saturating_add(0x20_0000);
+    let overlaps = |base: u64, size: u64| -> bool {
+        if base == 0 {
+            return false;
+        }
+        let end = base.saturating_add(size.max(0x1000));
+        addr < end && base < p_end
+    };
+    if overlaps(ctx.handoff.fb.phys_addr, ctx.handoff.fb.size_bytes)
+        || overlaps(ctx.profile.intc_base, 0x1000)
+        || overlaps(ctx.profile.timer_base, 0x1000)
+        || overlaps(ctx.profile.ecam_base, 0x10_0000)
+    {
+        return true;
+    }
+    let mut s = 0usize;
+    while s < ctx.profile.segment_count as usize && s < abanto_abi::MAX_PCIE_SEGMENTS {
+        let seg = ctx.profile.segments[s];
+        if seg.active != 0 {
+            let sz = (seg.end_bus.saturating_sub(seg.start_bus) as u64 + 1) << 20;
+            if overlaps(seg.ecam_base, sz) {
+                return true;
+            }
+        }
+        s += 1;
+    }
+    let mut r = 0usize;
+    while r < ctx.handoff.region_count && r < ctx.handoff.regions.len() {
+        let reg = ctx.handoff.regions[r];
+        if reg.kind == 2 && overlaps(reg.base, reg.length) {
+            return true;
+        }
+        r += 1;
+    }
+    let ncnt = (ctx.profile.node_count as usize).min(abanto_abi::MAX_HARDWARE_NODES);
+    let mut n = 0usize;
+    while n < ncnt {
+        let mut b = 0usize;
+        while b < (ctx.profile.nodes[n].bar_count as usize).min(abanto_abi::MAX_MMIO_BARS) {
+            let bar = ctx.profile.nodes[n].bars[b];
+            if bar.active != 0 && overlaps(bar.phys_addr, bar.size) {
+                return true;
+            }
+            b += 1;
+        }
+        n += 1;
+    }
+    let dcnt = (ctx.handoff.device_count as usize).min(abanto_abi::MAX_UNIVERSAL_DEVICES);
+    let mut d = 0usize;
+    while d < dcnt {
+        let udev = &ctx.handoff.devices[d];
+        let bcnt = (udev.bar_count as usize).min(abanto_abi::MAX_MMIO_BARS);
+        let mut b = 0usize;
+        while b < bcnt {
+            let bar = udev.bars[b];
+            if bar.active != 0 && bar.is_io == 0 && overlaps(bar.phys_addr, bar.size) {
+                return true;
+            }
+            b += 1;
+        }
+        d += 1;
+    }
+    false
+}
+
+#[cfg(target_arch = "x86_64")]
+fn ensure_x86_pd_for_gb(
+    gb_slot: usize,
+    pdpt: &mut PtPage,
+    pd_low: &mut [PtPage; 4],
+    pd_high: &mut [PtPage; 8],
+    pd_high_gb: &mut [u16; 8],
+) -> Option<&'static mut PtPage> {
+    if gb_slot >= 512 {
+        return None;
+    }
+    if gb_slot < 4 {
+        let ptr = (&mut pd_low[gb_slot]) as *mut PtPage;
+        pdpt.0[gb_slot] = (ptr as u64) | 0x03;
+        return Some(unsafe { &mut *ptr });
+    }
+    let mut h = 0usize;
+    while h < 8 {
+        if pd_high_gb[h] == gb_slot as u16 {
+            let ptr = (&mut pd_high[h]) as *mut PtPage;
+            return Some(unsafe { &mut *ptr });
+        }
+        if pd_high_gb[h] == 0xFFFF {
+            pd_high_gb[h] = gb_slot as u16;
+            pd_high[h] = ZERO_PT;
+            let ptr = (&mut pd_high[h]) as *mut PtPage;
+            pdpt.0[gb_slot] = (ptr as u64) | 0x03;
+            return Some(unsafe { &mut *ptr });
+        }
+        h += 1;
+    }
+    None
+}
+
+#[cfg(target_arch = "x86_64")]
+fn map_x86_high_2m(
+    base: u64,
+    size: u64,
+    uc: bool,
+    nx_bit: u64,
+    pdpt: &mut PtPage,
+    pd_low: &mut [PtPage; 4],
+    pd_high: &mut [PtPage; 8],
+    pd_high_gb: &mut [u16; 8],
+) -> u32 {
+    if base == 0 || size == 0 {
+        return 0;
+    }
+    let flags = if uc { 0x9B | nx_bit } else { 0x83 }; // P|RW|PWT|PCD|PS (+NX if supported)
+    let start = base & !0x1F_FFFF;
+    let end = base.saturating_add(size.max(0x1000)).saturating_add(0x1F_FFFF) & !0x1F_FFFF;
+    let mut cur = start;
+    let mut pages = 0u32;
+    while cur < end && cur < (512u64 << 30) {
+        let gb_slot = (cur >> 30) as usize;
+        if gb_slot >= 4 {
+            let pd_idx = ((cur >> 21) & 0x1FF) as usize;
+            if let Some(pd) = ensure_x86_pd_for_gb(gb_slot, pdpt, pd_low, pd_high, pd_high_gb) {
+                pd.0[pd_idx] = cur | flags;
+                pages = pages.saturating_add(512);
+            }
+        }
+        match cur.checked_add(0x20_0000) {
+            Some(next) => cur = next,
+            None => break,
+        }
+    }
+    pages
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn x86_rdmsr(msr: u32) -> u64 {
+    let lo: u32;
+    let hi: u32;
+    unsafe {
+        core::arch::asm!("rdmsr", in("ecx") msr, out("eax") lo, out("edx") hi, options(nomem, nostack, preserves_flags));
+    }
+    ((hi as u64) << 32) | (lo as u64)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn x86_wrmsr(msr: u32, val: u64) {
+    let lo = (val & 0xFFFF_FFFF) as u32;
+    let hi = (val >> 32) as u32;
+    unsafe {
+        core::arch::asm!("wrmsr", in("ecx") msr, in("eax") lo, in("edx") hi, options(nomem, nostack, preserves_flags));
+    }
+}
+
+/// Checks CPUID extended leaf `0x8000_0001` EDX bit 20 (NX/XD) and enables `IA32_EFER.NXE`
+/// (MSR `0xC000_0080` bit 11) when supported. Returns `1u64 << 63` if NX PTE bits are legal,
+/// or `0` otherwise so UC page entries never trigger a reserved-bit `#PF`.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn x86_enable_nxe_if_supported() -> u64 {
+    let max_ext: u32;
+    // SAFETY: CPUID is always available on x86_64; `rbx` is saved/restored for LLVM.
+    unsafe {
+        core::arch::asm!(
+            "push rbx",
+            "cpuid",
+            "pop rbx",
+            inout("eax") 0x8000_0000u32 => max_ext,
+            out("ecx") _,
+            out("edx") _,
+            options(preserves_flags),
+        );
+    }
+    if max_ext < 0x8000_0001 {
+        return 0;
+    }
+    let ext_edx: u32;
+    // SAFETY: Extended leaf `0x8000_0001` is supported per `max_ext`.
+    unsafe {
+        core::arch::asm!(
+            "push rbx",
+            "cpuid",
+            "pop rbx",
+            inout("eax") 0x8000_0001u32 => _,
+            out("ecx") _,
+            out("edx") ext_edx,
+            options(preserves_flags),
+        );
+    }
+    if (ext_edx & (1u32 << 20)) == 0 {
+        return 0;
+    }
+    const IA32_EFER_MSR: u32 = 0xC000_0080;
+    const EFER_NXE: u64 = 1u64 << 11;
+    // SAFETY: CPU advertises NX support, guaranteeing `IA32_EFER` MSR exists.
+    let efer = unsafe { x86_rdmsr(IA32_EFER_MSR) };
+    if (efer & EFER_NXE) == 0 {
+        // SAFETY: Enable `IA32_EFER.NXE` before loading any page table with bit 63 set.
+        unsafe { x86_wrmsr(IA32_EFER_MSR, efer | EFER_NXE) };
+    }
+    1u64 << 63
+}
+
+#[cfg(target_arch = "x86_64")]
+extern "efiapi" fn op_init_mmu(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
+    op_init_mmu_impl(ctx_ptr)
+}
+#[cfg(not(target_arch = "x86_64"))]
+extern "C" fn op_init_mmu(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
+    op_init_mmu_impl(ctx_ptr)
+}
+fn op_init_mmu_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
+    let ctx = unsafe { &mut *ctx_ptr };
+    ctx.steps_executed = ctx.steps_executed.saturating_add(1);
+    let mut mapped: u32 = 0;
+
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        // 0. Disable maskable firmware interrupts before switching IDT and CR3.
+        core::arch::asm!("cli", options(nomem, nostack));
+
+        // 1. Verify NX support and enable IA32_EFER.NXE before setting bit 63 in any PTE.
+        let nx_bit = x86_enable_nxe_if_supported();
+
+        // 2. Load 256-entry IDT using dynamic active CS selector + iretq stubs.
+        let cs: u16;
+        core::arch::asm!("mov {0:x}, cs", out(reg) cs, options(nomem, nostack));
+        let idt = &mut *X86_IDT.0.get();
+        let noerr = ak_loader_x86_isr_noerr as usize as u64;
+        let err = ak_loader_x86_isr_err as usize as u64;
+        let mut vec = 0usize;
+        while vec < 256 {
+            let has_err = matches!(vec, 8 | 10 | 11 | 12 | 13 | 14 | 17 | 21 | 29 | 30);
+            let h = if has_err { err } else { noerr };
+            idt[vec] = X86IdtEntry {
+                offset_lo: (h & 0xFFFF) as u16,
+                selector: cs,
+                ist: 0,
+                type_attr: 0x8E,
+                offset_mid: ((h >> 16) & 0xFFFF) as u16,
+                offset_hi: (h >> 32) as u32,
+                zero: 0,
+            };
+            vec += 1;
+        }
+        let idtr = X86Idtr {
+            limit: (core::mem::size_of::<[X86IdtEntry; 256]>() - 1) as u16,
+            base: idt.as_ptr() as u64,
+        };
+        core::arch::asm!("lidt [{}]", in(reg) &idtr, options(nostack));
+
+        // 3. Build 4KB-aligned identity page tables covering 0..4 GiB + >4 GiB GOP/RAM/MMIO.
+        let pml4 = &mut *X86_PML4.0.get();
+        let pdpt = &mut *X86_PDPT.0.get();
+        let pd_low = &mut *X86_PD_LOW.0.get();
+        let pd_high = &mut *X86_PD_HIGH.0.get();
+        let pd_high_gb = &mut *X86_PD_HIGH_GB.0.get();
+        *pml4 = ZERO_PT;
+        *pdpt = ZERO_PT;
+        *pd_high_gb = [0xFFFF; 8];
+        pml4.0[0] = (pdpt as *const PtPage as u64) | 0x03;
+
+        let mut gb = 0usize;
+        while gb < 4 {
+            pdpt.0[gb] = (&pd_low[gb] as *const PtPage as u64) | 0x03;
+            let mut j = 0usize;
+            while j < 512 {
+                let paddr = ((gb as u64) << 30) | ((j as u64) << 21);
+                let flags = if is_uc_2m_range(paddr, ctx) {
+                    0x9B | nx_bit // P|RW|PWT|PCD|PS (+NX if supported)
+                } else {
+                    0x83 // P|RW|PS
+                };
+                pd_low[gb].0[j] = paddr | flags;
+                mapped = mapped.saturating_add(512);
+                j += 1;
+            }
+            gb += 1;
+        }
+
+        // Prioritize GOP framebuffer high-memory mapping FIRST so the 8-slot pool is never exhausted before FB.
+        let fb_min_bytes = (ctx.handoff.fb.stride_pixels as u64)
+            .saturating_mul(ctx.handoff.fb.height as u64)
+            .saturating_mul(4);
+        let fb_map_size = ctx.handoff.fb.size_bytes.max(fb_min_bytes).max(0x20_0000);
+        mapped = mapped.saturating_add(map_x86_high_2m(
+            ctx.handoff.fb.phys_addr,
+            fb_map_size,
+            true,
+            nx_bit,
+            pdpt,
+            pd_low,
+            pd_high,
+            pd_high_gb,
+        ));
+
+        let mut r = 0usize;
+        while r < ctx.handoff.region_count && r < ctx.handoff.regions.len() {
+            let reg = ctx.handoff.regions[r];
+            mapped = mapped.saturating_add(map_x86_high_2m(
+                reg.base,
+                reg.length,
+                reg.kind == 2,
+                nx_bit,
+                pdpt,
+                pd_low,
+                pd_high,
+                pd_high_gb,
+            ));
+            r += 1;
+        }
+        let mut s = 0usize;
+        while s < ctx.profile.segment_count as usize && s < abanto_abi::MAX_PCIE_SEGMENTS {
+            let seg = ctx.profile.segments[s];
+            if seg.active != 0 {
+                let sz = (seg.end_bus.saturating_sub(seg.start_bus) as u64 + 1) << 20;
+                mapped = mapped.saturating_add(map_x86_high_2m(
+                    seg.ecam_base,
+                    sz,
+                    true,
+                    nx_bit,
+                    pdpt,
+                    pd_low,
+                    pd_high,
+                    pd_high_gb,
+                ));
+            }
+            s += 1;
+        }
+        let ncnt = (ctx.profile.node_count as usize).min(abanto_abi::MAX_HARDWARE_NODES);
+        let mut n = 0usize;
+        while n < ncnt {
+            let mut b = 0usize;
+            while b < (ctx.profile.nodes[n].bar_count as usize).min(abanto_abi::MAX_MMIO_BARS) {
+                let bar = ctx.profile.nodes[n].bars[b];
+                if bar.active != 0 {
+                    mapped = mapped.saturating_add(map_x86_high_2m(
+                        bar.phys_addr,
+                        bar.size,
+                        true,
+                        nx_bit,
+                        pdpt,
+                        pd_low,
+                        pd_high,
+                        pd_high_gb,
+                    ));
+                }
+                b += 1;
+            }
+            n += 1;
+        }
+        let dcnt = (ctx.handoff.device_count as usize).min(abanto_abi::MAX_UNIVERSAL_DEVICES);
+        let mut d = 0usize;
+        while d < dcnt {
+            let udev = &ctx.handoff.devices[d];
+            let bcnt = (udev.bar_count as usize).min(abanto_abi::MAX_MMIO_BARS);
+            let mut b = 0usize;
+            while b < bcnt {
+                let bar = udev.bars[b];
+                if bar.active != 0 && bar.is_io == 0 {
+                    mapped = mapped.saturating_add(map_x86_high_2m(
+                        bar.phys_addr,
+                        bar.size,
+                        true,
+                        nx_bit,
+                        pdpt,
+                        pd_low,
+                        pd_high,
+                        pd_high_gb,
+                    ));
+                }
+                b += 1;
+            }
+            d += 1;
+        }
+        core::arch::asm!("mov cr3, {}", in(reg) (pml4 as *const PtPage as u64), options(nostack));
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        let cur_el: u64;
+        core::arch::asm!("mrs {}, CurrentEL", out(reg) cur_el, options(nomem, nostack));
+        let el = (cur_el >> 2) & 0x3;
+        let vbar = (&ak_loader_aa64_vbar as *const u8) as u64;
+        if el == 2 {
+            core::arch::asm!("msr vbar_el2, {}", "isb", in(reg) vbar, options(nostack));
+            mapped = 64 * 512;
+        } else if el == 1 {
+            core::arch::asm!("msr vbar_el1, {}", "isb", in(reg) vbar, options(nostack));
+            let l1 = &mut *AA64_L1_TABLE.0.get();
+            let mut gb = 0usize;
+            while gb < 64 {
+                let phys = (gb as u64) << 30;
+                let fb = ctx.handoff.fb.phys_addr;
+                let is_dev = fb >= phys && fb < phys.saturating_add(1u64 << 30);
+                let attr = if is_dev {
+                    0x01 | (1 << 10) | (1 << 2) | (1u64 << 54) | (1u64 << 53)
+                } else {
+                    0x01 | (1 << 10) | (0b11 << 8)
+                };
+                l1.0[gb] = phys | attr;
+                gb += 1;
+            }
+            let mair: u64 = 0x00FF;
+            let tcr: u64 = (16u64 << 0) | (0b01 << 8) | (0b01 << 10) | (0b11 << 12) | (0b101u64 << 32);
+            core::arch::asm!(
+                "msr mair_el1, {mair}",
+                "msr tcr_el1, {tcr}",
+                "msr ttbr0_el1, {ttbr}",
+                "dsb ish",
+                "tlbi vmalle1",
+                "isb",
+                mair = in(reg) mair,
+                tcr = in(reg) tcr,
+                ttbr = in(reg) (l1 as *const PtPage as u64),
+                options(nostack),
+            );
+            mapped = 64 * 512;
+        }
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    unsafe {
+        let stvec_addr = ((&ak_loader_rv64_stvec as *const u8) as u64) & !0x3;
+        core::arch::asm!("csrw stvec, {}", in(reg) stvec_addr, options(nostack));
+        let root = &mut *RV64_SV39_ROOT.0.get();
+        let mut i = 0usize;
+        while i < 64 {
+            let ppn = ((i as u64) << 18) << 10;
+            root.0[i] = ppn | 0xCF; // V|R|W|X|A|D
+            i += 1;
+        }
+        let satp_val = (8u64 << 60) | ((root as *const PtPage as u64) >> 12);
+        core::arch::asm!("csrw satp, {}", "sfence.vma zero, zero", in(reg) satp_val, options(nostack));
+        mapped = 64 * 512;
+    }
+
+    ctx.mmu_mapped_pages = mapped.max(1);
+    if ctx.handoff.region_count > 0 {
+        ctx.mmu_ready = 1;
+        0
+    } else {
+        -2
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+extern "efiapi" fn op_init_intc_timer(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
+    op_init_intc_timer_impl(ctx_ptr)
+}
+#[cfg(not(target_arch = "x86_64"))]
+extern "C" fn op_init_intc_timer(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
+    op_init_intc_timer_impl(ctx_ptr)
+}
+fn op_init_intc_timer_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
+    let ctx = unsafe { &mut *ctx_ptr };
+    ctx.steps_executed = ctx.steps_executed.saturating_add(1);
+    let intc = ctx.profile.intc_base;
+    let tmr = ctx.profile.timer_base;
+
+    match ctx.profile.isa {
+        IsaKind::X86_64 => {
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                // Check IA32_APIC_BASE MSR (0x1B) bit 10 (x2APIC): never access MMIO LAPIC if set!
+                let apic_msr = x86_rdmsr(0x1B);
+                if (apic_msr & (1 << 10)) != 0 {
+                    let svr = x86_rdmsr(0x80F) as u32;
+                    x86_wrmsr(0x80F, (svr | (1 << 8) | 0xFF) as u64);
+                } else if intc != 0 {
+                    let cur = read_volatile((intc + 0x00F0) as *const u32);
+                    write_volatile((intc + 0x00F0) as *mut u32, cur | (1 << 8) | 0xFF);
+                }
+            }
+            if tmr != 0 {
+                // Enable HPET main counter dynamically from ACPI HPET table
+                unsafe {
+                    let cfg = read_volatile((tmr + 0x0010) as *const u32);
+                    write_volatile((tmr + 0x0010) as *mut u32, cfg | 1);
+                }
+            }
+        }
+        IsaKind::AArch64 => {
+            if intc != 0 {
+                unsafe { write_volatile(intc as *mut u32, 0x0000_0037) };
+            }
+        }
+        IsaKind::RiscV64 => {
+            if intc != 0 {
+                unsafe { write_volatile((intc + 0x0020_0000) as *mut u32, 0) };
+            }
+        }
+        IsaKind::Unknown => {}
+    }
+
+    let mut irqs: u32 = 1; // At least system timer vector
+    let mut i = 0usize;
+    let ncnt = (ctx.profile.node_count as usize).min(abanto_abi::MAX_HARDWARE_NODES);
+    while i < ncnt {
+        if ctx.profile.nodes[i].irq_vector > 0 && ctx.profile.nodes[i].irq_vector < 0xFF {
+            irqs = irqs.saturating_add(1);
+        }
+        i += 1;
+    }
+    ctx.irq_vectors_configured = irqs;
+    ctx.intc_timer_ready = 1;
+    0
+}
+
+#[cfg(target_arch = "x86_64")]
+extern "efiapi" fn op_init_smp_sched(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
+    op_init_smp_sched_impl(ctx_ptr)
+}
+#[cfg(not(target_arch = "x86_64"))]
+extern "C" fn op_init_smp_sched(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
+    op_init_smp_sched_impl(ctx_ptr)
+}
+fn op_init_smp_sched_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
+    let ctx = unsafe { &mut *ctx_ptr };
+    ctx.steps_executed = ctx.steps_executed.saturating_add(1);
+    let cores = (ctx.profile.smp_cpu_count as usize).max(1).min(MAX_SMP_CORES);
+    let loads = unsafe { &mut *SMP_RUNQUEUE_LOAD.0.get() };
+    *loads = [0; MAX_SMP_CORES];
+    // Core services (OS, Drivers, GUI) + sandboxed .aep apps (firefox.aep, terminal.aep)
+    let tasks: u32 = 5;
+    let mut t = 0usize;
+    while t < tasks as usize {
+        let core_id = t % cores;
+        loads[core_id] = loads[core_id].saturating_add(1);
+        t += 1;
+    }
+    ctx.active_tasks = tasks;
+    0
+}
+
+#[cfg(target_arch = "x86_64")]
+extern "efiapi" fn op_mint_caps(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
+    op_mint_caps_impl(ctx_ptr)
+}
+#[cfg(not(target_arch = "x86_64"))]
+extern "C" fn op_mint_caps(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
+    op_mint_caps_impl(ctx_ptr)
+}
+fn op_mint_caps_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
+    let ctx = unsafe { &mut *ctx_ptr };
+    ctx.steps_executed = ctx.steps_executed.saturating_add(1);
+    let ncnt = (ctx.profile.node_count as usize).min(abanto_abi::MAX_HARDWARE_NODES);
+    let mut minted: u32 = 1; // Slot 1 = GUI framebuffer FB_PRESENT
+    let mut first_storage = CapabilityToken::empty();
+
+    let mut i = 0usize;
+    while i < ncnt {
+        let cls = ctx.profile.nodes[i].logical_class;
+        let perms = match cls {
+            DeviceClass::StorageNvme | DeviceClass::StorageAhci | DeviceClass::StorageUfs => {
+                CapPerm::MMIO_READ | CapPerm::MMIO_WRITE | CapPerm::DMA_SUBMIT | CapPerm::FS_READ | CapPerm::FS_WRITE
+            }
+            DeviceClass::UsbXhci | DeviceClass::UsbHid => {
+                CapPerm::MMIO_READ | CapPerm::MMIO_WRITE | CapPerm::IRQ_WAIT | CapPerm::IPC_SEND
+            }
+            DeviceClass::NetworkEth | DeviceClass::NetworkWifi => {
+                CapPerm::MMIO_READ | CapPerm::MMIO_WRITE | CapPerm::DMA_SUBMIT | CapPerm::IRQ_WAIT
+            }
+            DeviceClass::DisplayGpu => {
+                CapPerm::MMIO_READ | CapPerm::MMIO_WRITE | CapPerm::FB_PRESENT
+            }
+            _ => CapPerm::MMIO_READ | CapPerm::MMIO_WRITE | CapPerm::IRQ_WAIT | CapPerm::DMA_SUBMIT,
+        };
+        let tok = CapabilityToken {
+            slot_id: (i as u32) + 2,
+            generation: ctx.profile.generation,
+            perms,
+            node_index: i as u16,
+            class: cls as u8,
+            active: 1,
+            mmio_base: ctx.profile.nodes[i].bars[0].phys_addr,
+            mmio_size: ctx.profile.nodes[i].bars[0].size,
+            irq_vector: ctx.profile.nodes[i].irq_vector,
+            nonce: ctx.profile.crc32 ^ ((i as u32) + 0xA9),
+        };
+        ctx.profile.nodes[i].cap = tok;
+        if first_storage.active == 0
+            && (cls == DeviceClass::StorageNvme || cls == DeviceClass::StorageAhci || cls == DeviceClass::StorageUfs)
+        {
+            first_storage = tok;
+        }
+        minted = minted.saturating_add(1);
+        i += 1;
+    }
+    ctx.profile.seal();
+    unsafe { *STORAGE_CAP.0.get() = first_storage };
+    ctx.gui_fb_cap_slot = 1;
+    ctx.minted_caps = minted;
+    0
+}
+
+#[cfg(target_arch = "x86_64")]
+extern "efiapi" fn op_bind_drivers(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
+    op_bind_drivers_impl(ctx_ptr)
+}
+#[cfg(not(target_arch = "x86_64"))]
+extern "C" fn op_bind_drivers(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
+    op_bind_drivers_impl(ctx_ptr)
+}
+fn op_bind_drivers_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
+    let ctx = unsafe { &mut *ctx_ptr };
+    ctx.steps_executed = ctx.steps_executed.saturating_add(1);
+    if ctx.drv_entry_addr != 0 {
+        let mut req = DriverAbiRequest {
+            abi_version: GUI_ABI_VERSION,
+            op: DriverAbiOp::BindAll as u32,
+            result: 0,
+            bound_count: 0,
+            lba: 0,
+            buf_len: 0,
+            token: CapabilityToken::empty(),
+            hotplug: HotPlugEvent {
+                kind: HotPlugKind::PcieHotPlug,
+                attached: 1,
+                port_id: 0,
+                generation: ctx.profile.generation,
+                token: CapabilityToken::empty(),
+            },
+            profile_ptr: &ctx.profile,
+            hid_ring: &GUI_EVENT_RING,
+            buf_ptr: core::ptr::null(),
+        };
+        let entry: ModDrvEntryFn = unsafe { core::mem::transmute(ctx.drv_entry_addr) };
+        let rc = entry(&mut req);
+        ctx.bound_drivers = req.bound_count;
+        return rc;
+    }
+    ctx.bound_drivers = ctx.profile.node_count;
+    0
+}
+
+#[cfg(target_arch = "x86_64")]
+extern "efiapi" fn op_hotplug_daemon(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
+    op_hotplug_daemon_impl(ctx_ptr)
+}
+#[cfg(not(target_arch = "x86_64"))]
+extern "C" fn op_hotplug_daemon(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
+    op_hotplug_daemon_impl(ctx_ptr)
+}
+fn op_hotplug_daemon_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
+    let ctx = unsafe { &mut *ctx_ptr };
+    ctx.steps_executed = ctx.steps_executed.saturating_add(1);
+    if ctx.drv_entry_addr != 0 {
+        let mut xhci_tok = CapabilityToken::empty();
+        let ncnt = (ctx.profile.node_count as usize).min(abanto_abi::MAX_HARDWARE_NODES);
+        let mut i = 0usize;
+        while i < ncnt {
+            let cls = ctx.profile.nodes[i].logical_class;
+            if cls == DeviceClass::UsbXhci || cls == DeviceClass::UsbHid {
+                xhci_tok = ctx.profile.nodes[i].cap;
+                break;
+            }
+            i += 1;
+        }
+        let mut req = DriverAbiRequest {
+            abi_version: GUI_ABI_VERSION,
+            op: DriverAbiOp::PollHid as u32,
+            result: 0,
+            bound_count: 0,
+            lba: 0,
+            buf_len: 0,
+            token: xhci_tok,
+            hotplug: HotPlugEvent {
+                kind: HotPlugKind::XhciPortChange,
+                attached: 1,
+                port_id: 1,
+                generation: ctx.profile.generation,
+                token: xhci_tok,
+            },
+            profile_ptr: &ctx.profile,
+            hid_ring: &GUI_EVENT_RING,
+            buf_ptr: core::ptr::null(),
+        };
+        let entry: ModDrvEntryFn = unsafe { core::mem::transmute(ctx.drv_entry_addr) };
+        let _ = entry(&mut req);
+        ctx.hotplug_events = req.bound_count;
+    }
+    ctx.hotplug_ready = 1;
+    0
+}
+
+#[cfg(target_arch = "x86_64")]
+extern "efiapi" fn op_emit_serial(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
+    op_emit_serial_impl(ctx_ptr)
+}
+#[cfg(not(target_arch = "x86_64"))]
+extern "C" fn op_emit_serial(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
+    op_emit_serial_impl(ctx_ptr)
+}
+fn op_emit_serial_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
+    let ctx = unsafe { &mut *ctx_ptr };
+    ctx.steps_executed = ctx.steps_executed.saturating_add(1);
+    scan::emit_dynamic_serial(
+        ctx.handoff.serial_addr_space,
+        ctx.handoff.serial_base,
+        b"[ABANTO-KERNEL v9.0] AKB9-IR synthesized native OS (MMU+INTC+SMP+ADM+AFS24) active.\r\n",
+    );
+    0
+}
+
+#[cfg(target_arch = "x86_64")]
+extern "efiapi" fn op_handoff_os(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
+    op_handoff_os_impl(ctx_ptr)
+}
+#[cfg(not(target_arch = "x86_64"))]
+extern "C" fn op_handoff_os(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
+    op_handoff_os_impl(ctx_ptr)
+}
+fn op_handoff_os_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
+    let ctx = unsafe { &mut *ctx_ptr };
+    ctx.steps_executed = ctx.steps_executed.saturating_add(1);
+    if ctx.os_entry_addr != 0 {
+        let storage_cap = unsafe { *STORAGE_CAP.0.get() };
+        let entry: ModOsEntryFn = unsafe { core::mem::transmute(ctx.os_entry_addr) };
+
+        let mut init_req = OsAbiRequest {
+            abi_version: GUI_ABI_VERSION,
+            op: OsAbiOp::InitSmp as u32,
+            smp_cpu_count: ctx.profile.smp_cpu_count,
+            _pad: [0; 3],
+            result: 0,
+            afs24_generation: 0,
+            active_procs: 0,
+            storage_cap,
+            profile_ptr: &ctx.profile,
+            cache_ptr: unsafe { &*NATIVE_CACHE_HDR.0.get() },
+            block_write_addr: block_write_bridge as usize as u64,
+        };
+        let _ = entry(&mut init_req);
+
+        let mut persist_req = init_req;
+        persist_req.op = OsAbiOp::Afs24Persist as u32;
+        let _ = entry(&mut persist_req);
+
+        let mut spawn_req = persist_req;
+        spawn_req.op = OsAbiOp::SpawnAep as u32;
+        let _ = entry(&mut spawn_req);
+
+        ctx.afs24_generation = spawn_req.afs24_generation;
+        if spawn_req.active_procs > ctx.active_tasks {
+            ctx.active_tasks = spawn_req.active_procs;
+        }
+    }
+    ctx.os_handoff_ok = 1;
+    0
+}
+
+#[cfg(target_arch = "x86_64")]
+extern "efiapi" fn op_handoff_gui(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
+    op_handoff_gui_impl(ctx_ptr)
+}
+#[cfg(not(target_arch = "x86_64"))]
+extern "C" fn op_handoff_gui(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
+    op_handoff_gui_impl(ctx_ptr)
+}
+fn op_handoff_gui_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
+    let ctx = unsafe { &mut *ctx_ptr };
+    ctx.steps_executed = ctx.steps_executed.saturating_add(1);
+    if ctx.gui_entry_addr == 0 || ctx.handoff.fb.phys_addr == 0 {
+        ctx.gui_rc = -10;
+        return -10;
+    }
+
+    let mut total_ram_bytes: u64 = 0;
+    let mut r = 0usize;
+    while r < ctx.handoff.region_count && r < ctx.handoff.regions.len() {
+        let reg = ctx.handoff.regions[r];
+        if reg.kind == 1 || reg.kind == 3 {
+            total_ram_bytes = total_ram_bytes.saturating_add(reg.length);
+        }
+        r += 1;
+    }
+
+    let mut tel = KernelTelemetryView::empty();
+    tel.isa = ctx.profile.isa;
+    tel.kaslr_active = ctx.handoff.kaslr_active;
+    tel.cache_status = ctx.cache_status;
+    tel.kernel_is_ir = 1;
+    tel.smp_cpu_count = ctx.profile.smp_cpu_count.max(1);
+    tel.mmu_isolated = ctx.mmu_ready;
+    tel.intc_timer_ready = ctx.intc_timer_ready;
+    tel.hotplug_ready = ctx.hotplug_ready;
+    tel.node_count = ctx.profile.node_count;
+    tel.bound_drivers = ctx.bound_drivers;
+    tel.afs24_generation = ctx.afs24_generation.max(1);
+    tel.mmu_mapped_pages = ctx.mmu_mapped_pages;
+    tel.irq_vectors_configured = ctx.irq_vectors_configured;
+    tel.active_tasks = ctx.active_tasks.max(5);
+    tel.hid_events_queued = GUI_EVENT_RING.len() as u32;
+    tel.total_ram_mb = total_ram_bytes / (1024 * 1024);
+    tel.rsdp_or_dtb_phys = if ctx.handoff.rsdp_phys != 0 {
+        ctx.handoff.rsdp_phys
+    } else {
+        ctx.handoff.dtb_phys
+    };
+    tel.ecam_base = ctx.profile.ecam_base;
+    tel.intc_base = ctx.profile.intc_base;
+    tel.timer_base = ctx.profile.timer_base;
+    tel.profile_crc32 = ctx.profile.crc32;
+    tel.ir_inst_count = ctx.ir_inst_count;
+    tel.ir_crc32 = ctx.ir_crc32;
+    tel.synthesized_bytes = ctx.synthesized_bytes;
+
+    let shown = (ctx.profile.node_count as usize).min(MAX_TELEMETRY_NODES);
+    let mut i = 0usize;
+    while i < shown {
+        let n = ctx.profile.nodes[i];
+        tel.nodes[i] = TelemetryNodeSummary {
+            bus: n.bus,
+            dev: n.device,
+            func: n.function,
+            logical_class: n.logical_class,
+            irq_vector: n.irq_vector,
+            bar0_phys: n.bars[0].phys_addr,
+        };
+        i += 1;
+    }
+
+    let fb_cap = CapabilityToken {
+        slot_id: ctx.gui_fb_cap_slot,
+        generation: ctx.profile.generation,
+        perms: CapPerm::MMIO_READ | CapPerm::MMIO_WRITE | CapPerm::FB_PRESENT,
+        node_index: 0,
+        class: DeviceClass::DisplayGpu as u8,
+        active: 1,
+        mmio_base: ctx.handoff.fb.phys_addr,
+        mmio_size: ctx.handoff.fb.size_bytes,
+        irq_vector: 0,
+        nonce: ctx.profile.crc32,
+    };
+
+    let handshake = GuiAbiHandshake {
+        abi_version: GUI_ABI_VERSION,
+        frame_seq: ctx.gui_frame_seq,
+        surface: GuiSurfaceGrant {
+            cap: fb_cap,
+            fb: ctx.handoff.fb,
+            hid_event_ring: &GUI_EVENT_RING as *const _,
+        },
+        telemetry: tel,
+    };
+
+    let entry: ModGuiEntryFn = unsafe { core::mem::transmute(ctx.gui_entry_addr) };
+    let rc = entry(&handshake);
+    ctx.gui_rc = rc;
+    rc
+}
+
+#[cfg(target_arch = "x86_64")]
+extern "efiapi" fn op_enter_idle_tick(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
+    op_enter_idle_tick_impl(ctx_ptr)
+}
+#[cfg(not(target_arch = "x86_64"))]
+extern "C" fn op_enter_idle_tick(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
+    op_enter_idle_tick_impl(ctx_ptr)
+}
+fn op_enter_idle_tick_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
+    let ctx = unsafe { &mut *ctx_ptr };
+    let _ = op_hotplug_daemon_impl(ctx_ptr);
+    ctx.gui_frame_seq = ctx.gui_frame_seq.wrapping_add(1).max(1);
+    let _ = op_handoff_gui_impl(ctx_ptr);
+    let mut spin = 0u32;
+    while spin < 256 {
+        core::hint::spin_loop();
+        spin += 1;
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// UEFI Helpers
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn active_isa() -> (IsaKind, u32) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        return (IsaKind::X86_64, abanto_abi::ISA_X86_64);
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        return (IsaKind::AArch64, abanto_abi::ISA_AARCH64);
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        return (IsaKind::RiscV64, abanto_abi::ISA_RISCV64);
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")))]
+    {
+        (IsaKind::Unknown, 0)
+    }
+}
+
+fn puts(st: *mut EfiSystemTable, ascii: &[u8]) {
+    let mut u16buf = [0u16; 128];
+    let n = ascii.len().min(u16buf.len() - 1);
+    let mut i = 0usize;
+    while i < n {
+        u16buf[i] = ascii[i] as u16;
+        i += 1;
+    }
+    u16buf[n] = 0;
+    // SAFETY: `st` and `con_out` are valid while UEFI boot services are active.
+    unsafe {
+        if !st.is_null() && !(*st).con_out.is_null() {
+            let _ = ((*(*st).con_out).output_string)((*st).con_out, u16buf.as_ptr());
+        }
+    }
+}
+
+fn read_uefi_file(
+    bs: *mut EfiBootServices,
+    root: *mut EfiFileProtocol,
+    path_u16: *const u16,
+) -> Option<(*mut u8, usize)> {
+    let mut file: *mut EfiFileProtocol = null_mut();
+    if unsafe { ((*root).open)(root, &mut file, path_u16, EFI_FILE_MODE_READ, 0) } != EFI_SUCCESS
+        || file.is_null()
+    {
+        return None;
+    }
+    let mut info_buf = EfiFileInfo {
+        size: 0,
+        file_size: 0,
+        physical_size: 0,
+        _times: [0u8; 48],
+        attribute: 0,
+        file_name: [0u16; 128],
+    };
+    let mut info_size = core::mem::size_of::<EfiFileInfo>();
+    let info_status = unsafe {
+        ((*file).get_info)(
+            file,
+            &FILE_INFO_GUID,
+            &mut info_size,
+            (&mut info_buf as *mut EfiFileInfo).cast::<u8>(),
+        )
+    };
+    if info_status != EFI_SUCCESS || info_buf.file_size == 0 {
+        unsafe { let _ = ((*file).close)(file); }
+        return None;
+    }
+    let fsize = info_buf.file_size as usize;
+    let mut buf: *mut u8 = null_mut();
+    if unsafe { ((*bs).allocate_pool)(EFI_LOADER_DATA, fsize, &mut buf) } != EFI_SUCCESS
+        || buf.is_null()
+    {
+        unsafe { let _ = ((*file).close)(file); }
+        return None;
+    }
+    let mut read_len = fsize;
+    let rd_status = unsafe { ((*file).read)(file, &mut read_len, buf) };
+    unsafe { let _ = ((*file).close)(file); }
+    if rd_status != EFI_SUCCESS || read_len != fsize {
+        unsafe { let _ = ((*bs).free_pool)(buf); }
+        return None;
+    }
+    Some((buf, fsize))
+}
+
+fn try_write_uefi_file(root: *mut EfiFileProtocol, path_u16: *const u16, data: &[u8]) {
+    let mut file: *mut EfiFileProtocol = null_mut();
+    let mode = EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE;
+    if unsafe { ((*root).open)(root, &mut file, path_u16, mode, 0) } != EFI_SUCCESS || file.is_null() {
+        return;
+    }
+    let mut sz = data.len();
+    let _ = unsafe { ((*file).write)(file, &mut sz, data.as_ptr()) };
+    let _ = unsafe { ((*file).close)(file) };
+}
+
+fn unwrap_fat_slice(container: &[u8], expected_magic: [u8; 4], isa_id: u32) -> Option<&[u8]> {
+    if container.len() < core::mem::size_of::<Akb9FatHeader>() {
+        return None;
+    }
+    let magic = unsafe { read_unaligned(container.as_ptr().cast::<[u8; 4]>()) };
+    if magic != expected_magic {
+        return None;
+    }
+    let fat: Akb9FatHeader = unsafe { read_unaligned(container.as_ptr().cast::<Akb9FatHeader>()) };
+    if !fat.verify(expected_magic, container.len() as u64) {
+        return None;
+    }
+    let desc = fat.find_slice(isa_id)?;
+    let off = desc.offset as usize;
+    let end = off.checked_add(desc.size as usize)?;
+    if end > container.len() {
+        return None;
+    }
+    let slice = &container[off..end];
+    if ieee_crc32(slice) != desc.crc32 {
+        return None;
+    }
+    Some(slice)
+}
+
+fn load_elf64_pie_exec(bs: *mut EfiBootServices, slice: &[u8]) -> Option<u64> {
+    if slice.len() < core::mem::size_of::<Elf64Ehdr>() {
+        return None;
+    }
+    let ehdr: Elf64Ehdr = unsafe { read_unaligned(slice.as_ptr().cast::<Elf64Ehdr>()) };
+    if ehdr.e_ident[0..4] != ELF_MAGIC
+        || ehdr.e_ident[4] != ELFCLASS64
+        || ehdr.e_ident[5] != ELFDATA2LSB
+        || ehdr.e_type != ET_DYN
+        || ehdr.e_phnum == 0
+        || (ehdr.e_phentsize as usize) < core::mem::size_of::<Elf64Phdr>()
+    {
+        return None;
+    }
+    let ph_end = (ehdr.e_phoff as usize)
+        .checked_add((ehdr.e_phnum as usize).checked_mul(ehdr.e_phentsize as usize)?)?;
+    if ph_end > slice.len() {
+        return None;
+    }
+    let mut max_vaddr = 0usize;
+    let mut dyn_off = 0usize;
+    let mut dyn_sz = 0usize;
+    let mut i = 0usize;
+    while i < ehdr.e_phnum as usize {
+        let ph: Elf64Phdr = unsafe {
+            read_unaligned(slice.as_ptr().add(ehdr.e_phoff as usize + i * ehdr.e_phentsize as usize).cast::<Elf64Phdr>())
+        };
+        if ph.p_type == PT_LOAD {
+            let seg_end = (ph.p_vaddr as usize).checked_add(ph.p_memsz as usize)?;
+            let file_end = (ph.p_offset as usize).checked_add(ph.p_filesz as usize)?;
+            if file_end > slice.len() || ph.p_filesz > ph.p_memsz {
+                return None;
+            }
+            if seg_end > max_vaddr {
+                max_vaddr = seg_end;
+            }
+        } else if ph.p_type == PT_DYNAMIC {
+            dyn_off = ph.p_offset as usize;
+            dyn_sz = ph.p_filesz as usize;
+        }
+        i += 1;
+    }
+    if max_vaddr == 0 || (ehdr.e_entry as usize) >= max_vaddr {
+        return None;
+    }
+
+    let pages = (max_vaddr + 4095) / 4096;
+    let mut alloc_phys: u64 = 0;
+    if unsafe { ((*bs).allocate_pages)(EFI_ALLOCATE_ANY_PAGES, EFI_LOADER_CODE, pages, &mut alloc_phys) } != EFI_SUCCESS {
+        return None;
+    }
+    let dst = alloc_phys as *mut u8;
+    unsafe { write_bytes(dst, 0, max_vaddr) };
+
+    i = 0;
+    while i < ehdr.e_phnum as usize {
+        let ph: Elf64Phdr = unsafe {
+            read_unaligned(slice.as_ptr().add(ehdr.e_phoff as usize + i * ehdr.e_phentsize as usize).cast::<Elf64Phdr>())
+        };
+        if ph.p_type == PT_LOAD && ph.p_filesz > 0 {
+            unsafe {
+                copy_nonoverlapping(
+                    slice.as_ptr().add(ph.p_offset as usize),
+                    dst.add(ph.p_vaddr as usize),
+                    ph.p_filesz as usize,
+                );
+            }
+        }
+        i += 1;
+    }
+
+    if dyn_sz >= core::mem::size_of::<Elf64Dyn>() {
+        let mut dt_rela = 0u64;
+        let mut dt_relasz = 0u64;
+        let mut dt_relaent = core::mem::size_of::<Elf64Rela>() as u64;
+        let cnt = dyn_sz / core::mem::size_of::<Elf64Dyn>();
+        let mut d = 0usize;
+        while d < cnt {
+            let entry: Elf64Dyn = unsafe {
+                read_unaligned(slice.as_ptr().add(dyn_off + d * core::mem::size_of::<Elf64Dyn>()).cast::<Elf64Dyn>())
+            };
+            match entry.d_tag {
+                DT_NULL => break,
+                DT_RELA => dt_rela = entry.d_val,
+                DT_RELASZ => dt_relasz = entry.d_val,
+                DT_RELAENT => dt_relaent = entry.d_val,
+                _ => {}
+            }
+            d += 1;
+        }
+        if dt_rela != 0 && dt_relasz > 0 && dt_relaent as usize >= core::mem::size_of::<Elf64Rela>() {
+            let rela_end = (dt_rela as usize).checked_add(dt_relasz as usize)?;
+            if rela_end > max_vaddr {
+                return None;
+            }
+            let mut off = dt_rela as usize;
+            while off < rela_end {
+                let rela: Elf64Rela = unsafe { read_unaligned(dst.add(off).cast::<Elf64Rela>()) };
+                let r_type = (rela.r_info & 0xFFFF_FFFF) as u32;
+                if r_type == R_RELATIVE {
+                    let target_off = rela.r_offset as usize;
+                    if target_off.checked_add(8)? > max_vaddr {
+                        return None;
+                    }
+                    let relocated = (alloc_phys as i64).wrapping_add(rela.r_addend) as u64;
+                    unsafe { write_unaligned(dst.add(target_off).cast::<u64>(), relocated) };
+                } else if r_type != 0 {
+                    return None;
+                }
+                off = off.checked_add(dt_relaent as usize)?;
+            }
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    unsafe { core::arch::asm!("dsb ish", "isb", options(nostack, preserves_flags)); }
+    #[cfg(target_arch = "riscv64")]
+    unsafe { core::arch::asm!("fence.i", options(nostack, preserves_flags)); }
+
+    Some(alloc_phys.wrapping_add(ehdr.e_entry))
+}
+
+fn preload_fat_module(
+    bs: *mut EfiBootServices,
+    root: *mut EfiFileProtocol,
+    path_u16: *const u16,
+    magic: [u8; 4],
+    isa_id: u32,
+) -> u64 {
+    let mut entry_addr = 0u64;
+    if let Some((ptr, len)) = read_uefi_file(bs, root, path_u16) {
+        let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
+        if let Some(slice) = unwrap_fat_slice(bytes, magic, isa_id) {
+            if let Some(addr) = load_elf64_pie_exec(bs, slice) {
+                entry_addr = addr;
+            }
+        }
+        unsafe { let _ = ((*bs).free_pool)(ptr); }
+    }
+    entry_addr
+}
+
+fn push_region_merged(bh: &mut BootHandoff, base: u64, length: u64, kind: u32) {
+    if length == 0 {
+        return;
+    }
+    if bh.region_count > 0 {
+        let last = &mut bh.regions[bh.region_count - 1];
+        if last.kind == kind && last.base.saturating_add(last.length) == base {
+            last.length = last.length.saturating_add(length);
+            return;
+        }
+    }
+    if bh.region_count < bh.regions.len() {
+        bh.regions[bh.region_count] = MemRegion { base, length, kind, _pad: 0 };
+        bh.region_count += 1;
+    }
+}
+
+fn capture_mmap(bs: *mut EfiBootServices, bh: &mut BootHandoff) -> Option<usize> {
+    let buf = unsafe { (*MMAP_BUF.0.get()).as_mut_ptr() };
+    let mut map_size = 65536usize;
+    let mut map_key = 0usize;
+    let mut desc_size = 0usize;
+    let mut desc_ver = 0u32;
+    if unsafe { ((*bs).get_memory_map)(&mut map_size, buf, &mut map_key, &mut desc_size, &mut desc_ver) } != EFI_SUCCESS
+        || desc_size == 0
+    {
+        return None;
+    }
+    bh.region_count = 0;
+    let mut off = 0usize;
+    while off + desc_size <= map_size {
+        let desc: EfiMemoryDescriptor = unsafe { read_unaligned(buf.add(off).cast::<EfiMemoryDescriptor>()) };
+        let len = desc.number_of_pages.saturating_mul(4096);
+        let kind = match desc.ty {
+            EFI_CONVENTIONAL_MEMORY | EFI_BOOT_SERVICES_CODE | EFI_BOOT_SERVICES_DATA => 1,
+            EFI_LOADER_CODE
+            | EFI_LOADER_DATA
+            | EFI_RUNTIME_SERVICES_CODE
+            | EFI_RUNTIME_SERVICES_DATA
+            | EFI_ACPI_RECLAIM_MEMORY
+            | EFI_ACPI_MEMORY_NVS => 3,
+            EFI_MEMORY_MAPPED_IO | EFI_MEMORY_MAPPED_IO_PORT_SPACE => 2,
+            _ => 0,
+        };
+        if kind != 0 {
+            push_region_merged(bh, desc.physical_start, len, kind);
+        }
+        off += desc_size;
+    }
+    Some(map_key)
+}
+
+#[no_mangle]
+pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -> Status {
+    if st.is_null() {
+        return 1;
+    }
+    let bs = unsafe { (*st).boot_services };
+    if bs.is_null() {
+        return 1;
+    }
+
+    puts(st, b"[AK v9.0] Self-Synthesizing AKB9-IR UEFI Bootstrapper\r\n");
+    let (isa, isa_id) = active_isa();
+    if isa_id == 0 {
+        puts(st, b"[AK v9.0 ERROR] Unsupported CPU ISA\r\n");
+        return 2;
+    }
+
+    let ctx = unsafe { &mut *SYNTH_CTX.0.get() };
+    ctx.handoff.isa = isa;
+    ctx.handoff.kaslr_active = 1;
+
+    // 1. Capture GOP framebuffer descriptor.
+    let mut gop_ptr: *mut c_void = null_mut();
+    if unsafe { ((*bs).locate_protocol)(&GOP_GUID, null_mut(), &mut gop_ptr) } == EFI_SUCCESS
+        && !gop_ptr.is_null()
+    {
+        let gop = gop_ptr.cast::<EfiGop>();
+        let mode = unsafe { (*gop).mode };
+        if !mode.is_null() && unsafe { !(*mode).info.is_null() } {
+            let info = unsafe { &*(*mode).info };
+            let stride = info.pixels_per_scan_line.max(info.horizontal_resolution);
+            let min_bytes = (stride as u64)
+                .saturating_mul(info.vertical_resolution as u64)
+                .saturating_mul(4);
+            let reported_bytes = unsafe { (*mode).frame_buffer_size as u64 };
+            ctx.handoff.fb = FbInfo {
+                phys_addr: unsafe { (*mode).frame_buffer_base },
+                size_bytes: reported_bytes.max(min_bytes),
+                width: info.horizontal_resolution,
+                height: info.vertical_resolution,
+                stride_pixels: stride,
+                pixel_format: 32,
+            };
+        }
+    }
+
+    // 2. Discover ACPI RSDP (prefer 2.0) and DTB from UEFI Configuration Table.
+    let tbl_count = unsafe { (*st).number_of_table_entries };
+    let tbl_ptr = unsafe { (*st).configuration_table };
+    if !tbl_ptr.is_null() {
+        let mut i = 0usize;
+        while i < tbl_count {
+            let ent = unsafe { &*tbl_ptr.add(i) };
+            if ent.vendor_guid == ACPI_20_GUID {
+                ctx.handoff.rsdp_phys = ent.vendor_table as u64;
+            } else if ent.vendor_guid == ACPI_10_GUID && ctx.handoff.rsdp_phys == 0 {
+                ctx.handoff.rsdp_phys = ent.vendor_table as u64;
+            } else if ent.vendor_guid == DTB_TABLE_GUID {
+                ctx.handoff.dtb_phys = ent.vendor_table as u64;
+            }
+            i += 1;
+        }
+    }
+
+    // 3. Zero-Knowledge Firmware & Hardware Scan -> sealed AHWP9 profile.
+    puts(st, b"[AK v9.0] Scanning ACPI/DTB/MADT-SMP/PCIe ECAM hardware profile...\r\n");
+    ctx.profile = scan::perform_full_scan(&mut ctx.handoff, isa);
+
+    // 4. Open boot ESP volume via LoadedImage -> SimpleFileSystem.
+    let mut li_ptr: *mut c_void = null_mut();
+    if unsafe { ((*bs).handle_protocol)(image_handle, &LOADED_IMAGE_GUID, &mut li_ptr) } != EFI_SUCCESS
+        || li_ptr.is_null()
+    {
+        return 3;
+    }
+    let dev_handle = unsafe { (*li_ptr.cast::<EfiLoadedImage>()).device_handle };
+
+    let mut fs_ptr: *mut c_void = null_mut();
+    if unsafe { ((*bs).handle_protocol)(dev_handle, &SIMPLE_FS_GUID, &mut fs_ptr) } != EFI_SUCCESS
+        || fs_ptr.is_null()
+    {
+        return 4;
+    }
+    let mut root: *mut EfiFileProtocol = null_mut();
+    if unsafe { ((*fs_ptr.cast::<EfiSimpleFileSystem>()).open_volume)(fs_ptr.cast::<EfiSimpleFileSystem>(), &mut root) } != EFI_SUCCESS
+        || root.is_null()
+    {
+        return 5;
+    }
+
+    // 5. Read & verify architecture-neutral `/system/abanto-kernel.akb` (AKB9-IR).
+    const KERNEL_PATH: [u16; 26] = [
+        b'\\' as u16, b's' as u16, b'y' as u16, b's' as u16, b't' as u16, b'e' as u16, b'm' as u16,
+        b'\\' as u16, b'a' as u16, b'b' as u16, b'a' as u16, b'n' as u16, b't' as u16, b'o' as u16,
+        b'-' as u16, b'k' as u16, b'e' as u16, b'r' as u16, b'n' as u16, b'e' as u16, b'l' as u16,
+        b'.' as u16, b'a' as u16, b'k' as u16, b'b' as u16, 0,
+    ];
+    let Some((ir_ptr, ir_len)) = read_uefi_file(bs, root, KERNEL_PATH.as_ptr()) else {
+        puts(st, b"[AK v9.0 ERROR] Missing \\system\\abanto-kernel.akb\r\n");
+        return 6;
+    };
+    if ir_len < core::mem::size_of::<Akb9IrHeader>() {
+        puts(st, b"[AK v9.0 ERROR] Truncated AKB9-IR header\r\n");
+        return 7;
+    }
+    let ir_bytes = unsafe { core::slice::from_raw_parts(ir_ptr, ir_len) };
+    if ir_bytes[0..4] == ELF_MAGIC {
+        puts(st, b"[AK v9.0 ERROR] Pre-compiled ELF rejected in AKB9-IR slot\r\n");
+        return 8;
+    }
+    let ir_hdr: Akb9IrHeader = unsafe { read_unaligned(ir_ptr.cast::<Akb9IrHeader>()) };
+    let ir_stream = &ir_bytes[64..];
+    if !ir_hdr.verify(ir_len, ir_stream) {
+        puts(st, b"[AK v9.0 ERROR] AKB9-IR header/CRC32 verification failed\r\n");
+        return 9;
+    }
+
+    // 6. Fast-boot check against persisted `/system/hardware.profile` (AHWP9) + `/system/native.cache` (AKNC9).
+    const PROFILE_PATH: [u16; 25] = [
+        b'\\' as u16, b's' as u16, b'y' as u16, b's' as u16, b't' as u16, b'e' as u16, b'm' as u16,
+        b'\\' as u16, b'h' as u16, b'a' as u16, b'r' as u16, b'd' as u16, b'w' as u16, b'a' as u16,
+        b'r' as u16, b'e' as u16, b'.' as u16, b'p' as u16, b'r' as u16, b'o' as u16, b'f' as u16,
+        b'i' as u16, b'l' as u16, b'e' as u16, 0,
+    ];
+    const CACHE_PATH: [u16; 21] = [
+        b'\\' as u16, b's' as u16, b'y' as u16, b's' as u16, b't' as u16, b'e' as u16, b'm' as u16,
+        b'\\' as u16, b'n' as u16, b'a' as u16, b't' as u16, b'i' as u16, b'v' as u16, b'e' as u16,
+        b'.' as u16, b'c' as u16, b'a' as u16, b'c' as u16, b'h' as u16, b'e' as u16, 0,
+    ];
+
+    let mut profile_hit = false;
+    if let Some((pptr, plen)) = read_uefi_file(bs, root, PROFILE_PATH.as_ptr()) {
+        if plen >= core::mem::size_of::<SavedHardwareProfile>() {
+            let disk_prof: SavedHardwareProfile = unsafe { read_unaligned(pptr.cast::<SavedHardwareProfile>()) };
+            if disk_prof.verify() && disk_prof.crc32 == ctx.profile.crc32 {
+                profile_hit = true;
+            }
+        }
+        unsafe { let _ = ((*bs).free_pool)(pptr); }
+    }
+
+    let mut cache_hit = false;
+    if profile_hit {
+        if let Some((cptr, clen)) = read_uefi_file(bs, root, CACHE_PATH.as_ptr()) {
+            if clen >= core::mem::size_of::<NativeCacheHeader>() {
+                let chdr: NativeCacheHeader = unsafe { read_unaligned(cptr.cast::<NativeCacheHeader>()) };
+                if chdr.verify(isa_id, ir_hdr.ir_crc32, ctx.profile.crc32) {
+                    cache_hit = true;
+                }
+            }
+            unsafe { let _ = ((*bs).free_pool)(cptr); }
+        }
+    }
+
+    // 7. Allocate executable RAM (`EfiLoaderCode`) & synthesize native machine code from AKB9-IR!
+    let mut synth_phys: u64 = 0;
+    let synth_pages: usize = 8; // 32 KiB executable synthesis buffer
+    if unsafe { ((*bs).allocate_pages)(EFI_ALLOCATE_ANY_PAGES, EFI_LOADER_CODE, synth_pages, &mut synth_phys) } != EFI_SUCCESS {
+        puts(st, b"[AK v9.0 ERROR] AllocatePages for synthesis failed\r\n");
+        return 10;
+    }
+
+    let ops = SynthOps {
+        scan_check: op_scan_check,
+        init_mmu: op_init_mmu,
+        init_intc_timer: op_init_intc_timer,
+        init_smp_sched: op_init_smp_sched,
+        mint_caps: op_mint_caps,
+        bind_drivers: op_bind_drivers,
+        hotplug_daemon: op_hotplug_daemon,
+        emit_serial: op_emit_serial,
+        handoff_os: op_handoff_os,
+        handoff_gui: op_handoff_gui,
+        enter_idle_tick: op_enter_idle_tick,
+    };
+
+    let Some(synth_len) = synth::synthesize_from_ir(
+        isa,
+        synth_phys as *mut u8,
+        synth_pages * 4096,
+        &ir_hdr,
+        ir_stream,
+        &ops,
+    ) else {
+        puts(st, b"[AK v9.0 ERROR] AKB9-IR native code synthesis failed\r\n");
+        return 11;
+    };
+
+    ctx.ir_inst_count = ir_hdr.ir_inst_count;
+    ctx.ir_crc32 = ir_hdr.ir_crc32;
+    ctx.synthesized_bytes = synth_len as u32;
+    ctx.cache_status = if cache_hit { CACHE_STATUS_HIT } else { CACHE_STATUS_READY };
+
+    // Seal AKNC9 header & atomically persist both AHWP9 + AKNC9 to disk on first boot / change.
+    let cache_hdr = unsafe { &mut *NATIVE_CACHE_HDR.0.get() };
+    *cache_hdr = NativeCacheHeader {
+        magic: [0; 8],
+        isa_id,
+        ir_crc32: ir_hdr.ir_crc32,
+        profile_crc32: ctx.profile.crc32,
+        synth_bytes: synth_len as u32,
+        flags: 1,
+        header_crc32: 0,
+    };
+    cache_hdr.seal();
+
+    if !profile_hit {
+        let prof_bytes = unsafe {
+            core::slice::from_raw_parts(
+                (&ctx.profile as *const SavedHardwareProfile).cast::<u8>(),
+                core::mem::size_of::<SavedHardwareProfile>(),
+            )
+        };
+        try_write_uefi_file(root, PROFILE_PATH.as_ptr(), prof_bytes);
+    }
+    if !cache_hit {
+        let cache_bytes = unsafe {
+            core::slice::from_raw_parts(
+                (cache_hdr as *const NativeCacheHeader).cast::<u8>(),
+                core::mem::size_of::<NativeCacheHeader>(),
+            )
+        };
+        try_write_uefi_file(root, CACHE_PATH.as_ptr(), cache_bytes);
+    }
+
+    // 8. Preload all 3 independent ELF64 PIE modules (`abanto-os.aos`, `abanto-drivers.adm`, `asutra-gui.aui`).
+    const OS_PATH: [u16; 22] = [
+        b'\\' as u16, b's' as u16, b'y' as u16, b's' as u16, b't' as u16, b'e' as u16, b'm' as u16,
+        b'\\' as u16, b'a' as u16, b'b' as u16, b'a' as u16, b'n' as u16, b't' as u16, b'o' as u16,
+        b'-' as u16, b'o' as u16, b's' as u16, b'.' as u16, b'a' as u16, b'o' as u16, b's' as u16, 0,
+    ];
+    const DRV_PATH: [u16; 27] = [
+        b'\\' as u16, b's' as u16, b'y' as u16, b's' as u16, b't' as u16, b'e' as u16, b'm' as u16,
+        b'\\' as u16, b'a' as u16, b'b' as u16, b'a' as u16, b'n' as u16, b't' as u16, b'o' as u16,
+        b'-' as u16, b'd' as u16, b'r' as u16, b'i' as u16, b'v' as u16, b'e' as u16, b'r' as u16,
+        b's' as u16, b'.' as u16, b'a' as u16, b'd' as u16, b'm' as u16, 0,
+    ];
+    const GUI_PATH: [u16; 23] = [
+        b'\\' as u16, b's' as u16, b'y' as u16, b's' as u16, b't' as u16, b'e' as u16, b'm' as u16,
+        b'\\' as u16, b'a' as u16, b's' as u16, b'u' as u16, b't' as u16, b'r' as u16, b'a' as u16,
+        b'-' as u16, b'g' as u16, b'u' as u16, b'i' as u16, b'.' as u16, b'a' as u16, b'u' as u16,
+        b'i' as u16, 0,
+    ];
+    ctx.os_entry_addr = preload_fat_module(bs, root, OS_PATH.as_ptr(), AOS9_MAGIC, isa_id);
+    ctx.drv_entry_addr = preload_fat_module(bs, root, DRV_PATH.as_ptr(), ADM9_MAGIC, isa_id);
+    ctx.gui_entry_addr = preload_fat_module(bs, root, GUI_PATH.as_ptr(), AUI9_MAGIC, isa_id);
+    unsafe { let _ = ((*root).close)(root); }
+
+    puts(st, b"[AK v9.0] AKB9-IR synthesized native kernel ready; exiting Boot Services...\r\n");
+
+    // 9. Capture Memory Map & ExitBootServices (retry once per UEFI spec).
+    let Some(mut map_key) = capture_mmap(bs, &mut ctx.handoff) else {
+        return 12;
+    };
+    if unsafe { ((*bs).exit_boot_services)(image_handle, map_key) } != EFI_SUCCESS {
+        let Some(fresh_key) = capture_mmap(bs, &mut ctx.handoff) else {
+            return 13;
+        };
+        map_key = fresh_key;
+        if unsafe { ((*bs).exit_boot_services)(image_handle, map_key) } != EFI_SUCCESS {
+            return 14;
+        }
+    }
+
+    // 10. Jump directly into the freshly synthesized native machine code entry point!
+    // SAFETY: `synth_phys` holds verified native machine code matching `SynthEntryFn`.
+    let synthesized_entry: SynthEntryFn = unsafe { core::mem::transmute(synth_phys) };
+    synthesized_entry(ctx as *mut SynthRuntimeCtx)
+}
+
+#[panic_handler]
+fn loader_panic(_info: &PanicInfo<'_>) -> ! {
+    loop {
+        core::hint::spin_loop();
+    }
+}
+"""
 )
 
 reg(
@@ -4228,12 +6234,12 @@ pub fn emit_dynamic_serial(addr_space: u8, base: u64, msg: &[u8]) {
         }
     }
 }
-""",
+"""
 )
 
 reg(
     "crates/abanto-loader/src/synth.rs",
-    r"""
+    """
 //! Pure `#![no_std]`, zero-heap **Multi-ISA Native Machine Code Synthesizer** for `AKB9-IR`.
 //! Translates architecture-neutral `AKB9-IR` bytecode directly into executable native
 //! machine code inside `EfiLoaderCode` pages tailored to the active CPU ISA and scanned
@@ -4696,1934 +6702,7 @@ pub fn synthesize_from_ir(
 
     Some(written)
 }
-""",
-)
-
-reg(
-    "crates/abanto-loader/src/main.rs",
-    r"""
-#![no_std]
-#![no_main]
-#![deny(unsafe_op_in_unsafe_fn)]
-#![allow(private_interfaces)]
-
-//! Pure `#![no_std]` Self-Synthesizing Universal UEFI Bootstrapper (`BOOTX64.EFI`,
-//! `BOOTAA64.EFI`, `BOOTRISCV64.EFI`). Zero external crates, zero heap.
-
-mod scan;
-mod synth;
-
-use abanto_abi::{
-    ieee_crc32, Akb9FatHeader, Akb9IrHeader, BootHandoff, CapPerm, CapabilityToken,
-    DeviceClass, DriverAbiOp, DriverAbiRequest, FbInfo, GuiAbiHandshake, GuiSurfaceGrant,
-    HotPlugEvent, HotPlugKind, IpcMessage, IsaKind, KernelTelemetryView, MemRegion,
-    NativeCacheHeader, OsAbiOp, OsAbiRequest, SavedHardwareProfile, SpscRing, TelemetryNodeSummary,
-    ADM9_MAGIC, AOS9_MAGIC, AUI9_MAGIC, CACHE_STATUS_HIT, CACHE_STATUS_READY, GUI_ABI_VERSION,
-    MAX_TELEMETRY_NODES,
-};
-use core::cell::UnsafeCell;
-use core::ffi::c_void;
-use core::panic::PanicInfo;
-use core::ptr::{
-    copy_nonoverlapping, null_mut, read_unaligned, read_volatile, write_bytes, write_unaligned,
-    write_volatile,
-};
-use synth::{SynthEntryFn, SynthOps, SynthRuntimeCtx};
-
-type Status = usize;
-type Handle = *mut c_void;
-
-const EFI_SUCCESS: Status = 0;
-const EFI_ALLOCATE_ANY_PAGES: u32 = 0;
-const EFI_LOADER_CODE: u32 = 1;
-const EFI_LOADER_DATA: u32 = 2;
-const EFI_BOOT_SERVICES_CODE: u32 = 3;
-const EFI_BOOT_SERVICES_DATA: u32 = 4;
-const EFI_RUNTIME_SERVICES_CODE: u32 = 5;
-const EFI_RUNTIME_SERVICES_DATA: u32 = 6;
-const EFI_CONVENTIONAL_MEMORY: u32 = 7;
-const EFI_ACPI_RECLAIM_MEMORY: u32 = 9;
-const EFI_ACPI_MEMORY_NVS: u32 = 10;
-const EFI_MEMORY_MAPPED_IO: u32 = 11;
-const EFI_MEMORY_MAPPED_IO_PORT_SPACE: u32 = 12;
-const EFI_FILE_MODE_READ: u64 = 0x0000_0000_0000_0001;
-const EFI_FILE_MODE_WRITE: u64 = 0x0000_0000_0000_0002;
-const EFI_FILE_MODE_CREATE: u64 = 0x8000_0000_0000_0000;
-
-const ELF_MAGIC: [u8; 4] = [0x7F, b'E', b'L', b'F'];
-const ELFCLASS64: u8 = 2;
-const ELFDATA2LSB: u8 = 1;
-const ET_DYN: u16 = 3;
-const PT_LOAD: u32 = 1;
-const PT_DYNAMIC: u32 = 2;
-const DT_NULL: i64 = 0;
-const DT_RELA: i64 = 7;
-const DT_RELASZ: i64 = 8;
-const DT_RELAENT: i64 = 9;
-
-#[cfg(target_arch = "x86_64")]
-const R_RELATIVE: u32 = 8;
-#[cfg(target_arch = "aarch64")]
-const R_RELATIVE: u32 = 1027;
-#[cfg(target_arch = "riscv64")]
-const R_RELATIVE: u32 = 3;
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")))]
-const R_RELATIVE: u32 = 0;
-
-#[cfg(target_arch = "x86_64")]
-type ModOsEntryFn = extern "sysv64" fn(*mut OsAbiRequest) -> i32;
-#[cfg(not(target_arch = "x86_64"))]
-type ModOsEntryFn = extern "C" fn(*mut OsAbiRequest) -> i32;
-
-#[cfg(target_arch = "x86_64")]
-type ModDrvEntryFn = extern "sysv64" fn(*mut DriverAbiRequest) -> i32;
-#[cfg(not(target_arch = "x86_64"))]
-type ModDrvEntryFn = extern "C" fn(*mut DriverAbiRequest) -> i32;
-
-#[cfg(target_arch = "x86_64")]
-type ModGuiEntryFn = extern "sysv64" fn(*const GuiAbiHandshake) -> i32;
-#[cfg(not(target_arch = "x86_64"))]
-type ModGuiEntryFn = extern "C" fn(*const GuiAbiHandshake) -> i32;
-
-#[repr(C)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Guid {
-    data1: u32,
-    data2: u16,
-    data3: u16,
-    data4: [u8; 8],
-}
-
-const LOADED_IMAGE_GUID: Guid = Guid {
-    data1: 0x5B1B_31A1,
-    data2: 0x9562,
-    data3: 0x11D2,
-    data4: [0x8E, 0x3F, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B],
-};
-const SIMPLE_FS_GUID: Guid = Guid {
-    data1: 0x964E_5B22,
-    data2: 0x6459,
-    data3: 0x11D2,
-    data4: [0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B],
-};
-const FILE_INFO_GUID: Guid = Guid {
-    data1: 0x0957_6E92,
-    data2: 0x6D3F,
-    data3: 0x11D2,
-    data4: [0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B],
-};
-const GOP_GUID: Guid = Guid {
-    data1: 0x9042_A9DE,
-    data2: 0x23DC,
-    data3: 0x4A38,
-    data4: [0x96, 0xFB, 0x7A, 0xDE, 0xD0, 0x80, 0x51, 0x6A],
-};
-const ACPI_20_GUID: Guid = Guid {
-    data1: 0x8868_E871,
-    data2: 0xE4F1,
-    data3: 0x11D3,
-    data4: [0xBC, 0x22, 0x00, 0x80, 0xC7, 0x3C, 0x88, 0x81],
-};
-const ACPI_10_GUID: Guid = Guid {
-    data1: 0xEB9D_2D30,
-    data2: 0x2D88,
-    data3: 0x11D3,
-    data4: [0x9A, 0x16, 0x00, 0x90, 0x27, 0x3F, 0xC1, 0x4D],
-};
-const DTB_TABLE_GUID: Guid = Guid {
-    data1: 0xB1B6_21D5,
-    data2: 0xF19C,
-    data3: 0x41A5,
-    data4: [0x83, 0x0B, 0xD9, 0x15, 0x2C, 0x69, 0xAA, 0xE0],
-};
-
-#[repr(C)]
-struct EfiTableHeader {
-    signature: u64,
-    revision: u32,
-    header_size: u32,
-    crc32: u32,
-    reserved: u32,
-}
-
-#[repr(C)]
-struct EfiConfigurationTable {
-    vendor_guid: Guid,
-    vendor_table: *const c_void,
-}
-
-#[repr(C)]
-struct EfiSimpleTextOutput {
-    reset: extern "efiapi" fn(*mut EfiSimpleTextOutput, u8) -> Status,
-    output_string: extern "efiapi" fn(*mut EfiSimpleTextOutput, *const u16) -> Status,
-}
-
-#[repr(C)]
-struct EfiMemoryDescriptor {
-    ty: u32,
-    _pad: u32,
-    physical_start: u64,
-    virtual_start: u64,
-    number_of_pages: u64,
-    attribute: u64,
-}
-
-#[repr(C)]
-struct EfiBootServices {
-    hdr: EfiTableHeader,
-    raise_tpl: *const c_void,
-    restore_tpl: *const c_void,
-    allocate_pages: extern "efiapi" fn(u32, u32, usize, *mut u64) -> Status,
-    free_pages: extern "efiapi" fn(u64, usize) -> Status,
-    get_memory_map: extern "efiapi" fn(*mut usize, *mut u8, *mut usize, *mut usize, *mut u32) -> Status,
-    allocate_pool: extern "efiapi" fn(u32, usize, *mut *mut u8) -> Status,
-    free_pool: extern "efiapi" fn(*mut u8) -> Status,
-    _events_and_protocols: [*const c_void; 9],
-    handle_protocol: extern "efiapi" fn(Handle, *const Guid, *mut *mut c_void) -> Status,
-    _reserved_and_misc: [*const c_void; 9],
-    exit_boot_services: extern "efiapi" fn(Handle, usize) -> Status,
-    _misc2: [*const c_void; 10],
-    locate_protocol: extern "efiapi" fn(*const Guid, *mut c_void, *mut *mut c_void) -> Status,
-}
-
-#[repr(C)]
-struct EfiSystemTable {
-    hdr: EfiTableHeader,
-    firmware_vendor: *const u16,
-    firmware_revision: u32,
-    _pad: u32,
-    console_in_handle: Handle,
-    con_in: *mut c_void,
-    console_out_handle: Handle,
-    con_out: *mut EfiSimpleTextOutput,
-    standard_error_handle: Handle,
-    std_err: *mut EfiSimpleTextOutput,
-    runtime_services: *mut c_void,
-    boot_services: *mut EfiBootServices,
-    number_of_table_entries: usize,
-    configuration_table: *const EfiConfigurationTable,
-}
-
-#[repr(C)]
-struct EfiLoadedImage {
-    revision: u32,
-    _pad: u32,
-    parent_handle: Handle,
-    system_table: *mut EfiSystemTable,
-    device_handle: Handle,
-}
-
-#[repr(C)]
-struct EfiSimpleFileSystem {
-    revision: u64,
-    open_volume: extern "efiapi" fn(*mut EfiSimpleFileSystem, *mut *mut EfiFileProtocol) -> Status,
-}
-
-#[repr(C)]
-struct EfiFileProtocol {
-    revision: u64,
-    open: extern "efiapi" fn(*mut EfiFileProtocol, *mut *mut EfiFileProtocol, *const u16, u64, u64) -> Status,
-    close: extern "efiapi" fn(*mut EfiFileProtocol) -> Status,
-    delete: *const c_void,
-    read: extern "efiapi" fn(*mut EfiFileProtocol, *mut usize, *mut u8) -> Status,
-    write: extern "efiapi" fn(*mut EfiFileProtocol, *mut usize, *const u8) -> Status,
-    get_position: *const c_void,
-    set_position: *const c_void,
-    get_info: extern "efiapi" fn(*mut EfiFileProtocol, *const Guid, *mut usize, *mut u8) -> Status,
-}
-
-#[repr(C)]
-struct EfiFileInfo {
-    size: u64,
-    file_size: u64,
-    physical_size: u64,
-    _times: [u8; 48],
-    attribute: u64,
-    file_name: [u16; 128],
-}
-
-#[repr(C)]
-struct EfiGopModeInfo {
-    version: u32,
-    horizontal_resolution: u32,
-    vertical_resolution: u32,
-    pixel_format: u32,
-    _pixel_info: [u8; 16],
-    pixels_per_scan_line: u32,
-}
-
-#[repr(C)]
-struct EfiGopMode {
-    max_mode: u32,
-    mode: u32,
-    info: *mut EfiGopModeInfo,
-    size_of_info: usize,
-    frame_buffer_base: u64,
-    frame_buffer_size: usize,
-}
-
-#[repr(C)]
-struct EfiGop {
-    query_mode: *const c_void,
-    set_mode: *const c_void,
-    blt: *const c_void,
-    mode: *mut EfiGopMode,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Elf64Ehdr {
-    e_ident: [u8; 16],
-    e_type: u16,
-    e_machine: u16,
-    e_version: u32,
-    e_entry: u64,
-    e_phoff: u64,
-    e_shoff: u64,
-    e_flags: u32,
-    e_ehsize: u16,
-    e_phentsize: u16,
-    e_phnum: u16,
-    e_shentsize: u16,
-    e_shnum: u16,
-    e_shstrndx: u16,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Elf64Phdr {
-    p_type: u32,
-    p_flags: u32,
-    p_offset: u64,
-    p_vaddr: u64,
-    p_paddr: u64,
-    p_filesz: u64,
-    p_memsz: u64,
-    p_align: u64,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Elf64Dyn {
-    d_tag: i64,
-    d_val: u64,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Elf64Rela {
-    r_offset: u64,
-    r_info: u64,
-    r_addend: i64,
-}
-
-struct StaticCell<T>(UnsafeCell<T>);
-// SAFETY: Single-core bootstrap state prior to OS handoff.
-unsafe impl<T> Sync for StaticCell<T> {}
-
-static SYNTH_CTX: StaticCell<SynthRuntimeCtx> = StaticCell(UnsafeCell::new(SynthRuntimeCtx {
-    handoff: BootHandoff::empty(),
-    profile: SavedHardwareProfile::empty(),
-    os_entry_addr: 0,
-    drv_entry_addr: 0,
-    gui_entry_addr: 0,
-    gui_fb_cap_slot: 0,
-    minted_caps: 0,
-    bound_drivers: 0,
-    mmu_mapped_pages: 0,
-    irq_vectors_configured: 0,
-    active_tasks: 0,
-    afs24_generation: 0,
-    hotplug_events: 0,
-    os_handoff_ok: 0,
-    mmu_ready: 0,
-    intc_timer_ready: 0,
-    hotplug_ready: 0,
-    cache_status: 0,
-    _pad0: [0; 3],
-    ir_inst_count: 0,
-    ir_crc32: 0,
-    synthesized_bytes: 0,
-    steps_executed: 0,
-    gui_rc: 0,
-    gui_frame_seq: 0,
-}));
-
-static NATIVE_CACHE_HDR: StaticCell<NativeCacheHeader> = StaticCell(UnsafeCell::new(NativeCacheHeader {
-    magic: [0; 8],
-    isa_id: 0,
-    ir_crc32: 0,
-    profile_crc32: 0,
-    synth_bytes: 0,
-    flags: 0,
-    header_crc32: 0,
-}));
-
-static GUI_EVENT_RING: SpscRing<IpcMessage, 64> = SpscRing::new();
-static MMAP_BUF: StaticCell<[u8; 65536]> = StaticCell(UnsafeCell::new([0u8; 65536]));
-static STORAGE_CAP: StaticCell<CapabilityToken> = StaticCell(UnsafeCell::new(CapabilityToken::empty()));
-
-// Zero-heap hardware MMU tables (4KB-aligned) + SMP per-core runqueues + CPU trap tables
-const MAX_SMP_CORES: usize = 16;
-static SMP_RUNQUEUE_LOAD: StaticCell<[u32; MAX_SMP_CORES]> = StaticCell(UnsafeCell::new([0u32; MAX_SMP_CORES]));
-
-#[repr(C, align(4096))]
-struct PtPage([u64; 512]);
-const ZERO_PT: PtPage = PtPage([0; 512]);
-
-#[cfg(target_arch = "x86_64")]
-static X86_PML4: StaticCell<PtPage> = StaticCell(UnsafeCell::new(ZERO_PT));
-#[cfg(target_arch = "x86_64")]
-static X86_PDPT: StaticCell<PtPage> = StaticCell(UnsafeCell::new(ZERO_PT));
-#[cfg(target_arch = "x86_64")]
-static X86_PD_LOW: StaticCell<[PtPage; 4]> = StaticCell(UnsafeCell::new([ZERO_PT; 4]));
-#[cfg(target_arch = "x86_64")]
-static X86_PD_HIGH: StaticCell<[PtPage; 8]> = StaticCell(UnsafeCell::new([ZERO_PT; 8]));
-#[cfg(target_arch = "x86_64")]
-static X86_PD_HIGH_GB: StaticCell<[u16; 8]> = StaticCell(UnsafeCell::new([0xFFFF; 8]));
-
-#[cfg(target_arch = "x86_64")]
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct X86IdtEntry {
-    offset_lo: u16,
-    selector: u16,
-    ist: u8,
-    type_attr: u8,
-    offset_mid: u16,
-    offset_hi: u32,
-    zero: u32,
-}
-
-#[cfg(target_arch = "x86_64")]
-#[repr(C, packed)]
-struct X86Idtr {
-    limit: u16,
-    base: u64,
-}
-
-#[cfg(target_arch = "x86_64")]
-static X86_IDT: StaticCell<[X86IdtEntry; 256]> = StaticCell(UnsafeCell::new([X86IdtEntry {
-    offset_lo: 0,
-    selector: 0,
-    ist: 0,
-    type_attr: 0,
-    offset_mid: 0,
-    offset_hi: 0,
-    zero: 0,
-}; 256]));
-
-#[cfg(target_arch = "x86_64")]
-core::arch::global_asm!(
-    ".global ak_loader_x86_isr_noerr",
-    "ak_loader_x86_isr_noerr:",
-    "iretq",
-    ".global ak_loader_x86_isr_err",
-    "ak_loader_x86_isr_err:",
-    "add rsp, 8",
-    "iretq",
-);
-
-#[cfg(target_arch = "x86_64")]
-extern "C" {
-    fn ak_loader_x86_isr_noerr();
-    fn ak_loader_x86_isr_err();
-}
-
-#[cfg(target_arch = "aarch64")]
-static AA64_L1_TABLE: StaticCell<PtPage> = StaticCell(UnsafeCell::new(ZERO_PT));
-
-#[cfg(target_arch = "aarch64")]
-core::arch::global_asm!(
-    ".balign 2048",
-    ".global ak_loader_aa64_vbar",
-    "ak_loader_aa64_vbar:",
-    ".rept 16",
-    "eret",
-    ".balign 128",
-    ".endr",
-);
-
-#[cfg(target_arch = "aarch64")]
-extern "C" {
-    static ak_loader_aa64_vbar: u8;
-}
-
-#[cfg(target_arch = "riscv64")]
-static RV64_SV39_ROOT: StaticCell<PtPage> = StaticCell(UnsafeCell::new(ZERO_PT));
-
-#[cfg(target_arch = "riscv64")]
-core::arch::global_asm!(
-    ".balign 4",
-    ".global ak_loader_rv64_stvec",
-    "ak_loader_rv64_stvec:",
-    "sret",
-);
-
-#[cfg(target_arch = "riscv64")]
-extern "C" {
-    static ak_loader_rv64_stvec: u8;
-}
-
-// ---------------------------------------------------------------------------
-// Cross-Module Driver Block Bridge (OS -> Bootloader -> abanto-drivers.adm)
-// ---------------------------------------------------------------------------
-
-#[cfg(target_arch = "x86_64")]
-extern "sysv64" fn block_write_bridge(tok: *const CapabilityToken, lba: u64, buf: *const u8, len: usize) -> i32 {
-    block_write_bridge_impl(tok, lba, buf, len)
-}
-#[cfg(not(target_arch = "x86_64"))]
-extern "C" fn block_write_bridge(tok: *const CapabilityToken, lba: u64, buf: *const u8, len: usize) -> i32 {
-    block_write_bridge_impl(tok, lba, buf, len)
-}
-
-fn block_write_bridge_impl(tok: *const CapabilityToken, lba: u64, buf: *const u8, len: usize) -> i32 {
-    if tok.is_null() {
-        return -1;
-    }
-    let ctx = unsafe { &*SYNTH_CTX.0.get() };
-    if ctx.drv_entry_addr == 0 {
-        return -2;
-    }
-    let mut req = DriverAbiRequest {
-        abi_version: GUI_ABI_VERSION,
-        op: DriverAbiOp::BlockWrite as u32,
-        result: 0,
-        bound_count: 0,
-        lba,
-        buf_len: len as u64,
-        token: unsafe { *tok },
-        hotplug: HotPlugEvent {
-            kind: HotPlugKind::PcieHotPlug,
-            attached: 1,
-            port_id: 0,
-            generation: ctx.profile.generation,
-            token: unsafe { *tok },
-        },
-        profile_ptr: &ctx.profile,
-        hid_ring: &GUI_EVENT_RING,
-        buf_ptr: buf,
-    };
-    let entry: ModDrvEntryFn = unsafe { core::mem::transmute(ctx.drv_entry_addr) };
-    entry(&mut req)
-}
-
-// ---------------------------------------------------------------------------
-// Host Runtime Operations Invoked Directly by Synthesized Native Machine Code
-// ---------------------------------------------------------------------------
-
-#[cfg(target_arch = "x86_64")]
-extern "efiapi" fn op_scan_check(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
-    op_scan_check_impl(ctx_ptr)
-}
-#[cfg(not(target_arch = "x86_64"))]
-extern "C" fn op_scan_check(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
-    op_scan_check_impl(ctx_ptr)
-}
-fn op_scan_check_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
-    let ctx = unsafe { &mut *ctx_ptr };
-    ctx.steps_executed = ctx.steps_executed.saturating_add(1);
-    if ctx.profile.verify() { 0 } else { -1 }
-}
-
-#[cfg(target_arch = "x86_64")]
-fn is_uc_2m_range(addr: u64, ctx: &SynthRuntimeCtx) -> bool {
-    let p_end = addr.saturating_add(0x20_0000);
-    let overlaps = |base: u64, size: u64| -> bool {
-        if base == 0 {
-            return false;
-        }
-        let end = base.saturating_add(size.max(0x1000));
-        addr < end && base < p_end
-    };
-    if overlaps(ctx.handoff.fb.phys_addr, ctx.handoff.fb.size_bytes)
-        || overlaps(ctx.profile.intc_base, 0x1000)
-        || overlaps(ctx.profile.timer_base, 0x1000)
-        || overlaps(ctx.profile.ecam_base, 0x10_0000)
-    {
-        return true;
-    }
-    let mut s = 0usize;
-    while s < ctx.profile.segment_count as usize && s < abanto_abi::MAX_PCIE_SEGMENTS {
-        let seg = ctx.profile.segments[s];
-        if seg.active != 0 {
-            let sz = (seg.end_bus.saturating_sub(seg.start_bus) as u64 + 1) << 20;
-            if overlaps(seg.ecam_base, sz) {
-                return true;
-            }
-        }
-        s += 1;
-    }
-    let mut r = 0usize;
-    while r < ctx.handoff.region_count && r < ctx.handoff.regions.len() {
-        let reg = ctx.handoff.regions[r];
-        if reg.kind == 2 && overlaps(reg.base, reg.length) {
-            return true;
-        }
-        r += 1;
-    }
-    let ncnt = (ctx.profile.node_count as usize).min(abanto_abi::MAX_HARDWARE_NODES);
-    let mut n = 0usize;
-    while n < ncnt {
-        let mut b = 0usize;
-        while b < (ctx.profile.nodes[n].bar_count as usize).min(abanto_abi::MAX_MMIO_BARS) {
-            let bar = ctx.profile.nodes[n].bars[b];
-            if bar.active != 0 && overlaps(bar.phys_addr, bar.size) {
-                return true;
-            }
-            b += 1;
-        }
-        n += 1;
-    }
-    let dcnt = (ctx.handoff.device_count as usize).min(abanto_abi::MAX_UNIVERSAL_DEVICES);
-    let mut d = 0usize;
-    while d < dcnt {
-        let udev = &ctx.handoff.devices[d];
-        let bcnt = (udev.bar_count as usize).min(abanto_abi::MAX_MMIO_BARS);
-        let mut b = 0usize;
-        while b < bcnt {
-            let bar = udev.bars[b];
-            if bar.active != 0 && bar.is_io == 0 && overlaps(bar.phys_addr, bar.size) {
-                return true;
-            }
-            b += 1;
-        }
-        d += 1;
-    }
-    false
-}
-
-#[cfg(target_arch = "x86_64")]
-fn ensure_x86_pd_for_gb(
-    gb_slot: usize,
-    pdpt: &mut PtPage,
-    pd_low: &mut [PtPage; 4],
-    pd_high: &mut [PtPage; 8],
-    pd_high_gb: &mut [u16; 8],
-) -> Option<&'static mut PtPage> {
-    if gb_slot < 4 {
-        let ptr = (&mut pd_low[gb_slot]) as *mut PtPage;
-        pdpt.0[gb_slot] = (ptr as u64) | 0x03;
-        return Some(unsafe { &mut *ptr });
-    }
-    let mut h = 0usize;
-    while h < 8 {
-        if pd_high_gb[h] == gb_slot as u16 {
-            let ptr = (&mut pd_high[h]) as *mut PtPage;
-            return Some(unsafe { &mut *ptr });
-        }
-        if pd_high_gb[h] == 0xFFFF {
-            pd_high_gb[h] = gb_slot as u16;
-            let ptr = (&mut pd_high[h]) as *mut PtPage;
-            pdpt.0[gb_slot] = (ptr as u64) | 0x03;
-            return Some(unsafe { &mut *ptr });
-        }
-        h += 1;
-    }
-    None
-}
-
-#[cfg(target_arch = "x86_64")]
-fn map_x86_high_2m(
-    base: u64,
-    size: u64,
-    uc: bool,
-    pdpt: &mut PtPage,
-    pd_low: &mut [PtPage; 4],
-    pd_high: &mut [PtPage; 8],
-    pd_high_gb: &mut [u16; 8],
-) -> u32 {
-    if base == 0 || size == 0 {
-        return 0;
-    }
-    let flags = if uc { 0x9B | (1u64 << 63) } else { 0x83 }; // P|RW|PS (+PWT|PCD|NX if UC)
-    let start = base & !0x1F_FFFF;
-    let end = base.saturating_add(size.max(0x1000)).saturating_add(0x1F_FFFF) & !0x1F_FFFF;
-    let mut cur = start;
-    let mut pages = 0u32;
-    while cur < end && cur < (512u64 << 30) {
-        let gb_slot = (cur >> 30) as usize;
-        if gb_slot >= 4 {
-            let pd_idx = ((cur >> 21) & 0x1FF) as usize;
-            if let Some(pd) = ensure_x86_pd_for_gb(gb_slot, pdpt, pd_low, pd_high, pd_high_gb) {
-                pd.0[pd_idx] = cur | flags;
-                pages = pages.saturating_add(512);
-            }
-        }
-        cur = cur.saturating_add(0x20_0000);
-    }
-    pages
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline]
-unsafe fn x86_rdmsr(msr: u32) -> u64 {
-    let lo: u32;
-    let hi: u32;
-    unsafe {
-        core::arch::asm!("rdmsr", in("ecx") msr, out("eax") lo, out("edx") hi, options(nomem, nostack, preserves_flags));
-    }
-    ((hi as u64) << 32) | (lo as u64)
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline]
-unsafe fn x86_wrmsr(msr: u32, val: u64) {
-    let lo = (val & 0xFFFF_FFFF) as u32;
-    let hi = (val >> 32) as u32;
-    unsafe {
-        core::arch::asm!("wrmsr", in("ecx") msr, in("eax") lo, in("edx") hi, options(nomem, nostack, preserves_flags));
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-extern "efiapi" fn op_init_mmu(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
-    op_init_mmu_impl(ctx_ptr)
-}
-#[cfg(not(target_arch = "x86_64"))]
-extern "C" fn op_init_mmu(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
-    op_init_mmu_impl(ctx_ptr)
-}
-fn op_init_mmu_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
-    let ctx = unsafe { &mut *ctx_ptr };
-    ctx.steps_executed = ctx.steps_executed.saturating_add(1);
-    let mut mapped: u32 = 0;
-
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        // 1. Load 256-entry IDT using dynamic active CS selector + iretq stubs.
-        let cs: u16;
-        core::arch::asm!("mov {0:x}, cs", out(reg) cs, options(nomem, nostack));
-        let idt = &mut *X86_IDT.0.get();
-        let noerr = ak_loader_x86_isr_noerr as usize as u64;
-        let err = ak_loader_x86_isr_err as usize as u64;
-        let mut vec = 0usize;
-        while vec < 256 {
-            let has_err = matches!(vec, 8 | 10 | 11 | 12 | 13 | 14 | 17 | 21 | 29 | 30);
-            let h = if has_err { err } else { noerr };
-            idt[vec] = X86IdtEntry {
-                offset_lo: (h & 0xFFFF) as u16,
-                selector: cs,
-                ist: 0,
-                type_attr: 0x8E,
-                offset_mid: ((h >> 16) & 0xFFFF) as u16,
-                offset_hi: (h >> 32) as u32,
-                zero: 0,
-            };
-            vec += 1;
-        }
-        let idtr = X86Idtr {
-            limit: (core::mem::size_of::<[X86IdtEntry; 256]>() - 1) as u16,
-            base: idt.as_ptr() as u64,
-        };
-        core::arch::asm!("lidt [{}]", in(reg) &idtr, options(nostack));
-
-        // 2. Build 4KB-aligned identity page tables covering 0..4 GiB + >4 GiB RAM/MMIO.
-        let pml4 = &mut *X86_PML4.0.get();
-        let pdpt = &mut *X86_PDPT.0.get();
-        let pd_low = &mut *X86_PD_LOW.0.get();
-        let pd_high = &mut *X86_PD_HIGH.0.get();
-        let pd_high_gb = &mut *X86_PD_HIGH_GB.0.get();
-        *pml4 = ZERO_PT;
-        *pdpt = ZERO_PT;
-        *pd_high_gb = [0xFFFF; 8];
-        pml4.0[0] = (pdpt as *const PtPage as u64) | 0x03;
-
-        let mut gb = 0usize;
-        while gb < 4 {
-            pdpt.0[gb] = (&pd_low[gb] as *const PtPage as u64) | 0x03;
-            let mut j = 0usize;
-            while j < 512 {
-                let paddr = ((gb as u64) << 30) | ((j as u64) << 21);
-                let flags = if is_uc_2m_range(paddr, ctx) {
-                    0x9B | (1u64 << 63) // P|RW|PWT|PCD|PS|NX
-                } else {
-                    0x83 // P|RW|PS
-                };
-                pd_low[gb].0[j] = paddr | flags;
-                mapped = mapped.saturating_add(512);
-                j += 1;
-            }
-            gb += 1;
-        }
-
-        let mut r = 0usize;
-        while r < ctx.handoff.region_count && r < ctx.handoff.regions.len() {
-            let reg = ctx.handoff.regions[r];
-            mapped = mapped.saturating_add(map_x86_high_2m(
-                reg.base,
-                reg.length,
-                reg.kind == 2,
-                pdpt,
-                pd_low,
-                pd_high,
-                pd_high_gb,
-            ));
-            r += 1;
-        }
-        mapped = mapped.saturating_add(map_x86_high_2m(
-            ctx.handoff.fb.phys_addr,
-            ctx.handoff.fb.size_bytes.max(0x20_0000),
-            true,
-            pdpt,
-            pd_low,
-            pd_high,
-            pd_high_gb,
-        ));
-        let mut s = 0usize;
-        while s < ctx.profile.segment_count as usize && s < abanto_abi::MAX_PCIE_SEGMENTS {
-            let seg = ctx.profile.segments[s];
-            if seg.active != 0 {
-                let sz = (seg.end_bus.saturating_sub(seg.start_bus) as u64 + 1) << 20;
-                mapped = mapped.saturating_add(map_x86_high_2m(
-                    seg.ecam_base,
-                    sz,
-                    true,
-                    pdpt,
-                    pd_low,
-                    pd_high,
-                    pd_high_gb,
-                ));
-            }
-            s += 1;
-        }
-        let ncnt = (ctx.profile.node_count as usize).min(abanto_abi::MAX_HARDWARE_NODES);
-        let mut n = 0usize;
-        while n < ncnt {
-            let mut b = 0usize;
-            while b < (ctx.profile.nodes[n].bar_count as usize).min(abanto_abi::MAX_MMIO_BARS) {
-                let bar = ctx.profile.nodes[n].bars[b];
-                if bar.active != 0 {
-                    mapped = mapped.saturating_add(map_x86_high_2m(
-                        bar.phys_addr,
-                        bar.size,
-                        true,
-                        pdpt,
-                        pd_low,
-                        pd_high,
-                        pd_high_gb,
-                    ));
-                }
-                b += 1;
-            }
-            n += 1;
-        }
-        let dcnt = (ctx.handoff.device_count as usize).min(abanto_abi::MAX_UNIVERSAL_DEVICES);
-        let mut d = 0usize;
-        while d < dcnt {
-            let udev = &ctx.handoff.devices[d];
-            let bcnt = (udev.bar_count as usize).min(abanto_abi::MAX_MMIO_BARS);
-            let mut b = 0usize;
-            while b < bcnt {
-                let bar = udev.bars[b];
-                if bar.active != 0 && bar.is_io == 0 {
-                    mapped = mapped.saturating_add(map_x86_high_2m(
-                        bar.phys_addr,
-                        bar.size,
-                        true,
-                        pdpt,
-                        pd_low,
-                        pd_high,
-                        pd_high_gb,
-                    ));
-                }
-                b += 1;
-            }
-            d += 1;
-        }
-        core::arch::asm!("mov cr3, {}", in(reg) (pml4 as *const PtPage as u64), options(nostack));
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    unsafe {
-        let cur_el: u64;
-        core::arch::asm!("mrs {}, CurrentEL", out(reg) cur_el, options(nomem, nostack));
-        let el = (cur_el >> 2) & 0x3;
-        let vbar = (&ak_loader_aa64_vbar as *const u8) as u64;
-        if el == 2 {
-            core::arch::asm!("msr vbar_el2, {}", "isb", in(reg) vbar, options(nostack));
-            mapped = 64 * 512;
-        } else if el == 1 {
-            core::arch::asm!("msr vbar_el1, {}", "isb", in(reg) vbar, options(nostack));
-            let l1 = &mut *AA64_L1_TABLE.0.get();
-            let mut gb = 0usize;
-            while gb < 64 {
-                let phys = (gb as u64) << 30;
-                let fb = ctx.handoff.fb.phys_addr;
-                let is_dev = fb >= phys && fb < phys.saturating_add(1u64 << 30);
-                let attr = if is_dev {
-                    0x01 | (1 << 10) | (1 << 2) | (1u64 << 54) | (1u64 << 53)
-                } else {
-                    0x01 | (1 << 10) | (0b11 << 8)
-                };
-                l1.0[gb] = phys | attr;
-                gb += 1;
-            }
-            let mair: u64 = 0x00FF;
-            let tcr: u64 = (16u64 << 0) | (0b01 << 8) | (0b01 << 10) | (0b11 << 12) | (0b101u64 << 32);
-            core::arch::asm!(
-                "msr mair_el1, {mair}",
-                "msr tcr_el1, {tcr}",
-                "msr ttbr0_el1, {ttbr}",
-                "dsb ish",
-                "tlbi vmalle1",
-                "isb",
-                mair = in(reg) mair,
-                tcr = in(reg) tcr,
-                ttbr = in(reg) (l1 as *const PtPage as u64),
-                options(nostack),
-            );
-            mapped = 64 * 512;
-        }
-    }
-
-    #[cfg(target_arch = "riscv64")]
-    unsafe {
-        let stvec_addr = ((&ak_loader_rv64_stvec as *const u8) as u64) & !0x3;
-        core::arch::asm!("csrw stvec, {}", in(reg) stvec_addr, options(nostack));
-        let root = &mut *RV64_SV39_ROOT.0.get();
-        let mut i = 0usize;
-        while i < 64 {
-            let ppn = ((i as u64) << 18) << 10;
-            root.0[i] = ppn | 0xCF; // V|R|W|X|A|D
-            i += 1;
-        }
-        let satp_val = (8u64 << 60) | ((root as *const PtPage as u64) >> 12);
-        core::arch::asm!("csrw satp, {}", "sfence.vma zero, zero", in(reg) satp_val, options(nostack));
-        mapped = 64 * 512;
-    }
-
-    ctx.mmu_mapped_pages = mapped.max(1);
-    if ctx.handoff.region_count > 0 {
-        ctx.mmu_ready = 1;
-        0
-    } else {
-        -2
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-extern "efiapi" fn op_init_intc_timer(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
-    op_init_intc_timer_impl(ctx_ptr)
-}
-#[cfg(not(target_arch = "x86_64"))]
-extern "C" fn op_init_intc_timer(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
-    op_init_intc_timer_impl(ctx_ptr)
-}
-fn op_init_intc_timer_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
-    let ctx = unsafe { &mut *ctx_ptr };
-    ctx.steps_executed = ctx.steps_executed.saturating_add(1);
-    let intc = ctx.profile.intc_base;
-    let tmr = ctx.profile.timer_base;
-
-    match ctx.profile.isa {
-        IsaKind::X86_64 => {
-            #[cfg(target_arch = "x86_64")]
-            unsafe {
-                // Check IA32_APIC_BASE MSR (0x1B) bit 10 (x2APIC): never access MMIO LAPIC if set!
-                let apic_msr = x86_rdmsr(0x1B);
-                if (apic_msr & (1 << 10)) != 0 {
-                    let svr = x86_rdmsr(0x80F) as u32;
-                    x86_wrmsr(0x80F, (svr | (1 << 8) | 0xFF) as u64);
-                } else if intc != 0 {
-                    let cur = read_volatile((intc + 0x00F0) as *const u32);
-                    write_volatile((intc + 0x00F0) as *mut u32, cur | (1 << 8) | 0xFF);
-                }
-            }
-            if tmr != 0 {
-                // Enable HPET main counter dynamically from ACPI HPET table
-                unsafe {
-                    let cfg = read_volatile((tmr + 0x0010) as *const u32);
-                    write_volatile((tmr + 0x0010) as *mut u32, cfg | 1);
-                }
-            }
-        }
-        IsaKind::AArch64 => {
-            if intc != 0 {
-                unsafe { write_volatile(intc as *mut u32, 0x0000_0037) };
-            }
-        }
-        IsaKind::RiscV64 => {
-            if intc != 0 {
-                unsafe { write_volatile((intc + 0x0020_0000) as *mut u32, 0) };
-            }
-        }
-        IsaKind::Unknown => {}
-    }
-
-    let mut irqs: u32 = 1; // At least system timer vector
-    let mut i = 0usize;
-    let ncnt = (ctx.profile.node_count as usize).min(abanto_abi::MAX_HARDWARE_NODES);
-    while i < ncnt {
-        if ctx.profile.nodes[i].irq_vector > 0 && ctx.profile.nodes[i].irq_vector < 0xFF {
-            irqs = irqs.saturating_add(1);
-        }
-        i += 1;
-    }
-    ctx.irq_vectors_configured = irqs;
-    ctx.intc_timer_ready = 1;
-    0
-}
-
-#[cfg(target_arch = "x86_64")]
-extern "efiapi" fn op_init_smp_sched(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
-    op_init_smp_sched_impl(ctx_ptr)
-}
-#[cfg(not(target_arch = "x86_64"))]
-extern "C" fn op_init_smp_sched(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
-    op_init_smp_sched_impl(ctx_ptr)
-}
-fn op_init_smp_sched_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
-    let ctx = unsafe { &mut *ctx_ptr };
-    ctx.steps_executed = ctx.steps_executed.saturating_add(1);
-    let cores = (ctx.profile.smp_cpu_count as usize).max(1).min(MAX_SMP_CORES);
-    let loads = unsafe { &mut *SMP_RUNQUEUE_LOAD.0.get() };
-    *loads = [0; MAX_SMP_CORES];
-    // Core services (OS, Drivers, GUI) + sandboxed .aep apps (firefox.aep, terminal.aep)
-    let tasks: u32 = 5;
-    let mut t = 0usize;
-    while t < tasks as usize {
-        let core_id = t % cores;
-        loads[core_id] = loads[core_id].saturating_add(1);
-        t += 1;
-    }
-    ctx.active_tasks = tasks;
-    0
-}
-
-#[cfg(target_arch = "x86_64")]
-extern "efiapi" fn op_mint_caps(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
-    op_mint_caps_impl(ctx_ptr)
-}
-#[cfg(not(target_arch = "x86_64"))]
-extern "C" fn op_mint_caps(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
-    op_mint_caps_impl(ctx_ptr)
-}
-fn op_mint_caps_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
-    let ctx = unsafe { &mut *ctx_ptr };
-    ctx.steps_executed = ctx.steps_executed.saturating_add(1);
-    let ncnt = (ctx.profile.node_count as usize).min(abanto_abi::MAX_HARDWARE_NODES);
-    let mut minted: u32 = 1; // Slot 1 = GUI framebuffer FB_PRESENT
-    let mut first_storage = CapabilityToken::empty();
-
-    let mut i = 0usize;
-    while i < ncnt {
-        let cls = ctx.profile.nodes[i].logical_class;
-        let perms = match cls {
-            DeviceClass::StorageNvme | DeviceClass::StorageAhci | DeviceClass::StorageUfs => {
-                CapPerm::MMIO_READ | CapPerm::MMIO_WRITE | CapPerm::DMA_SUBMIT | CapPerm::FS_READ | CapPerm::FS_WRITE
-            }
-            DeviceClass::UsbXhci | DeviceClass::UsbHid => {
-                CapPerm::MMIO_READ | CapPerm::MMIO_WRITE | CapPerm::IRQ_WAIT | CapPerm::IPC_SEND
-            }
-            DeviceClass::NetworkEth | DeviceClass::NetworkWifi => {
-                CapPerm::MMIO_READ | CapPerm::MMIO_WRITE | CapPerm::DMA_SUBMIT | CapPerm::IRQ_WAIT
-            }
-            DeviceClass::DisplayGpu => {
-                CapPerm::MMIO_READ | CapPerm::MMIO_WRITE | CapPerm::FB_PRESENT
-            }
-            _ => CapPerm::MMIO_READ | CapPerm::MMIO_WRITE | CapPerm::IRQ_WAIT | CapPerm::DMA_SUBMIT,
-        };
-        let tok = CapabilityToken {
-            slot_id: (i as u32) + 2,
-            generation: ctx.profile.generation,
-            perms,
-            node_index: i as u16,
-            class: cls as u8,
-            active: 1,
-            mmio_base: ctx.profile.nodes[i].bars[0].phys_addr,
-            mmio_size: ctx.profile.nodes[i].bars[0].size,
-            irq_vector: ctx.profile.nodes[i].irq_vector,
-            nonce: ctx.profile.crc32 ^ ((i as u32) + 0xA9),
-        };
-        ctx.profile.nodes[i].cap = tok;
-        if first_storage.active == 0
-            && (cls == DeviceClass::StorageNvme || cls == DeviceClass::StorageAhci || cls == DeviceClass::StorageUfs)
-        {
-            first_storage = tok;
-        }
-        minted = minted.saturating_add(1);
-        i += 1;
-    }
-    ctx.profile.seal();
-    unsafe { *STORAGE_CAP.0.get() = first_storage };
-    ctx.gui_fb_cap_slot = 1;
-    ctx.minted_caps = minted;
-    0
-}
-
-#[cfg(target_arch = "x86_64")]
-extern "efiapi" fn op_bind_drivers(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
-    op_bind_drivers_impl(ctx_ptr)
-}
-#[cfg(not(target_arch = "x86_64"))]
-extern "C" fn op_bind_drivers(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
-    op_bind_drivers_impl(ctx_ptr)
-}
-fn op_bind_drivers_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
-    let ctx = unsafe { &mut *ctx_ptr };
-    ctx.steps_executed = ctx.steps_executed.saturating_add(1);
-    if ctx.drv_entry_addr != 0 {
-        let mut req = DriverAbiRequest {
-            abi_version: GUI_ABI_VERSION,
-            op: DriverAbiOp::BindAll as u32,
-            result: 0,
-            bound_count: 0,
-            lba: 0,
-            buf_len: 0,
-            token: CapabilityToken::empty(),
-            hotplug: HotPlugEvent {
-                kind: HotPlugKind::PcieHotPlug,
-                attached: 1,
-                port_id: 0,
-                generation: ctx.profile.generation,
-                token: CapabilityToken::empty(),
-            },
-            profile_ptr: &ctx.profile,
-            hid_ring: &GUI_EVENT_RING,
-            buf_ptr: core::ptr::null(),
-        };
-        let entry: ModDrvEntryFn = unsafe { core::mem::transmute(ctx.drv_entry_addr) };
-        let rc = entry(&mut req);
-        ctx.bound_drivers = req.bound_count;
-        return rc;
-    }
-    ctx.bound_drivers = ctx.profile.node_count;
-    0
-}
-
-#[cfg(target_arch = "x86_64")]
-extern "efiapi" fn op_hotplug_daemon(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
-    op_hotplug_daemon_impl(ctx_ptr)
-}
-#[cfg(not(target_arch = "x86_64"))]
-extern "C" fn op_hotplug_daemon(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
-    op_hotplug_daemon_impl(ctx_ptr)
-}
-fn op_hotplug_daemon_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
-    let ctx = unsafe { &mut *ctx_ptr };
-    ctx.steps_executed = ctx.steps_executed.saturating_add(1);
-    if ctx.drv_entry_addr != 0 {
-        let mut xhci_tok = CapabilityToken::empty();
-        let ncnt = (ctx.profile.node_count as usize).min(abanto_abi::MAX_HARDWARE_NODES);
-        let mut i = 0usize;
-        while i < ncnt {
-            let cls = ctx.profile.nodes[i].logical_class;
-            if cls == DeviceClass::UsbXhci || cls == DeviceClass::UsbHid {
-                xhci_tok = ctx.profile.nodes[i].cap;
-                break;
-            }
-            i += 1;
-        }
-        let mut req = DriverAbiRequest {
-            abi_version: GUI_ABI_VERSION,
-            op: DriverAbiOp::PollHid as u32,
-            result: 0,
-            bound_count: 0,
-            lba: 0,
-            buf_len: 0,
-            token: xhci_tok,
-            hotplug: HotPlugEvent {
-                kind: HotPlugKind::XhciPortChange,
-                attached: 1,
-                port_id: 1,
-                generation: ctx.profile.generation,
-                token: xhci_tok,
-            },
-            profile_ptr: &ctx.profile,
-            hid_ring: &GUI_EVENT_RING,
-            buf_ptr: core::ptr::null(),
-        };
-        let entry: ModDrvEntryFn = unsafe { core::mem::transmute(ctx.drv_entry_addr) };
-        let _ = entry(&mut req);
-        ctx.hotplug_events = req.bound_count;
-    }
-    ctx.hotplug_ready = 1;
-    0
-}
-
-#[cfg(target_arch = "x86_64")]
-extern "efiapi" fn op_emit_serial(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
-    op_emit_serial_impl(ctx_ptr)
-}
-#[cfg(not(target_arch = "x86_64"))]
-extern "C" fn op_emit_serial(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
-    op_emit_serial_impl(ctx_ptr)
-}
-fn op_emit_serial_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
-    let ctx = unsafe { &mut *ctx_ptr };
-    ctx.steps_executed = ctx.steps_executed.saturating_add(1);
-    scan::emit_dynamic_serial(
-        ctx.handoff.serial_addr_space,
-        ctx.handoff.serial_base,
-        b"[ABANTO-KERNEL v9.0] AKB9-IR synthesized native OS (MMU+INTC+SMP+ADM+AFS24) active.\r\n",
-    );
-    0
-}
-
-#[cfg(target_arch = "x86_64")]
-extern "efiapi" fn op_handoff_os(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
-    op_handoff_os_impl(ctx_ptr)
-}
-#[cfg(not(target_arch = "x86_64"))]
-extern "C" fn op_handoff_os(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
-    op_handoff_os_impl(ctx_ptr)
-}
-fn op_handoff_os_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
-    let ctx = unsafe { &mut *ctx_ptr };
-    ctx.steps_executed = ctx.steps_executed.saturating_add(1);
-    if ctx.os_entry_addr != 0 {
-        let storage_cap = unsafe { *STORAGE_CAP.0.get() };
-        let entry: ModOsEntryFn = unsafe { core::mem::transmute(ctx.os_entry_addr) };
-
-        let mut init_req = OsAbiRequest {
-            abi_version: GUI_ABI_VERSION,
-            op: OsAbiOp::InitSmp as u32,
-            smp_cpu_count: ctx.profile.smp_cpu_count,
-            _pad: [0; 3],
-            result: 0,
-            afs24_generation: 0,
-            active_procs: 0,
-            storage_cap,
-            profile_ptr: &ctx.profile,
-            cache_ptr: unsafe { &*NATIVE_CACHE_HDR.0.get() },
-            block_write_addr: block_write_bridge as usize as u64,
-        };
-        let _ = entry(&mut init_req);
-
-        let mut persist_req = init_req;
-        persist_req.op = OsAbiOp::Afs24Persist as u32;
-        let _ = entry(&mut persist_req);
-
-        let mut spawn_req = persist_req;
-        spawn_req.op = OsAbiOp::SpawnAep as u32;
-        let _ = entry(&mut spawn_req);
-
-        ctx.afs24_generation = spawn_req.afs24_generation;
-        if spawn_req.active_procs > ctx.active_tasks {
-            ctx.active_tasks = spawn_req.active_procs;
-        }
-    }
-    ctx.os_handoff_ok = 1;
-    0
-}
-
-#[cfg(target_arch = "x86_64")]
-extern "efiapi" fn op_handoff_gui(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
-    op_handoff_gui_impl(ctx_ptr)
-}
-#[cfg(not(target_arch = "x86_64"))]
-extern "C" fn op_handoff_gui(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
-    op_handoff_gui_impl(ctx_ptr)
-}
-fn op_handoff_gui_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
-    let ctx = unsafe { &mut *ctx_ptr };
-    ctx.steps_executed = ctx.steps_executed.saturating_add(1);
-    if ctx.gui_entry_addr == 0 || ctx.handoff.fb.phys_addr == 0 {
-        ctx.gui_rc = -10;
-        return -10;
-    }
-
-    let mut total_ram_bytes: u64 = 0;
-    let mut r = 0usize;
-    while r < ctx.handoff.region_count && r < ctx.handoff.regions.len() {
-        let reg = ctx.handoff.regions[r];
-        if reg.kind == 1 || reg.kind == 3 {
-            total_ram_bytes = total_ram_bytes.saturating_add(reg.length);
-        }
-        r += 1;
-    }
-
-    let mut tel = KernelTelemetryView::empty();
-    tel.isa = ctx.profile.isa;
-    tel.kaslr_active = ctx.handoff.kaslr_active;
-    tel.cache_status = ctx.cache_status;
-    tel.kernel_is_ir = 1;
-    tel.smp_cpu_count = ctx.profile.smp_cpu_count.max(1);
-    tel.mmu_isolated = ctx.mmu_ready;
-    tel.intc_timer_ready = ctx.intc_timer_ready;
-    tel.hotplug_ready = ctx.hotplug_ready;
-    tel.node_count = ctx.profile.node_count;
-    tel.bound_drivers = ctx.bound_drivers;
-    tel.afs24_generation = ctx.afs24_generation.max(1);
-    tel.mmu_mapped_pages = ctx.mmu_mapped_pages;
-    tel.irq_vectors_configured = ctx.irq_vectors_configured;
-    tel.active_tasks = ctx.active_tasks.max(5);
-    tel.hid_events_queued = GUI_EVENT_RING.len() as u32;
-    tel.total_ram_mb = total_ram_bytes / (1024 * 1024);
-    tel.rsdp_or_dtb_phys = if ctx.handoff.rsdp_phys != 0 {
-        ctx.handoff.rsdp_phys
-    } else {
-        ctx.handoff.dtb_phys
-    };
-    tel.ecam_base = ctx.profile.ecam_base;
-    tel.intc_base = ctx.profile.intc_base;
-    tel.timer_base = ctx.profile.timer_base;
-    tel.profile_crc32 = ctx.profile.crc32;
-    tel.ir_inst_count = ctx.ir_inst_count;
-    tel.ir_crc32 = ctx.ir_crc32;
-    tel.synthesized_bytes = ctx.synthesized_bytes;
-
-    let shown = (ctx.profile.node_count as usize).min(MAX_TELEMETRY_NODES);
-    let mut i = 0usize;
-    while i < shown {
-        let n = ctx.profile.nodes[i];
-        tel.nodes[i] = TelemetryNodeSummary {
-            bus: n.bus,
-            dev: n.device,
-            func: n.function,
-            logical_class: n.logical_class,
-            irq_vector: n.irq_vector,
-            bar0_phys: n.bars[0].phys_addr,
-        };
-        i += 1;
-    }
-
-    let fb_cap = CapabilityToken {
-        slot_id: ctx.gui_fb_cap_slot,
-        generation: ctx.profile.generation,
-        perms: CapPerm::MMIO_READ | CapPerm::MMIO_WRITE | CapPerm::FB_PRESENT,
-        node_index: 0,
-        class: DeviceClass::DisplayGpu as u8,
-        active: 1,
-        mmio_base: ctx.handoff.fb.phys_addr,
-        mmio_size: ctx.handoff.fb.size_bytes,
-        irq_vector: 0,
-        nonce: ctx.profile.crc32,
-    };
-
-    let handshake = GuiAbiHandshake {
-        abi_version: GUI_ABI_VERSION,
-        frame_seq: ctx.gui_frame_seq,
-        surface: GuiSurfaceGrant {
-            cap: fb_cap,
-            fb: ctx.handoff.fb,
-            hid_event_ring: &GUI_EVENT_RING as *const _,
-        },
-        telemetry: tel,
-    };
-
-    let entry: ModGuiEntryFn = unsafe { core::mem::transmute(ctx.gui_entry_addr) };
-    let rc = entry(&handshake);
-    ctx.gui_rc = rc;
-    rc
-}
-
-#[cfg(target_arch = "x86_64")]
-extern "efiapi" fn op_enter_idle_tick(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
-    op_enter_idle_tick_impl(ctx_ptr)
-}
-#[cfg(not(target_arch = "x86_64"))]
-extern "C" fn op_enter_idle_tick(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
-    op_enter_idle_tick_impl(ctx_ptr)
-}
-fn op_enter_idle_tick_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
-    let ctx = unsafe { &mut *ctx_ptr };
-    let _ = op_hotplug_daemon_impl(ctx_ptr);
-    ctx.gui_frame_seq = ctx.gui_frame_seq.wrapping_add(1).max(1);
-    let _ = op_handoff_gui_impl(ctx_ptr);
-    let mut spin = 0u32;
-    while spin < 256 {
-        core::hint::spin_loop();
-        spin += 1;
-    }
-    0
-}
-
-// ---------------------------------------------------------------------------
-// UEFI Helpers
-// ---------------------------------------------------------------------------
-
-#[inline]
-fn active_isa() -> (IsaKind, u32) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        return (IsaKind::X86_64, abanto_abi::ISA_X86_64);
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        return (IsaKind::AArch64, abanto_abi::ISA_AARCH64);
-    }
-    #[cfg(target_arch = "riscv64")]
-    {
-        return (IsaKind::RiscV64, abanto_abi::ISA_RISCV64);
-    }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")))]
-    {
-        (IsaKind::Unknown, 0)
-    }
-}
-
-fn puts(st: *mut EfiSystemTable, ascii: &[u8]) {
-    let mut u16buf = [0u16; 128];
-    let n = ascii.len().min(u16buf.len() - 1);
-    let mut i = 0usize;
-    while i < n {
-        u16buf[i] = ascii[i] as u16;
-        i += 1;
-    }
-    u16buf[n] = 0;
-    // SAFETY: `st` and `con_out` are valid while UEFI boot services are active.
-    unsafe {
-        if !st.is_null() && !(*st).con_out.is_null() {
-            let _ = ((*(*st).con_out).output_string)((*st).con_out, u16buf.as_ptr());
-        }
-    }
-}
-
-fn read_uefi_file(
-    bs: *mut EfiBootServices,
-    root: *mut EfiFileProtocol,
-    path_u16: *const u16,
-) -> Option<(*mut u8, usize)> {
-    let mut file: *mut EfiFileProtocol = null_mut();
-    if unsafe { ((*root).open)(root, &mut file, path_u16, EFI_FILE_MODE_READ, 0) } != EFI_SUCCESS
-        || file.is_null()
-    {
-        return None;
-    }
-    let mut info_buf = EfiFileInfo {
-        size: 0,
-        file_size: 0,
-        physical_size: 0,
-        _times: [0u8; 48],
-        attribute: 0,
-        file_name: [0u16; 128],
-    };
-    let mut info_size = core::mem::size_of::<EfiFileInfo>();
-    let info_status = unsafe {
-        ((*file).get_info)(
-            file,
-            &FILE_INFO_GUID,
-            &mut info_size,
-            (&mut info_buf as *mut EfiFileInfo).cast::<u8>(),
-        )
-    };
-    if info_status != EFI_SUCCESS || info_buf.file_size == 0 {
-        unsafe { let _ = ((*file).close)(file); }
-        return None;
-    }
-    let fsize = info_buf.file_size as usize;
-    let mut buf: *mut u8 = null_mut();
-    if unsafe { ((*bs).allocate_pool)(EFI_LOADER_DATA, fsize, &mut buf) } != EFI_SUCCESS
-        || buf.is_null()
-    {
-        unsafe { let _ = ((*file).close)(file); }
-        return None;
-    }
-    let mut read_len = fsize;
-    let rd_status = unsafe { ((*file).read)(file, &mut read_len, buf) };
-    unsafe { let _ = ((*file).close)(file); }
-    if rd_status != EFI_SUCCESS || read_len != fsize {
-        unsafe { let _ = ((*bs).free_pool)(buf); }
-        return None;
-    }
-    Some((buf, fsize))
-}
-
-fn try_write_uefi_file(root: *mut EfiFileProtocol, path_u16: *const u16, data: &[u8]) {
-    let mut file: *mut EfiFileProtocol = null_mut();
-    let mode = EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE;
-    if unsafe { ((*root).open)(root, &mut file, path_u16, mode, 0) } != EFI_SUCCESS || file.is_null() {
-        return;
-    }
-    let mut sz = data.len();
-    let _ = unsafe { ((*file).write)(file, &mut sz, data.as_ptr()) };
-    let _ = unsafe { ((*file).close)(file) };
-}
-
-fn unwrap_fat_slice(container: &[u8], expected_magic: [u8; 4], isa_id: u32) -> Option<&[u8]> {
-    if container.len() < core::mem::size_of::<Akb9FatHeader>() {
-        return None;
-    }
-    let magic = unsafe { read_unaligned(container.as_ptr().cast::<[u8; 4]>()) };
-    if magic != expected_magic {
-        return None;
-    }
-    let fat: Akb9FatHeader = unsafe { read_unaligned(container.as_ptr().cast::<Akb9FatHeader>()) };
-    if !fat.verify(expected_magic, container.len() as u64) {
-        return None;
-    }
-    let desc = fat.find_slice(isa_id)?;
-    let off = desc.offset as usize;
-    let end = off.checked_add(desc.size as usize)?;
-    if end > container.len() {
-        return None;
-    }
-    let slice = &container[off..end];
-    if ieee_crc32(slice) != desc.crc32 {
-        return None;
-    }
-    Some(slice)
-}
-
-fn load_elf64_pie_exec(bs: *mut EfiBootServices, slice: &[u8]) -> Option<u64> {
-    if slice.len() < core::mem::size_of::<Elf64Ehdr>() {
-        return None;
-    }
-    let ehdr: Elf64Ehdr = unsafe { read_unaligned(slice.as_ptr().cast::<Elf64Ehdr>()) };
-    if ehdr.e_ident[0..4] != ELF_MAGIC
-        || ehdr.e_ident[4] != ELFCLASS64
-        || ehdr.e_ident[5] != ELFDATA2LSB
-        || ehdr.e_type != ET_DYN
-        || ehdr.e_phnum == 0
-        || (ehdr.e_phentsize as usize) < core::mem::size_of::<Elf64Phdr>()
-    {
-        return None;
-    }
-    let ph_end = (ehdr.e_phoff as usize)
-        .checked_add((ehdr.e_phnum as usize).checked_mul(ehdr.e_phentsize as usize)?)?;
-    if ph_end > slice.len() {
-        return None;
-    }
-    let mut max_vaddr = 0usize;
-    let mut dyn_off = 0usize;
-    let mut dyn_sz = 0usize;
-    let mut i = 0usize;
-    while i < ehdr.e_phnum as usize {
-        let ph: Elf64Phdr = unsafe {
-            read_unaligned(slice.as_ptr().add(ehdr.e_phoff as usize + i * ehdr.e_phentsize as usize).cast::<Elf64Phdr>())
-        };
-        if ph.p_type == PT_LOAD {
-            let seg_end = (ph.p_vaddr as usize).checked_add(ph.p_memsz as usize)?;
-            let file_end = (ph.p_offset as usize).checked_add(ph.p_filesz as usize)?;
-            if file_end > slice.len() || ph.p_filesz > ph.p_memsz {
-                return None;
-            }
-            if seg_end > max_vaddr {
-                max_vaddr = seg_end;
-            }
-        } else if ph.p_type == PT_DYNAMIC {
-            dyn_off = ph.p_offset as usize;
-            dyn_sz = ph.p_filesz as usize;
-        }
-        i += 1;
-    }
-    if max_vaddr == 0 || (ehdr.e_entry as usize) >= max_vaddr {
-        return None;
-    }
-
-    let pages = (max_vaddr + 4095) / 4096;
-    let mut alloc_phys: u64 = 0;
-    if unsafe { ((*bs).allocate_pages)(EFI_ALLOCATE_ANY_PAGES, EFI_LOADER_CODE, pages, &mut alloc_phys) } != EFI_SUCCESS {
-        return None;
-    }
-    let dst = alloc_phys as *mut u8;
-    unsafe { write_bytes(dst, 0, max_vaddr) };
-
-    i = 0;
-    while i < ehdr.e_phnum as usize {
-        let ph: Elf64Phdr = unsafe {
-            read_unaligned(slice.as_ptr().add(ehdr.e_phoff as usize + i * ehdr.e_phentsize as usize).cast::<Elf64Phdr>())
-        };
-        if ph.p_type == PT_LOAD && ph.p_filesz > 0 {
-            unsafe {
-                copy_nonoverlapping(
-                    slice.as_ptr().add(ph.p_offset as usize),
-                    dst.add(ph.p_vaddr as usize),
-                    ph.p_filesz as usize,
-                );
-            }
-        }
-        i += 1;
-    }
-
-    if dyn_sz >= core::mem::size_of::<Elf64Dyn>() {
-        let mut dt_rela = 0u64;
-        let mut dt_relasz = 0u64;
-        let mut dt_relaent = core::mem::size_of::<Elf64Rela>() as u64;
-        let cnt = dyn_sz / core::mem::size_of::<Elf64Dyn>();
-        let mut d = 0usize;
-        while d < cnt {
-            let entry: Elf64Dyn = unsafe {
-                read_unaligned(slice.as_ptr().add(dyn_off + d * core::mem::size_of::<Elf64Dyn>()).cast::<Elf64Dyn>())
-            };
-            match entry.d_tag {
-                DT_NULL => break,
-                DT_RELA => dt_rela = entry.d_val,
-                DT_RELASZ => dt_relasz = entry.d_val,
-                DT_RELAENT => dt_relaent = entry.d_val,
-                _ => {}
-            }
-            d += 1;
-        }
-        if dt_rela != 0 && dt_relasz > 0 && dt_relaent as usize >= core::mem::size_of::<Elf64Rela>() {
-            let rela_end = (dt_rela as usize).checked_add(dt_relasz as usize)?;
-            if rela_end > max_vaddr {
-                return None;
-            }
-            let mut off = dt_rela as usize;
-            while off < rela_end {
-                let rela: Elf64Rela = unsafe { read_unaligned(dst.add(off).cast::<Elf64Rela>()) };
-                let r_type = (rela.r_info & 0xFFFF_FFFF) as u32;
-                if r_type == R_RELATIVE {
-                    let target_off = rela.r_offset as usize;
-                    if target_off.checked_add(8)? > max_vaddr {
-                        return None;
-                    }
-                    let relocated = (alloc_phys as i64).wrapping_add(rela.r_addend) as u64;
-                    unsafe { write_unaligned(dst.add(target_off).cast::<u64>(), relocated) };
-                } else if r_type != 0 {
-                    return None;
-                }
-                off = off.checked_add(dt_relaent as usize)?;
-            }
-        }
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    unsafe { core::arch::asm!("dsb ish", "isb", options(nostack, preserves_flags)); }
-    #[cfg(target_arch = "riscv64")]
-    unsafe { core::arch::asm!("fence.i", options(nostack, preserves_flags)); }
-
-    Some(alloc_phys.wrapping_add(ehdr.e_entry))
-}
-
-fn preload_fat_module(
-    bs: *mut EfiBootServices,
-    root: *mut EfiFileProtocol,
-    path_u16: *const u16,
-    magic: [u8; 4],
-    isa_id: u32,
-) -> u64 {
-    let mut entry_addr = 0u64;
-    if let Some((ptr, len)) = read_uefi_file(bs, root, path_u16) {
-        let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
-        if let Some(slice) = unwrap_fat_slice(bytes, magic, isa_id) {
-            if let Some(addr) = load_elf64_pie_exec(bs, slice) {
-                entry_addr = addr;
-            }
-        }
-        unsafe { let _ = ((*bs).free_pool)(ptr); }
-    }
-    entry_addr
-}
-
-fn push_region_merged(bh: &mut BootHandoff, base: u64, length: u64, kind: u32) {
-    if length == 0 {
-        return;
-    }
-    if bh.region_count > 0 {
-        let last = &mut bh.regions[bh.region_count - 1];
-        if last.kind == kind && last.base.saturating_add(last.length) == base {
-            last.length = last.length.saturating_add(length);
-            return;
-        }
-    }
-    if bh.region_count < bh.regions.len() {
-        bh.regions[bh.region_count] = MemRegion { base, length, kind, _pad: 0 };
-        bh.region_count += 1;
-    }
-}
-
-fn capture_mmap(bs: *mut EfiBootServices, bh: &mut BootHandoff) -> Option<usize> {
-    let buf = unsafe { (*MMAP_BUF.0.get()).as_mut_ptr() };
-    let mut map_size = 65536usize;
-    let mut map_key = 0usize;
-    let mut desc_size = 0usize;
-    let mut desc_ver = 0u32;
-    if unsafe { ((*bs).get_memory_map)(&mut map_size, buf, &mut map_key, &mut desc_size, &mut desc_ver) } != EFI_SUCCESS
-        || desc_size == 0
-    {
-        return None;
-    }
-    bh.region_count = 0;
-    let mut off = 0usize;
-    while off + desc_size <= map_size {
-        let desc: EfiMemoryDescriptor = unsafe { read_unaligned(buf.add(off).cast::<EfiMemoryDescriptor>()) };
-        let len = desc.number_of_pages.saturating_mul(4096);
-        let kind = match desc.ty {
-            EFI_CONVENTIONAL_MEMORY | EFI_BOOT_SERVICES_CODE | EFI_BOOT_SERVICES_DATA => 1,
-            EFI_LOADER_CODE
-            | EFI_LOADER_DATA
-            | EFI_RUNTIME_SERVICES_CODE
-            | EFI_RUNTIME_SERVICES_DATA
-            | EFI_ACPI_RECLAIM_MEMORY
-            | EFI_ACPI_MEMORY_NVS => 3,
-            EFI_MEMORY_MAPPED_IO | EFI_MEMORY_MAPPED_IO_PORT_SPACE => 2,
-            _ => 0,
-        };
-        if kind != 0 {
-            push_region_merged(bh, desc.physical_start, len, kind);
-        }
-        off += desc_size;
-    }
-    Some(map_key)
-}
-
-#[no_mangle]
-pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -> Status {
-    if st.is_null() {
-        return 1;
-    }
-    let bs = unsafe { (*st).boot_services };
-    if bs.is_null() {
-        return 1;
-    }
-
-    puts(st, b"[AK v9.0] Self-Synthesizing AKB9-IR UEFI Bootstrapper\r\n");
-    let (isa, isa_id) = active_isa();
-    if isa_id == 0 {
-        puts(st, b"[AK v9.0 ERROR] Unsupported CPU ISA\r\n");
-        return 2;
-    }
-
-    let ctx = unsafe { &mut *SYNTH_CTX.0.get() };
-    ctx.handoff.isa = isa;
-    ctx.handoff.kaslr_active = 1;
-
-    // 1. Capture GOP framebuffer descriptor.
-    let mut gop_ptr: *mut c_void = null_mut();
-    if unsafe { ((*bs).locate_protocol)(&GOP_GUID, null_mut(), &mut gop_ptr) } == EFI_SUCCESS
-        && !gop_ptr.is_null()
-    {
-        let gop = gop_ptr.cast::<EfiGop>();
-        let mode = unsafe { (*gop).mode };
-        if !mode.is_null() && unsafe { !(*mode).info.is_null() } {
-            let info = unsafe { &*(*mode).info };
-            ctx.handoff.fb = FbInfo {
-                phys_addr: unsafe { (*mode).frame_buffer_base },
-                size_bytes: unsafe { (*mode).frame_buffer_size as u64 },
-                width: info.horizontal_resolution,
-                height: info.vertical_resolution,
-                stride_pixels: info.pixels_per_scan_line,
-                pixel_format: 32,
-            };
-        }
-    }
-
-    // 2. Discover ACPI RSDP (prefer 2.0) and DTB from UEFI Configuration Table.
-    let tbl_count = unsafe { (*st).number_of_table_entries };
-    let tbl_ptr = unsafe { (*st).configuration_table };
-    if !tbl_ptr.is_null() {
-        let mut i = 0usize;
-        while i < tbl_count {
-            let ent = unsafe { &*tbl_ptr.add(i) };
-            if ent.vendor_guid == ACPI_20_GUID {
-                ctx.handoff.rsdp_phys = ent.vendor_table as u64;
-            } else if ent.vendor_guid == ACPI_10_GUID && ctx.handoff.rsdp_phys == 0 {
-                ctx.handoff.rsdp_phys = ent.vendor_table as u64;
-            } else if ent.vendor_guid == DTB_TABLE_GUID {
-                ctx.handoff.dtb_phys = ent.vendor_table as u64;
-            }
-            i += 1;
-        }
-    }
-
-    // 3. Zero-Knowledge Firmware & Hardware Scan -> sealed AHWP9 profile.
-    puts(st, b"[AK v9.0] Scanning ACPI/DTB/MADT-SMP/PCIe ECAM hardware profile...\r\n");
-    ctx.profile = scan::perform_full_scan(&mut ctx.handoff, isa);
-
-    // 4. Open boot ESP volume via LoadedImage -> SimpleFileSystem.
-    let mut li_ptr: *mut c_void = null_mut();
-    if unsafe { ((*bs).handle_protocol)(image_handle, &LOADED_IMAGE_GUID, &mut li_ptr) } != EFI_SUCCESS
-        || li_ptr.is_null()
-    {
-        return 3;
-    }
-    let dev_handle = unsafe { (*li_ptr.cast::<EfiLoadedImage>()).device_handle };
-
-    let mut fs_ptr: *mut c_void = null_mut();
-    if unsafe { ((*bs).handle_protocol)(dev_handle, &SIMPLE_FS_GUID, &mut fs_ptr) } != EFI_SUCCESS
-        || fs_ptr.is_null()
-    {
-        return 4;
-    }
-    let mut root: *mut EfiFileProtocol = null_mut();
-    if unsafe { ((*fs_ptr.cast::<EfiSimpleFileSystem>()).open_volume)(fs_ptr.cast::<EfiSimpleFileSystem>(), &mut root) } != EFI_SUCCESS
-        || root.is_null()
-    {
-        return 5;
-    }
-
-    // 5. Read & verify architecture-neutral `/system/abanto-kernel.akb` (AKB9-IR).
-    const KERNEL_PATH: [u16; 26] = [
-        b'\\' as u16, b's' as u16, b'y' as u16, b's' as u16, b't' as u16, b'e' as u16, b'm' as u16,
-        b'\\' as u16, b'a' as u16, b'b' as u16, b'a' as u16, b'n' as u16, b't' as u16, b'o' as u16,
-        b'-' as u16, b'k' as u16, b'e' as u16, b'r' as u16, b'n' as u16, b'e' as u16, b'l' as u16,
-        b'.' as u16, b'a' as u16, b'k' as u16, b'b' as u16, 0,
-    ];
-    let Some((ir_ptr, ir_len)) = read_uefi_file(bs, root, KERNEL_PATH.as_ptr()) else {
-        puts(st, b"[AK v9.0 ERROR] Missing \\system\\abanto-kernel.akb\r\n");
-        return 6;
-    };
-    if ir_len < core::mem::size_of::<Akb9IrHeader>() {
-        puts(st, b"[AK v9.0 ERROR] Truncated AKB9-IR header\r\n");
-        return 7;
-    }
-    let ir_bytes = unsafe { core::slice::from_raw_parts(ir_ptr, ir_len) };
-    if ir_bytes[0..4] == ELF_MAGIC {
-        puts(st, b"[AK v9.0 ERROR] Pre-compiled ELF rejected in AKB9-IR slot\r\n");
-        return 8;
-    }
-    let ir_hdr: Akb9IrHeader = unsafe { read_unaligned(ir_ptr.cast::<Akb9IrHeader>()) };
-    let ir_stream = &ir_bytes[64..];
-    if !ir_hdr.verify(ir_len, ir_stream) {
-        puts(st, b"[AK v9.0 ERROR] AKB9-IR header/CRC32 verification failed\r\n");
-        return 9;
-    }
-
-    // 6. Fast-boot check against persisted `/system/hardware.profile` (AHWP9) + `/system/native.cache` (AKNC9).
-    const PROFILE_PATH: [u16; 25] = [
-        b'\\' as u16, b's' as u16, b'y' as u16, b's' as u16, b't' as u16, b'e' as u16, b'm' as u16,
-        b'\\' as u16, b'h' as u16, b'a' as u16, b'r' as u16, b'd' as u16, b'w' as u16, b'a' as u16,
-        b'r' as u16, b'e' as u16, b'.' as u16, b'p' as u16, b'r' as u16, b'o' as u16, b'f' as u16,
-        b'i' as u16, b'l' as u16, b'e' as u16, 0,
-    ];
-    const CACHE_PATH: [u16; 21] = [
-        b'\\' as u16, b's' as u16, b'y' as u16, b's' as u16, b't' as u16, b'e' as u16, b'm' as u16,
-        b'\\' as u16, b'n' as u16, b'a' as u16, b't' as u16, b'i' as u16, b'v' as u16, b'e' as u16,
-        b'.' as u16, b'c' as u16, b'a' as u16, b'c' as u16, b'h' as u16, b'e' as u16, 0,
-    ];
-
-    let mut profile_hit = false;
-    if let Some((pptr, plen)) = read_uefi_file(bs, root, PROFILE_PATH.as_ptr()) {
-        if plen >= core::mem::size_of::<SavedHardwareProfile>() {
-            let disk_prof: SavedHardwareProfile = unsafe { read_unaligned(pptr.cast::<SavedHardwareProfile>()) };
-            if disk_prof.verify() && disk_prof.crc32 == ctx.profile.crc32 {
-                profile_hit = true;
-            }
-        }
-        unsafe { let _ = ((*bs).free_pool)(pptr); }
-    }
-
-    let mut cache_hit = false;
-    if profile_hit {
-        if let Some((cptr, clen)) = read_uefi_file(bs, root, CACHE_PATH.as_ptr()) {
-            if clen >= core::mem::size_of::<NativeCacheHeader>() {
-                let chdr: NativeCacheHeader = unsafe { read_unaligned(cptr.cast::<NativeCacheHeader>()) };
-                if chdr.verify(isa_id, ir_hdr.ir_crc32, ctx.profile.crc32) {
-                    cache_hit = true;
-                }
-            }
-            unsafe { let _ = ((*bs).free_pool)(cptr); }
-        }
-    }
-
-    // 7. Allocate executable RAM (`EfiLoaderCode`) & synthesize native machine code from AKB9-IR!
-    let mut synth_phys: u64 = 0;
-    let synth_pages: usize = 8; // 32 KiB executable synthesis buffer
-    if unsafe { ((*bs).allocate_pages)(EFI_ALLOCATE_ANY_PAGES, EFI_LOADER_CODE, synth_pages, &mut synth_phys) } != EFI_SUCCESS {
-        puts(st, b"[AK v9.0 ERROR] AllocatePages for synthesis failed\r\n");
-        return 10;
-    }
-
-    let ops = SynthOps {
-        scan_check: op_scan_check,
-        init_mmu: op_init_mmu,
-        init_intc_timer: op_init_intc_timer,
-        init_smp_sched: op_init_smp_sched,
-        mint_caps: op_mint_caps,
-        bind_drivers: op_bind_drivers,
-        hotplug_daemon: op_hotplug_daemon,
-        emit_serial: op_emit_serial,
-        handoff_os: op_handoff_os,
-        handoff_gui: op_handoff_gui,
-        enter_idle_tick: op_enter_idle_tick,
-    };
-
-    let Some(synth_len) = synth::synthesize_from_ir(
-        isa,
-        synth_phys as *mut u8,
-        synth_pages * 4096,
-        &ir_hdr,
-        ir_stream,
-        &ops,
-    ) else {
-        puts(st, b"[AK v9.0 ERROR] AKB9-IR native code synthesis failed\r\n");
-        return 11;
-    };
-
-    ctx.ir_inst_count = ir_hdr.ir_inst_count;
-    ctx.ir_crc32 = ir_hdr.ir_crc32;
-    ctx.synthesized_bytes = synth_len as u32;
-    ctx.cache_status = if cache_hit { CACHE_STATUS_HIT } else { CACHE_STATUS_READY };
-
-    // Seal AKNC9 header & atomically persist both AHWP9 + AKNC9 to disk on first boot / change.
-    let cache_hdr = unsafe { &mut *NATIVE_CACHE_HDR.0.get() };
-    *cache_hdr = NativeCacheHeader {
-        magic: [0; 8],
-        isa_id,
-        ir_crc32: ir_hdr.ir_crc32,
-        profile_crc32: ctx.profile.crc32,
-        synth_bytes: synth_len as u32,
-        flags: 1,
-        header_crc32: 0,
-    };
-    cache_hdr.seal();
-
-    if !profile_hit {
-        let prof_bytes = unsafe {
-            core::slice::from_raw_parts(
-                (&ctx.profile as *const SavedHardwareProfile).cast::<u8>(),
-                core::mem::size_of::<SavedHardwareProfile>(),
-            )
-        };
-        try_write_uefi_file(root, PROFILE_PATH.as_ptr(), prof_bytes);
-    }
-    if !cache_hit {
-        let cache_bytes = unsafe {
-            core::slice::from_raw_parts(
-                (cache_hdr as *const NativeCacheHeader).cast::<u8>(),
-                core::mem::size_of::<NativeCacheHeader>(),
-            )
-        };
-        try_write_uefi_file(root, CACHE_PATH.as_ptr(), cache_bytes);
-    }
-
-    // 8. Preload all 3 independent ELF64 PIE modules (`abanto-os.aos`, `abanto-drivers.adm`, `asutra-gui.aui`).
-    const OS_PATH: [u16; 22] = [
-        b'\\' as u16, b's' as u16, b'y' as u16, b's' as u16, b't' as u16, b'e' as u16, b'm' as u16,
-        b'\\' as u16, b'a' as u16, b'b' as u16, b'a' as u16, b'n' as u16, b't' as u16, b'o' as u16,
-        b'-' as u16, b'o' as u16, b's' as u16, b'.' as u16, b'a' as u16, b'o' as u16, b's' as u16, 0,
-    ];
-    const DRV_PATH: [u16; 27] = [
-        b'\\' as u16, b's' as u16, b'y' as u16, b's' as u16, b't' as u16, b'e' as u16, b'm' as u16,
-        b'\\' as u16, b'a' as u16, b'b' as u16, b'a' as u16, b'n' as u16, b't' as u16, b'o' as u16,
-        b'-' as u16, b'd' as u16, b'r' as u16, b'i' as u16, b'v' as u16, b'e' as u16, b'r' as u16,
-        b's' as u16, b'.' as u16, b'a' as u16, b'd' as u16, b'm' as u16, 0,
-    ];
-    const GUI_PATH: [u16; 23] = [
-        b'\\' as u16, b's' as u16, b'y' as u16, b's' as u16, b't' as u16, b'e' as u16, b'm' as u16,
-        b'\\' as u16, b'a' as u16, b's' as u16, b'u' as u16, b't' as u16, b'r' as u16, b'a' as u16,
-        b'-' as u16, b'g' as u16, b'u' as u16, b'i' as u16, b'.' as u16, b'a' as u16, b'u' as u16,
-        b'i' as u16, 0,
-    ];
-    ctx.os_entry_addr = preload_fat_module(bs, root, OS_PATH.as_ptr(), AOS9_MAGIC, isa_id);
-    ctx.drv_entry_addr = preload_fat_module(bs, root, DRV_PATH.as_ptr(), ADM9_MAGIC, isa_id);
-    ctx.gui_entry_addr = preload_fat_module(bs, root, GUI_PATH.as_ptr(), AUI9_MAGIC, isa_id);
-    unsafe { let _ = ((*root).close)(root); }
-
-    puts(st, b"[AK v9.0] AKB9-IR synthesized native kernel ready; exiting Boot Services...\r\n");
-
-    // 9. Capture Memory Map & ExitBootServices (retry once per UEFI spec).
-    let Some(mut map_key) = capture_mmap(bs, &mut ctx.handoff) else {
-        return 12;
-    };
-    if unsafe { ((*bs).exit_boot_services)(image_handle, map_key) } != EFI_SUCCESS {
-        let Some(fresh_key) = capture_mmap(bs, &mut ctx.handoff) else {
-            return 13;
-        };
-        map_key = fresh_key;
-        if unsafe { ((*bs).exit_boot_services)(image_handle, map_key) } != EFI_SUCCESS {
-            return 14;
-        }
-    }
-
-    // 10. Jump directly into the freshly synthesized native machine code entry point!
-    // SAFETY: `synth_phys` holds verified native machine code matching `SynthEntryFn`.
-    let synthesized_entry: SynthEntryFn = unsafe { core::mem::transmute(synth_phys) };
-    synthesized_entry(ctx as *mut SynthRuntimeCtx)
-}
-
-#[panic_handler]
-fn loader_panic(_info: &PanicInfo<'_>) -> ! {
-    loop {
-        core::hint::spin_loop();
-    }
-}
-""",
+"""
 )
 
 # ---------------------------------------------------------------------------
@@ -11237,80 +11316,2296 @@ abanto-abi = { path = "../abanto-abi" }
 [lib]
 path = "src/lib.rs"
 crate-type = ["staticlib", "rlib"]
-""",
+"""
 )
 
 reg(
-    "crates/asutra-gui/src/lib.rs",
-    r"""
-#![no_std]
-#![no_main]
+    "crates/asutra-gui/src/aep_loader.rs",
+    """
 #![deny(unsafe_op_in_unsafe_fn)]
 
-//! ASUTRA GUI v9.0 (asutra-gui.aui) — Independent Core 03.
-//! Self-contained 2D/3D Compositor, embedded 8x8 bitmap font, HID SPSC event consumer,
-//! and AEP8 App Loader. Communicates with `abanto-kernel.akb` exclusively via GUI ABI.
+//! Independent Sandboxed `.aep` Application Package & Surface Loader (`AEP8` magic header).
+//! Combines v9 `aep_loader.rs` manifest verification with v8.0 `surface_grant.rs` zero-copy
+//! surface descriptor tracking. Zero direct syscalls (`sys_grant_map` removed) and zero
+//! hardcoded virtual addresses: all surface pointers come strictly via `abanto-abi` grants.
 
-pub mod aep_loader;
-pub mod compositor;
-pub mod font8x8;
+use abanto_abi::{ieee_crc32, Aep8Header, CapPerm, AEP8_MAGIC};
+use core::cell::UnsafeCell;
 
-use abanto_abi::{CapPerm, GuiAbiHandshake, GUI_ABI_VERSION};
-use core::panic::PanicInfo;
+pub const MAX_APPS: usize = 8;
+pub const MAX_AEP_SURFACES: usize = 8;
 
-/// Capability-gated ABI entry point invoked after synthesizing `AKB9-IR`.
-#[no_mangle]
-#[link_section = ".text.entry"]
-pub extern "C" fn asutra_gui_abi_entry(handshake: *const GuiAbiHandshake) -> i32 {
-    if handshake.is_null() {
-        return -1;
-    }
-    // SAFETY: Caller passes a valid `GuiAbiHandshake` across the C ABI boundary.
-    let hs = unsafe { &*handshake };
-    if hs.abi_version != GUI_ABI_VERSION {
-        return -2;
-    }
-    // Zero-trust gate: refuse to touch framebuffer memory without `CapPerm::FB_PRESENT`.
-    if !hs.surface.cap.has_perm(CapPerm::FB_PRESENT) {
-        return -3;
-    }
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AepSurfaceSlot {
+    pub active: bool,
+    pub pid: u16,
+    pub workspace: u8,
+    pub dirty: u8,
+    pub width: u32,
+    pub height: u32,
+    pub stride_px: u32,
+    pub granted_caps: u32,
+    pub header: Aep8Header,
+    pub pixels_ptr: *const u32,
+    pub pixel_count: usize,
+}
 
-    if !compositor::is_initialized() || hs.frame_seq == 0 {
-        compositor::init(&hs.surface.fb);
-        aep_loader::register_builtin_manifests();
-        if !hs.surface.hid_event_ring.is_null() {
-            // SAFETY: Ring-0 granted read-only SPSC consumer handle for HID & HotPlug IPC.
-            let ring = unsafe { &*hs.surface.hid_event_ring };
-            let _ = compositor::process_hid_ring(ring);
+// SAFETY: Managed strictly within single-owner GUI loader state; pointers are read-only
+// capability-validated surface descriptors supplied by the host kernel via `abanto-abi`.
+unsafe impl Sync for AepSurfaceSlot {}
+
+impl AepSurfaceSlot {
+    pub const fn empty() -> Self {
+        Self {
+            active: false,
+            pid: 0,
+            workspace: 0,
+            dirty: 0,
+            width: 0,
+            height: 0,
+            stride_px: 0,
+            granted_caps: 0,
+            header: empty_aep(),
+            pixels_ptr: core::ptr::null(),
+            pixel_count: 0,
         }
-        compositor::render_desktop_with_telemetry(&hs.surface.fb, &hs.telemetry);
+    }
+
+    pub fn name_bytes(&self) -> &[u8] {
+        let mut len = 0usize;
+        while len < self.header.name.len() && self.header.name[len] != 0 {
+            len += 1;
+        }
+        &self.header.name[..len]
+    }
+}
+
+struct RegistryState {
+    count: usize,
+    apps: [Aep8Header; MAX_APPS],
+    surfaces: [AepSurfaceSlot; MAX_AEP_SURFACES],
+}
+
+struct AppRegistry(UnsafeCell<RegistryState>);
+
+// SAFETY: Managed exclusively by the GUI loader subsystem.
+unsafe impl Sync for AppRegistry {}
+
+pub const fn empty_aep() -> Aep8Header {
+    Aep8Header {
+        magic: [0; 4],
+        abi_version: 0,
+        required_caps: 0,
+        stack_pages: 0,
+        entry_offset: 0,
+        code_size: 0,
+        crc32: 0,
+        name: [0; 28],
+    }
+}
+
+static REGISTRY: AppRegistry = AppRegistry(UnsafeCell::new(RegistryState {
+    count: 0,
+    apps: [empty_aep(); MAX_APPS],
+    surfaces: [AepSurfaceSlot::empty(); MAX_AEP_SURFACES],
+}));
+
+pub fn validate_package(hdr: &Aep8Header, granted_caps: u32) -> bool {
+    hdr.magic == AEP8_MAGIC
+        && hdr.abi_version == 8
+        && (hdr.required_caps & granted_caps) == hdr.required_caps
+}
+
+pub fn validate_package_with_payload(hdr: &Aep8Header, payload: &[u8], granted_caps: u32) -> bool {
+    if !validate_package(hdr, granted_caps) {
+        return false;
+    }
+    if hdr.code_size == 0 {
+        return true;
+    }
+    if (hdr.code_size as usize) > payload.len() {
+        return false;
+    }
+    ieee_crc32(&payload[..hdr.code_size as usize]) == hdr.crc32
+}
+
+pub fn app_count() -> usize {
+    // SAFETY: Single GUI loader owner.
+    let st = unsafe { &*REGISTRY.0.get() };
+    st.count
+}
+
+pub fn surface_slot(idx: usize) -> Option<AepSurfaceSlot> {
+    if idx >= MAX_AEP_SURFACES {
+        return None;
+    }
+    // SAFETY: Single GUI loader owner.
+    let st = unsafe { &*REGISTRY.0.get() };
+    if st.surfaces[idx].active {
+        Some(st.surfaces[idx])
     } else {
-        let mut dirty = false;
-        if !hs.surface.hid_event_ring.is_null() {
-            // SAFETY: Ring-0 granted SPSC consumer handle for HID & HotPlug IPC.
-            let ring = unsafe { &*hs.surface.hid_event_ring };
-            dirty = compositor::process_hid_ring(ring);
-        }
-        if dirty {
-            compositor::render_dirty_region(&hs.surface.fb, &hs.telemetry);
-        }
+        None
     }
-    0
 }
 
-#[cfg(not(test))]
-#[panic_handler]
-fn gui_panic(_info: &PanicInfo<'_>) -> ! {
-    loop {
-        core::hint::spin_loop();
+/// Registers an externally granted zero-copy `AEP8` pixel surface after capability validation.
+pub fn attach_surface(
+    hdr: Aep8Header,
+    pid: u16,
+    workspace: u8,
+    width: u32,
+    height: u32,
+    stride_px: u32,
+    pixels_ptr: *const u32,
+    pixel_count: usize,
+    granted_caps: u32,
+) -> Option<usize> {
+    if !validate_package(&hdr, granted_caps) {
+        return None;
+    }
+    if (granted_caps & CapPerm::FB_PRESENT) == 0 {
+        return None;
+    }
+    // SAFETY: Single GUI loader owner.
+    let st = unsafe { &mut *REGISTRY.0.get() };
+    let mut i = 0usize;
+    while i < MAX_AEP_SURFACES {
+        if !st.surfaces[i].active {
+            st.surfaces[i] = AepSurfaceSlot {
+                active: true,
+                pid,
+                workspace,
+                dirty: 1,
+                width,
+                height,
+                stride_px,
+                granted_caps,
+                header: hdr,
+                pixels_ptr,
+                pixel_count,
+            };
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn make_name(src: &[u8]) -> [u8; 28] {
+    let mut buf = [0u8; 28];
+    let n = src.len().min(28);
+    buf[..n].copy_from_slice(&src[..n]);
+    buf
+}
+
+pub fn register_builtin_manifests() {
+    let firefox = Aep8Header {
+        magic: AEP8_MAGIC,
+        abi_version: 8,
+        required_caps: CapPerm::FB_PRESENT | CapPerm::IPC_SEND | CapPerm::IPC_RECV,
+        stack_pages: 16,
+        entry_offset: 0x1000,
+        code_size: 0,
+        crc32: 0,
+        name: make_name(b"firefox.aep"),
+    };
+    let terminal = Aep8Header {
+        magic: AEP8_MAGIC,
+        abi_version: 8,
+        required_caps: CapPerm::FB_PRESENT | CapPerm::IPC_SEND | CapPerm::FS_READ,
+        stack_pages: 8,
+        entry_offset: 0x1000,
+        code_size: 0,
+        crc32: 0,
+        name: make_name(b"terminal.aep"),
+    };
+    let explorer = Aep8Header {
+        magic: AEP8_MAGIC,
+        abi_version: 8,
+        required_caps: CapPerm::FB_PRESENT | CapPerm::FS_READ | CapPerm::FS_WRITE,
+        stack_pages: 8,
+        entry_offset: 0x1000,
+        code_size: 0,
+        crc32: 0,
+        name: make_name(b"explorer.aep"),
+    };
+    let apm = Aep8Header {
+        magic: AEP8_MAGIC,
+        abi_version: 8,
+        required_caps: CapPerm::FB_PRESENT | CapPerm::IPC_SEND | CapPerm::FS_READ,
+        stack_pages: 12,
+        entry_offset: 0x1000,
+        code_size: 0,
+        crc32: 0,
+        name: make_name(b"apm-center.aep"),
+    };
+
+    // SAFETY: Single loader initialization.
+    let st = unsafe { &mut *REGISTRY.0.get() };
+    st.apps[0] = firefox;
+    st.apps[1] = terminal;
+    st.apps[2] = explorer;
+    st.apps[3] = apm;
+    st.count = 4;
+
+    st.surfaces[0] = AepSurfaceSlot {
+        active: true,
+        pid: 4,
+        workspace: 0,
+        dirty: 1,
+        width: 480,
+        height: 220,
+        stride_px: 480,
+        granted_caps: firefox.required_caps,
+        header: firefox,
+        pixels_ptr: core::ptr::null(),
+        pixel_count: 0,
+    };
+    st.surfaces[1] = AepSurfaceSlot {
+        active: true,
+        pid: 5,
+        workspace: 0,
+        dirty: 1,
+        width: 480,
+        height: 260,
+        stride_px: 480,
+        granted_caps: terminal.required_caps,
+        header: terminal,
+        pixels_ptr: core::ptr::null(),
+        pixel_count: 0,
+    };
+    st.surfaces[2] = AepSurfaceSlot {
+        active: true,
+        pid: 6,
+        workspace: 2,
+        dirty: 1,
+        width: 420,
+        height: 280,
+        stride_px: 420,
+        granted_caps: explorer.required_caps,
+        header: explorer,
+        pixels_ptr: core::ptr::null(),
+        pixel_count: 0,
+    };
+    st.surfaces[3] = AepSurfaceSlot {
+        active: true,
+        pid: 7,
+        workspace: 2,
+        dirty: 1,
+        width: 420,
+        height: 280,
+        stride_px: 420,
+        granted_caps: apm.required_caps,
+        header: apm,
+        pixels_ptr: core::ptr::null(),
+        pixel_count: 0,
+    };
+}
+"""
+)
+
+reg(
+    "crates/asutra-gui/src/compositor.rs",
+    r"""
+#![deny(unsafe_op_in_unsafe_fn)]
+
+//! Zero-Heap 2D/3D GPU Command-Ring Compositor (`asutra-gui.aui`, Independent Core 03).
+//!
+//! Strictly isolated to `abanto-abi` + `core`:
+//! - Zero direct syscalls (`int 0x80` / `syscall` / `svc` / `ecall`).
+//! - Zero direct MMIO / port I/O / hardcoded hardware addresses.
+//! - Zero heap allocation, zero SIMD intrinsics, zero floating-point (`softfloat`-safe Q16.16).
+//! - Renders through an internal lock-free `SpscRing<GuiGpuCommand, 256>` (from `abanto-abi`)
+//!   and consumes HID/HotPlug/Heartbeat events exclusively from `SpscRing<IpcMessage, 64>`.
+
+use crate::aep_loader;
+use crate::core_util::{blend_argb, lerp_argb, q16_cos_deg, q16_mul, q16_sin_deg, LineFmt, Q16_ONE};
+use crate::font8x8;
+use crate::layout::{
+    dock_container_rect, dock_item_rect, topbar_layout_rect, topbar_overview_rect,
+    topbar_palette_rect, topbar_shell_rect, topbar_theme_rect, topbar_trash_rect,
+    topbar_workspace_rect, win11_pinned_rect, win11_shell_switch_rect, win11_taskbar_rect,
+    win11_ws_rect, DockTarget, Rect, ShellParadigm, DOCK_ITEMS, MAX_DOCK_ITEMS, TITLE_H,
+    TOPBAR_H, WIN11_PINNED_COUNT, WIN11_PINNED_ITEMS, WORKSPACE_COUNT,
+};
+use crate::personalize::{PersonalizeState, ThemeId};
+use crate::trash::{TrashRegistry, MAX_TRASH_ENTRIES};
+use crate::window::{
+    CommandAction, CommandPaletteState, LayoutMode, SnapMode, Window, WindowKind, WindowManager,
+    MAX_WINDOWS, PALETTE_ITEMS, PALETTE_ROW_H, PALETTE_VISIBLE_ROWS,
+};
+use crate::xml_ui::{eval_xml_ui, XmlActionHit, XmlDrawNode, XmlTagKind, MAX_XML_ACTIONS};
+use abanto_abi::{
+    DeviceClass, FbInfo, IpcMessage, IsaKind, KernelTelemetryView, SpscRing, HID_OP_HEARTBEAT,
+    HID_OP_HOTPLUG, HID_OP_KEY, HID_OP_MOUSE, MAX_TELEMETRY_NODES,
+};
+use core::cell::UnsafeCell;
+
+pub const ASUTRA_SHADER_MAGIC: u32 = 0x4342_5341; // "ASBC"
+pub const GPU_RING_CAP: usize = 256;
+pub const IPC_TX_RING_CAP: usize = 64;
+
+pub const GUI_IPC_OP_SHELL_EVENT: u32 = 0x4755_0001;
+pub const GUI_IPC_OP_TRASH_PURGE: u32 = 0x4755_0002;
+pub const GUI_IPC_OP_AEP_LAUNCH: u32 = 0x4755_0003;
+
+// Palette accents
+const COL_EMERALD: u32 = 0xFF10_B981;
+const COL_AMBER: u32 = 0xFFF5_9E0B;
+const COL_SKY: u32 = 0xFF0E_A5E9;
+const COL_VIOLET: u32 = 0xFF8B_5CF6;
+const COL_MUTED_RED: u32 = 0xFFEF_4444;
+const COL_WHITE: u32 = 0xFFF8_FAFC;
+const COL_CARD: u32 = 0xFF18_2234;
+
+// ---------------------------------------------------------------------------
+// ASBC Shader Programs (ported from v8.0 compositor/mod.rs)
+// ---------------------------------------------------------------------------
+
+pub fn build_glass_sdf_shader(corner_radius_px: u8) -> [u8; 16] {
+    let m = ASUTRA_SHADER_MAGIC.to_le_bytes();
+    [m[0], m[1], m[2], m[3], 0x01, corner_radius_px, 0x02, 0x00, 0x10, 0x21, 0x22, 0x23, 0x32, 0xFF, 0, 0]
+}
+
+pub fn build_header_sdf_shader(corner_radius_px: u8) -> [u8; 16] {
+    let m = ASUTRA_SHADER_MAGIC.to_le_bytes();
+    [m[0], m[1], m[2], m[3], 0x02, corner_radius_px, 0x02, 0x00, 0x10, 0x22, 0x32, 0xFF, 0, 0, 0, 0]
+}
+
+pub fn build_soft_glass_shader(corner_radius_px: u8) -> [u8; 16] {
+    let m = ASUTRA_SHADER_MAGIC.to_le_bytes();
+    [m[0], m[1], m[2], m[3], 0x03, corner_radius_px, 0x02, 0x00, 0x10, 0x23, 0xFF, 0, 0, 0, 0, 0]
+}
+
+pub fn build_flat_fill_shader() -> [u8; 16] {
+    let m = ASUTRA_SHADER_MAGIC.to_le_bytes();
+    [m[0], m[1], m[2], m[3], 0x04, 0, 0x02, 0x00, 0x10, 0xFF, 0, 0, 0, 0, 0, 0]
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Copy Lock-Free GPU Command Ring (`abanto_abi::SpscRing`)
+// ---------------------------------------------------------------------------
+
+#[repr(u8)]
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum GuiGpuOp {
+    Nop = 0,
+    FillRect = 1,
+    FillRoundedRect = 2,
+    GradientRect = 3,
+    StrokeRect = 4,
+    GlassPanel = 5,
+    Card3D = 6,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GuiGpuCommand {
+    pub op: GuiGpuOp,
+    pub alpha: u8,
+    pub radius: u8,
+    pub shader_slot: u8,
+    pub rect: Rect,
+    pub color0: u32,
+    pub color1: u32,
+    pub border: u32,
+    pub z_depth: i32,
+}
+
+impl GuiGpuCommand {
+    pub const fn nop() -> Self {
+        Self {
+            op: GuiGpuOp::Nop,
+            alpha: 255,
+            radius: 0,
+            shader_slot: 0,
+            rect: Rect::ZERO,
+            color0: 0,
+            color1: 0,
+            border: 0,
+            z_depth: 0,
+        }
     }
 }
-""",
+
+/// Lock-free GPU command submission ring owned by `asutra-gui.aui`.
+static GPU_CMD_RING: SpscRing<GuiGpuCommand, GPU_RING_CAP> = SpscRing::new();
+/// Lock-free IPC/Doorbell egress ring for notifying OS/kernel services without syscalls.
+static IPC_TX_RING: SpscRing<IpcMessage, IPC_TX_RING_CAP> = SpscRing::new();
+
+pub fn gpu_ring() -> &'static SpscRing<GuiGpuCommand, GPU_RING_CAP> {
+    &GPU_CMD_RING
+}
+
+pub fn ipc_tx_ring() -> &'static SpscRing<IpcMessage, IPC_TX_RING_CAP> {
+    &IPC_TX_RING
+}
+
+#[inline]
+fn emit_gpu(fb: &FbInfo, cmd: GuiGpuCommand) {
+    if GPU_CMD_RING.push(cmd).is_err() {
+        flush_gpu_ring(fb);
+        let _ = GPU_CMD_RING.push(cmd);
+    }
+}
+
+#[inline]
+fn emit_ipc_event(opcode: u32, arg0: u64, arg1: u64) {
+    let mut msg = IpcMessage::empty();
+    msg.opcode = opcode;
+    msg.arg0 = arg0;
+    msg.arg1 = arg1;
+    let _ = IPC_TX_RING.push(msg);
+}
+
+// ---------------------------------------------------------------------------
+// Global Compositor State (zero heap, fixed static buffers)
+// ---------------------------------------------------------------------------
+
+struct CompositorState {
+    initialized: u8,
+    width: u32,
+    height: u32,
+    cursor_x: i32,
+    cursor_y: i32,
+    last_drawn_cx: i32,
+    last_drawn_cy: i32,
+    cursor_saved_valid: u8,
+    cursor_saved: [u32; 144],
+    prev_buttons: u8,
+    hid_count: u32,
+    hotplug_count: u32,
+    heartbeat_ticks: u64,
+    last_key: u8,
+    typed_len: usize,
+    typed_buf: [u8; 44],
+    shaders: [[u8; 16]; 4],
+    xml_actions: [XmlActionHit; MAX_XML_ACTIONS],
+    xml_action_count: usize,
+    wm: WindowManager,
+    personalize: PersonalizeState,
+    trash: TrashRegistry,
+}
+
+struct SyncCompositor(UnsafeCell<CompositorState>);
+
+// SAFETY: Owned exclusively by the single-threaded GUI compositor module.
+unsafe impl Sync for SyncCompositor {}
+
+static COMP: SyncCompositor = SyncCompositor(UnsafeCell::new(CompositorState {
+    initialized: 0,
+    width: 0,
+    height: 0,
+    cursor_x: 420,
+    cursor_y: 260,
+    last_drawn_cx: 420,
+    last_drawn_cy: 260,
+    cursor_saved_valid: 0,
+    cursor_saved: [0; 144],
+    prev_buttons: 0,
+    hid_count: 0,
+    hotplug_count: 0,
+    heartbeat_ticks: 0,
+    last_key: b'_',
+    typed_len: 0,
+    typed_buf: [0; 44],
+    shaders: [[0; 16]; 4],
+    xml_actions: [XmlActionHit::EMPTY; MAX_XML_ACTIONS],
+    xml_action_count: 0,
+    wm: WindowManager::new(),
+    personalize: PersonalizeState::new(),
+    trash: TrashRegistry::new(),
+}));
+
+pub fn is_initialized() -> bool {
+    // SAFETY: Single compositor owner.
+    unsafe { (*COMP.0.get()).initialized != 0 }
+}
+
+pub fn init(fb: &FbInfo) {
+    // SAFETY: Single compositor owner.
+    let st = unsafe { &mut *COMP.0.get() };
+    st.initialized = 1;
+    st.width = fb.width;
+    st.height = fb.height;
+    st.cursor_x = (fb.width / 2) as i32;
+    st.cursor_y = (fb.height / 2) as i32;
+    st.last_drawn_cx = st.cursor_x;
+    st.last_drawn_cy = st.cursor_y;
+    st.cursor_saved_valid = 0;
+    st.prev_buttons = 0;
+    st.personalize = PersonalizeState::new();
+    st.shaders = [
+        build_glass_sdf_shader(st.personalize.corner_radius),
+        build_header_sdf_shader(st.personalize.corner_radius),
+        build_soft_glass_shader(st.personalize.corner_radius),
+        build_flat_fill_shader(),
+    ];
+    st.trash = TrashRegistry::new();
+    st.trash.seed_defaults();
+    st.wm.init_default_layout(fb.width as i32, fb.height as i32, st.personalize.shell);
+}
+
+// ---------------------------------------------------------------------------
+// Bounds-Checked Framebuffer Pixel Primitives
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn get_pixel(fb: &FbInfo, x: i32, y: i32) -> u32 {
+    if x < 0 || y < 0 || (x as u32) >= fb.width || (y as u32) >= fb.height {
+        return 0xFF0B_1120;
+    }
+    let idx = (y as usize).saturating_mul(fb.stride_pixels as usize).saturating_add(x as usize);
+    let max_px = (fb.size_bytes / 4) as usize;
+    if idx < max_px {
+        let base = fb.phys_addr as *const u32;
+        // SAFETY: Strictly bounded by `max_px` derived from kernel-granted `fb.size_bytes`.
+        unsafe { core::ptr::read_volatile(base.add(idx)) }
+    } else {
+        0xFF0B_1120
+    }
+}
+
+#[inline]
+fn put_pixel(fb: &FbInfo, x: i32, y: i32, color: u32) {
+    if x < 0 || y < 0 || (x as u32) >= fb.width || (y as u32) >= fb.height {
+        return;
+    }
+    let idx = (y as usize).saturating_mul(fb.stride_pixels as usize).saturating_add(x as usize);
+    let max_px = (fb.size_bytes / 4) as usize;
+    if idx < max_px {
+        let base = fb.phys_addr as *mut u32;
+        // SAFETY: Strictly bounded by `max_px` derived from kernel-granted `fb.size_bytes`.
+        unsafe { core::ptr::write_volatile(base.add(idx), color & 0x00FF_FFFF) };
+    }
+}
+
+#[inline]
+fn put_pixel_alpha(fb: &FbInfo, x: i32, y: i32, color: u32, alpha: u8) {
+    if alpha == 255 {
+        put_pixel(fb, x, y, color);
+    } else if alpha > 0 {
+        let dst = get_pixel(fb, x, y);
+        put_pixel(fb, x, y, blend_argb(dst, color, alpha));
+    }
+}
+
+fn fill_rect_raw(fb: &FbInfo, r: Rect, color: u32, alpha: u8) {
+    let x1 = r.x.max(0);
+    let y1 = r.y.max(0);
+    let x2 = r.right().min(fb.width as i32);
+    let y2 = r.bottom().min(fb.height as i32);
+    let mut y = y1;
+    while y < y2 {
+        let mut x = x1;
+        while x < x2 {
+            put_pixel_alpha(fb, x, y, color, alpha);
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+#[inline]
+fn inside_rounded_corner(px: i32, py: i32, r: Rect, rad: i32) -> bool {
+    if rad <= 0 {
+        return true;
+    }
+    let rx = if px < r.x + rad {
+        (r.x + rad) - px
+    } else if px >= r.right() - rad {
+        px - (r.right() - rad - 1)
+    } else {
+        0
+    };
+    let ry = if py < r.y + rad {
+        (r.y + rad) - py
+    } else if py >= r.bottom() - rad {
+        py - (r.bottom() - rad - 1)
+    } else {
+        0
+    };
+    if rx == 0 || ry == 0 {
+        true
+    } else {
+        rx * rx + ry * ry <= rad * rad
+    }
+}
+
+fn fill_rounded_rect_raw(fb: &FbInfo, r: Rect, rad: u8, color: u32, alpha: u8) {
+    let rad_i = (rad as i32).min(r.w / 2).min(r.h / 2).max(0);
+    let x1 = r.x.max(0);
+    let y1 = r.y.max(0);
+    let x2 = r.right().min(fb.width as i32);
+    let y2 = r.bottom().min(fb.height as i32);
+    let mut y = y1;
+    while y < y2 {
+        let mut x = x1;
+        while x < x2 {
+            if inside_rounded_corner(x, y, r, rad_i) {
+                put_pixel_alpha(fb, x, y, color, alpha);
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+fn gradient_rect_raw(fb: &FbInfo, r: Rect, c_top: u32, c_bot: u32, alpha: u8) {
+    if r.h <= 0 {
+        return;
+    }
+    let x1 = r.x.max(0);
+    let y1 = r.y.max(0);
+    let x2 = r.right().min(fb.width as i32);
+    let y2 = r.bottom().min(fb.height as i32);
+    let mut y = y1;
+    while y < y2 {
+        let col = lerp_argb(c_top, c_bot, y - r.y, r.h);
+        let mut x = x1;
+        while x < x2 {
+            put_pixel_alpha(fb, x, y, col, alpha);
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+fn stroke_rect_raw(fb: &FbInfo, r: Rect, color: u32) {
+    if r.is_empty() {
+        return;
+    }
+    fill_rect_raw(fb, Rect::new(r.x, r.y, r.w, 1), color, 255);
+    fill_rect_raw(fb, Rect::new(r.x, r.bottom() - 1, r.w, 1), color, 255);
+    fill_rect_raw(fb, Rect::new(r.x, r.y, 1, r.h), color, 255);
+    fill_rect_raw(fb, Rect::new(r.right() - 1, r.y, 1, r.h), color, 255);
+}
+
+fn flush_gpu_ring(fb: &FbInfo) {
+    while let Some(cmd) = GPU_CMD_RING.pop() {
+        match cmd.op {
+            GuiGpuOp::Nop => {}
+            GuiGpuOp::FillRect => fill_rect_raw(fb, cmd.rect, cmd.color0, cmd.alpha),
+            GuiGpuOp::FillRoundedRect => {
+                fill_rounded_rect_raw(fb, cmd.rect, cmd.radius, cmd.color0, cmd.alpha);
+            }
+            GuiGpuOp::GradientRect => {
+                gradient_rect_raw(fb, cmd.rect, cmd.color0, cmd.color1, cmd.alpha);
+            }
+            GuiGpuOp::StrokeRect => stroke_rect_raw(fb, cmd.rect, cmd.border),
+            GuiGpuOp::GlassPanel => {
+                fill_rounded_rect_raw(fb, cmd.rect, cmd.radius, cmd.color0, cmd.alpha);
+                if cmd.border != 0 {
+                    stroke_rect_raw(fb, cmd.rect, cmd.border);
+                }
+            }
+            GuiGpuOp::Card3D => {
+                // Softfloat-safe pseudo-3D drop shadow + perspective rim highlight
+                let depth_off = (cmd.z_depth / 12).clamp(2, 10);
+                fill_rounded_rect_raw(
+                    fb,
+                    Rect::new(cmd.rect.x + depth_off, cmd.rect.y + depth_off, cmd.rect.w, cmd.rect.h),
+                    cmd.radius,
+                    0xFF02_0617,
+                    110,
+                );
+                fill_rounded_rect_raw(fb, cmd.rect, cmd.radius, cmd.color0, cmd.alpha);
+                stroke_rect_raw(fb, cmd.rect, cmd.border);
+            }
+        }
+    }
+}
+
+fn draw_char(fb: &FbInfo, x: i32, y: i32, ch: u8, color: u32, scale: i32) {
+    let bits = font8x8::glyph(ch);
+    let mut row = 0usize;
+    while row < 8 {
+        let b = bits[row];
+        let mut col = 0usize;
+        while col < 8 {
+            if (b & (1 << col)) != 0 {
+                let mut sy = 0;
+                while sy < scale {
+                    let mut sx = 0;
+                    while sx < scale {
+                        put_pixel(
+                            fb,
+                            x + (col as i32) * scale + sx,
+                            y + (row as i32) * scale + sy,
+                            color,
+                        );
+                        sx += 1;
+                    }
+                    sy += 1;
+                }
+            }
+            col += 1;
+        }
+        row += 1;
+    }
+}
+
+fn draw_text(fb: &FbInfo, x: i32, y: i32, text: &[u8], color: u32, scale: i32) {
+    let advance = 8 * scale.max(1);
+    let mut cx = x;
+    let mut i = 0usize;
+    while i < text.len() {
+        draw_char(fb, cx, y, text[i], color, scale);
+        cx += advance;
+        i += 1;
+    }
+}
+
+fn draw_text_fit(fb: &FbInfo, x: i32, y: i32, max_w: i32, text: &[u8], color: u32) {
+    let clipped = font8x8::clip_text_fit(text, max_w, 1);
+    draw_text(fb, x, y, clipped, color, 1);
+}
+
+fn isa_label(isa: IsaKind) -> &'static [u8] {
+    match isa {
+        IsaKind::X86_64 => b"x86_64",
+        IsaKind::AArch64 => b"AArch64",
+        IsaKind::RiscV64 => b"RISC-V 64",
+        IsaKind::Unknown => b"UNKNOWN",
+    }
+}
+
+fn class_label(cls: DeviceClass) -> &'static [u8] {
+    match cls {
+        DeviceClass::StorageNvme => b"NVME",
+        DeviceClass::StorageAhci => b"AHCI",
+        DeviceClass::StorageUfs => b"UFS ",
+        DeviceClass::UsbXhci => b"XHCI",
+        DeviceClass::UsbHid => b"HID ",
+        DeviceClass::NetworkEth => b"ETH ",
+        DeviceClass::NetworkWifi => b"WIFI",
+        DeviceClass::DisplayGpu => b"GPU ",
+        DeviceClass::Audio => b"AUD ",
+        DeviceClass::I2cBus => b"I2C ",
+        DeviceClass::InterruptCtrl => b"INTC",
+        DeviceClass::Timer => b"TMR ",
+        DeviceClass::PcieBridge => b"BRG ",
+        DeviceClass::Unknown => b"DEV ",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Input Processing (HID SPSC Ring: Mouse, Keyboard, HotPlug, Heartbeat)
+// ---------------------------------------------------------------------------
+
+fn execute_palette_action(st: &mut CompositorState, action: CommandAction) {
+    let paradigm = st.personalize.shell;
+    match action {
+        CommandAction::LaunchTelemetry => { let _ = st.wm.find_or_focus_kind(WindowKind::Telemetry, paradigm); }
+        CommandAction::LaunchTerminal => { let _ = st.wm.find_or_focus_kind(WindowKind::Terminal, paradigm); }
+        CommandAction::LaunchFirefox => { let _ = st.wm.find_or_focus_kind(WindowKind::Firefox, paradigm); }
+        CommandAction::LaunchExplorer => { let _ = st.wm.find_or_focus_kind(WindowKind::Explorer, paradigm); }
+        CommandAction::LaunchSettings => { let _ = st.wm.find_or_focus_kind(WindowKind::Personalize, paradigm); }
+        CommandAction::LaunchRecycleBin => { let _ = st.wm.find_or_focus_kind(WindowKind::RecycleBin, paradigm); }
+        CommandAction::ToggleOverview => {
+            st.wm.overview_open = !st.wm.overview_open;
+            st.wm.damage.mark_full();
+        }
+        CommandAction::ToggleLayout => st.wm.toggle_layout_mode(paradigm),
+        CommandAction::ThemeCosmic => { st.personalize.apply_theme(ThemeId::Cosmic); st.wm.damage.mark_full(); }
+        CommandAction::ThemeLight => { st.personalize.apply_theme(ThemeId::Light); st.wm.damage.mark_full(); }
+        CommandAction::ThemeNeon => { st.personalize.apply_theme(ThemeId::Neon); st.wm.damage.mark_full(); }
+        CommandAction::ThemeEmerald => { st.personalize.apply_theme(ThemeId::Emerald); st.wm.damage.mark_full(); }
+        CommandAction::ShellMacOs => {
+            st.personalize.shell = ShellParadigm::MacOsDock;
+            st.wm.layout_mode = LayoutMode::Floating;
+            st.wm.damage.mark_full();
+        }
+        CommandAction::ShellHyprland => {
+            st.personalize.shell = ShellParadigm::HyprlandTile;
+            st.wm.layout_mode = LayoutMode::AutoTile;
+            st.wm.apply_auto_tile(ShellParadigm::HyprlandTile);
+        }
+    }
+    emit_ipc_event(GUI_IPC_OP_SHELL_EVENT, action as u64, st.wm.active_workspace as u64);
+}
+
+fn dispatch_dock_target(st: &mut CompositorState, target: DockTarget) {
+    let paradigm = st.personalize.shell;
+    match target {
+        DockTarget::Overview => {
+            st.wm.overview_open = !st.wm.overview_open;
+            st.wm.damage.mark_full();
+        }
+        DockTarget::Telemetry => { let _ = st.wm.find_or_focus_kind(WindowKind::Telemetry, paradigm); }
+        DockTarget::Explorer => { let _ = st.wm.find_or_focus_kind(WindowKind::Explorer, paradigm); }
+        DockTarget::Terminal => { let _ = st.wm.find_or_focus_kind(WindowKind::Terminal, paradigm); }
+        DockTarget::ApmCenter => { let _ = st.wm.find_or_focus_kind(WindowKind::ApmCenter, paradigm); }
+        DockTarget::Chrome => { let _ = st.wm.find_or_focus_kind(WindowKind::Chrome, paradigm); }
+        DockTarget::Firefox => { let _ = st.wm.find_or_focus_kind(WindowKind::Firefox, paradigm); }
+        DockTarget::RecycleBin => { let _ = st.wm.find_or_focus_kind(WindowKind::RecycleBin, paradigm); }
+        DockTarget::Palette => {
+            st.wm.palette.open = !st.wm.palette.open;
+            st.wm.palette.clear();
+            st.wm.damage.mark_full();
+        }
+        DockTarget::Personalize => { let _ = st.wm.find_or_focus_kind(WindowKind::Personalize, paradigm); }
+    }
+}
+
+fn dispatch_xml_action(st: &mut CompositorState, act: &[u8]) {
+    if let Some(tid) = ThemeId::from_action(act) {
+        st.personalize.apply_theme(tid);
+        st.shaders[0] = build_glass_sdf_shader(st.personalize.corner_radius);
+        st.wm.damage.mark_full();
+    } else if let Some(sh) = ShellParadigm::from_action(act) {
+        st.personalize.shell = sh;
+        if sh == ShellParadigm::HyprlandTile {
+            st.wm.layout_mode = LayoutMode::AutoTile;
+            st.wm.apply_auto_tile(sh);
+        } else {
+            st.wm.layout_mode = LayoutMode::Floating;
+        }
+        st.wm.damage.mark_full();
+    } else if act == b"opt:glass" {
+        st.personalize.glass_enabled = !st.personalize.glass_enabled;
+        st.wm.damage.mark_full();
+    } else if act == b"opt:radius" {
+        st.personalize.cycle_radius();
+        st.shaders[0] = build_glass_sdf_shader(st.personalize.corner_radius);
+        st.wm.damage.mark_full();
+    } else if act == b"opt:trash_days" {
+        st.personalize.cycle_trash_retention();
+        st.trash.retention_days = st.personalize.trash_retention_days;
+        st.wm.damage.mark_full();
+    }
+}
+
+fn handle_pointer_down(st: &mut CompositorState, px: i32, py: i32) {
+    let sw = st.width as i32;
+    let sh = st.height as i32;
+
+    // 1. Command Palette hit-test
+    if st.wm.palette.open {
+        let ov = CommandPaletteState::overlay_rect(sw, sh);
+        if !ov.contains(px, py) {
+            st.wm.palette.open = false;
+            st.wm.damage.mark_full();
+            return;
+        }
+        let mut matched = [0usize; 14];
+        let m_cnt = st.wm.palette.matches(&mut matched);
+        let list_y = ov.y + 44;
+        let mut row = 0usize;
+        while row < PALETTE_VISIBLE_ROWS && st.wm.palette.scroll + row < m_cnt {
+            let rr = Rect::new(ov.x + 8, list_y + (row as i32) * PALETTE_ROW_H, ov.w - 16, PALETTE_ROW_H - 2);
+            if rr.contains(px, py) {
+                let item = &PALETTE_ITEMS[matched[st.wm.palette.scroll + row]];
+                st.wm.palette.open = false;
+                execute_palette_action(st, item.action);
+                return;
+            }
+            row += 1;
+        }
+        return;
+    }
+
+    // 2. Top bar / Win11 taskbar chrome
+    if st.personalize.shell.has_topbar() && py < TOPBAR_H {
+        if topbar_overview_rect().contains(px, py) {
+            st.wm.overview_open = !st.wm.overview_open;
+            st.wm.damage.mark_full();
+            return;
+        }
+        let mut ws = 0usize;
+        while ws < WORKSPACE_COUNT {
+            if topbar_workspace_rect(ws).contains(px, py) {
+                st.wm.overview_open = false;
+                st.wm.switch_workspace(ws, st.personalize.shell);
+                return;
+            }
+            ws += 1;
+        }
+        if topbar_layout_rect().contains(px, py) {
+            st.wm.toggle_layout_mode(st.personalize.shell);
+            return;
+        }
+        if topbar_shell_rect().contains(px, py) {
+            st.personalize.shell = st.personalize.shell.cycle();
+            if st.personalize.shell == ShellParadigm::HyprlandTile {
+                st.wm.layout_mode = LayoutMode::AutoTile;
+                st.wm.apply_auto_tile(st.personalize.shell);
+            }
+            st.wm.damage.mark_full();
+            return;
+        }
+        if topbar_palette_rect().contains(px, py) {
+            st.wm.palette.open = true;
+            st.wm.palette.clear();
+            st.wm.damage.mark_full();
+            return;
+        }
+        if topbar_theme_rect(sw).contains(px, py) {
+            let next = st.personalize.theme_id.cycle();
+            st.personalize.apply_theme(next);
+            st.wm.damage.mark_full();
+            return;
+        }
+        if topbar_trash_rect(sw).contains(px, py) {
+            let _ = st.wm.find_or_focus_kind(WindowKind::RecycleBin, st.personalize.shell);
+            return;
+        }
+        return;
+    }
+
+    if st.personalize.shell.has_macos_dock() {
+        let mut idx = 0usize;
+        while idx < MAX_DOCK_ITEMS {
+            if dock_item_rect(sw, sh, idx).contains(px, py) {
+                dispatch_dock_target(st, DOCK_ITEMS[idx].target);
+                return;
+            }
+            idx += 1;
+        }
+    } else if st.personalize.shell.has_win11_bar() && win11_taskbar_rect(sw, sh).contains(px, py) {
+        if win11_shell_switch_rect(sh).contains(px, py) {
+            st.personalize.shell = st.personalize.shell.cycle();
+            st.wm.damage.mark_full();
+            return;
+        }
+        let mut i = 0usize;
+        while i < WIN11_PINNED_COUNT {
+            if win11_pinned_rect(sw, sh, i).contains(px, py) {
+                dispatch_dock_target(st, WIN11_PINNED_ITEMS[i].target);
+                return;
+            }
+            i += 1;
+        }
+        let mut ws = 0usize;
+        while ws < WORKSPACE_COUNT {
+            if win11_ws_rect(sw, sh, ws).contains(px, py) {
+                st.wm.switch_workspace(ws, st.personalize.shell);
+                return;
+            }
+            ws += 1;
+        }
+        return;
+    }
+
+    // 3. 3D Overview card selection
+    if st.wm.overview_open {
+        let card_w = (sw / 2 - 48).max(160);
+        let card_h = (sh / 2 - 64).max(100);
+        let mut ws = 0usize;
+        while ws < WORKSPACE_COUNT {
+            let cx = if ws % 2 == 0 { 32 } else { sw / 2 + 16 };
+            let cy = if ws < 2 { 52 } else { sh / 2 + 12 };
+            if Rect::new(cx, cy, card_w, card_h).contains(px, py) {
+                st.wm.overview_open = false;
+                st.wm.switch_workspace(ws, st.personalize.shell);
+                return;
+            }
+            ws += 1;
+        }
+        return;
+    }
+
+    // 4. XML action hit-test inside focused Personalize window
+    let mut ai = 0usize;
+    while ai < st.xml_action_count {
+        if st.xml_actions[ai].rect.contains(px, py) {
+            let mut copy = [0u8; 32];
+            let alen = st.xml_actions[ai].action_len as usize;
+            copy[..alen].copy_from_slice(&st.xml_actions[ai].action[..alen]);
+            dispatch_xml_action(st, &copy[..alen]);
+            return;
+        }
+        ai += 1;
+    }
+
+    // 5. Window hit-test (chrome buttons + title-bar drag)
+    if let Some(slot) = st.wm.hit_test_window(px, py) {
+        st.wm.bring_to_front(slot);
+        let w = st.wm.windows[slot];
+        if w.close_btn_rect().contains(px, py) {
+            st.wm.windows[slot].visible = false;
+            st.wm.damage.mark_full();
+        } else if w.max_btn_rect().contains(px, py) {
+            st.wm.toggle_maximize(slot, st.personalize.shell);
+        } else if w.min_btn_rect().contains(px, py) {
+            st.wm.windows[slot].minimized = true;
+            st.wm.damage.mark_full();
+        } else if w.title_bar_rect().contains(px, py) {
+            st.wm.switch_to_floating();
+            st.wm.dragging_win = Some(slot);
+            st.wm.drag_off_x = px - w.rect.x;
+            st.wm.drag_off_y = py - w.rect.y;
+        } else if w.kind == WindowKind::RecycleBin {
+            let empty_btn = Rect::new(w.rect.right() - 104, w.rect.y + 34, 92, 20);
+            if empty_btn.contains(px, py) {
+                let removed = st.trash.empty_trash();
+                emit_ipc_event(GUI_IPC_OP_TRASH_PURGE, removed as u64, st.trash.now_epoch_sec);
+                st.wm.damage.mark_dirty(w.rect);
+            }
+        } else if w.kind == WindowKind::ApmCenter {
+            let launch_btn = Rect::new(w.rect.x + 12, w.rect.bottom() - 34, 140, 22);
+            if launch_btn.contains(px, py) {
+                emit_ipc_event(GUI_IPC_OP_AEP_LAUNCH, aep_loader::app_count() as u64, 0);
+            }
+        }
+    }
+}
+
+/// Drains HID pointer, keyboard, hotplug, and heartbeat events from Ring-0 `SpscRing`.
+pub fn process_hid_ring(ring: &SpscRing<IpcMessage, 64>) -> bool {
+    // SAFETY: Single compositor owner.
+    let st = unsafe { &mut *COMP.0.get() };
+    let mut dirty = false;
+    while let Some(msg) = ring.pop() {
+        st.hid_count = st.hid_count.saturating_add(1);
+        if msg.opcode == HID_OP_MOUSE {
+            let max_x = st.width.saturating_sub(14) as i32;
+            let max_y = st.height.saturating_sub(16) as i32;
+            if (msg.payload[0] & (1u64 << 40)) != 0 {
+                let dx = ((msg.payload[0] & 0xFFFF) as u16) as i16 as i32;
+                let dy = (((msg.payload[0] >> 16) & 0xFFFF) as u16) as i16 as i32;
+                st.cursor_x = st.cursor_x.saturating_add(dx).clamp(4, max_x.max(4));
+                st.cursor_y = st.cursor_y.saturating_add(dy).clamp(4, max_y.max(4));
+            } else {
+                st.cursor_x = (msg.arg0 as i32).clamp(4, max_x.max(4));
+                st.cursor_y = (msg.arg1 as i32).clamp(4, max_y.max(4));
+            }
+            let buttons = ((msg.payload[0] >> 32) & 0xFF) as u8;
+            let left_down = (buttons & 1) != 0;
+            let prev_down = (st.prev_buttons & 1) != 0;
+            if left_down && !prev_down {
+                handle_pointer_down(st, st.cursor_x, st.cursor_y);
+            } else if left_down && prev_down {
+                if let Some(slot) = st.wm.dragging_win {
+                    let old = st.wm.windows[slot].rect;
+                    let nx = (st.cursor_x - st.wm.drag_off_x).clamp(0, (st.width as i32 - 80).max(0));
+                    let ny = (st.cursor_y - st.wm.drag_off_y).clamp(TOPBAR_H, (st.height as i32 - 60).max(TOPBAR_H));
+                    st.wm.windows[slot].rect.x = nx;
+                    st.wm.windows[slot].rect.y = ny;
+                    st.wm.snap_preview = if st.cursor_x < 24 {
+                        SnapMode::Left
+                    } else if st.cursor_x > st.width as i32 - 24 {
+                        SnapMode::Right
+                    } else if st.cursor_y < TOPBAR_H + 10 {
+                        SnapMode::Top
+                    } else {
+                        SnapMode::None
+                    };
+                    st.wm.damage.mark_pair_dirty(old, st.wm.windows[slot].rect);
+                }
+            } else if !left_down && prev_down {
+                if let Some(slot) = st.wm.dragging_win.take() {
+                    if st.wm.snap_preview != SnapMode::None {
+                        st.wm.apply_snap(slot, st.wm.snap_preview, st.personalize.shell);
+                        st.wm.snap_preview = SnapMode::None;
+                    }
+                    st.wm.damage.mark_full();
+                }
+            }
+            st.prev_buttons = buttons;
+            dirty = true;
+        } else if msg.opcode == HID_OP_KEY {
+            let ch = (msg.arg0 & 0x7F) as u8;
+            let mods = (msg.arg1 & 0xFF) as u8;
+            let ctrl = (mods & 1) != 0;
+            let alt = (mods & 2) != 0;
+
+            if ctrl && (ch == b'k' || ch == b'K') {
+                st.wm.palette.open = !st.wm.palette.open;
+                st.wm.palette.clear();
+                st.wm.damage.mark_full();
+            } else if alt && (b'1'..=b'4').contains(&ch) {
+                st.wm.overview_open = false;
+                st.wm.switch_workspace((ch - b'1') as usize, st.personalize.shell);
+            } else if ch == 0x1B {
+                st.wm.palette.open = false;
+                st.wm.overview_open = false;
+                st.wm.damage.mark_full();
+            } else if st.wm.palette.open {
+                if ch == 0x08 || ch == 0x7F {
+                    st.wm.palette.pop_char();
+                } else if ch == b'\r' || ch == b'\n' {
+                    let mut matched = [0usize; 14];
+                    let cnt = st.wm.palette.matches(&mut matched);
+                    if cnt > 0 {
+                        let pick = st.wm.palette.selected.min(cnt - 1);
+                        let act = PALETTE_ITEMS[matched[pick]].action;
+                        st.wm.palette.open = false;
+                        execute_palette_action(st, act);
+                    }
+                } else {
+                    st.wm.palette.push_char(ch);
+                }
+                st.wm.damage.mark_full();
+            } else if ch == 0x08 || ch == 0x7F {
+                if st.typed_len > 0 {
+                    st.typed_len -= 1;
+                }
+            } else if ch == b'\r' || ch == b'\n' {
+                st.typed_len = 0;
+                st.last_key = b'>';
+            } else if (0x20..=0x7E).contains(&ch) {
+                st.last_key = ch;
+                if st.typed_len >= st.typed_buf.len() {
+                    st.typed_len = 0;
+                }
+                st.typed_buf[st.typed_len] = ch;
+                st.typed_len += 1;
+            }
+            dirty = true;
+        } else if msg.opcode == HID_OP_HOTPLUG {
+            st.hotplug_count = st.hotplug_count.saturating_add(1);
+            st.wm.damage.mark_full();
+            dirty = true;
+        } else if msg.opcode == HID_OP_HEARTBEAT {
+            st.heartbeat_ticks = st.heartbeat_ticks.saturating_add(1);
+            let now_sec = if msg.arg0 > 0 { msg.arg0 } else { st.heartbeat_ticks };
+            let purged = st.trash.purge_expired(now_sec);
+            if purged > 0 {
+                emit_ipc_event(GUI_IPC_OP_TRASH_PURGE, purged as u64, now_sec);
+                st.wm.damage.mark_full();
+                dirty = true;
+            }
+            if st.wm.tick_animations() {
+                dirty = true;
+            }
+        }
+    }
+    dirty
+}
+
+// ---------------------------------------------------------------------------
+// Window Content Renderers
+// ---------------------------------------------------------------------------
+
+fn draw_window_chrome(fb: &FbInfo, win: &Window, st: &CompositorState, focused: bool) {
+    let rad = if st.personalize.glass_enabled { st.personalize.corner_radius } else { 0 };
+    let body_alpha = if st.personalize.glass_enabled { st.personalize.theme.glass_alpha } else { 255 };
+    let bdr = if focused { st.personalize.theme.window_border } else { st.personalize.theme.window_border_idle };
+
+    emit_gpu(
+        fb,
+        GuiGpuCommand {
+            op: GuiGpuOp::Card3D,
+            alpha: body_alpha,
+            radius: rad,
+            shader_slot: 0,
+            rect: win.rect,
+            color0: st.personalize.theme.window_body,
+            color1: st.personalize.theme.window_bg,
+            border: bdr,
+            z_depth: win.depth_z,
+        },
+    );
+    emit_gpu(
+        fb,
+        GuiGpuCommand {
+            op: GuiGpuOp::FillRect,
+            alpha: 240,
+            radius: 0,
+            shader_slot: 1,
+            rect: win.title_bar_rect(),
+            color0: win.accent_argb,
+            color1: win.accent_argb,
+            border: bdr,
+            z_depth: win.depth_z,
+        },
+    );
+    flush_gpu_ring(fb);
+
+    draw_text_fit(fb, win.rect.x + 10, win.rect.y + 9, win.rect.w - 64, win.title_bytes(), COL_WHITE);
+    fill_rect_raw(fb, win.min_btn_rect(), COL_EMERALD, 255);
+    fill_rect_raw(fb, win.max_btn_rect(), COL_AMBER, 255);
+    fill_rect_raw(fb, win.close_btn_rect(), COL_MUTED_RED, 255);
+}
+
+fn draw_telemetry_window(fb: &FbInfo, win: &Window, tel: &KernelTelemetryView, st: &CompositorState, focused: bool) {
+    draw_window_chrome(fb, win, st, focused);
+    let lx = win.rect.x + 12;
+    let mut y = win.rect.y + 34;
+    let max_y = win.rect.bottom() - 10;
+    let max_w = win.rect.w - 24;
+    let mut lf = LineFmt::new();
+
+    fill_rect_raw(fb, Rect::new(lx, y, max_w.max(20), 36), 0xFF0C_4A6E, 230);
+    stroke_rect_raw(fb, Rect::new(lx, y, max_w.max(20), 36), COL_SKY);
+    draw_text_fit(fb, lx + 8, y + 6, max_w - 12, b"KERNEL: AKB9-IR  |  GUI: ASUTRA-GUI v9 (ABANTO-ABI ONLY)", COL_WHITE);
+    lf.clear();
+    lf.push_bytes(b"SYNTHESIS: ");
+    lf.push_bytes(isa_label(tel.isa));
+    lf.push_bytes(b"  |  ZERO SYSCALL / ZERO HEAP");
+    draw_text_fit(fb, lx + 8, y + 20, max_w - 12, lf.as_bytes(), COL_EMERALD);
+    y += 44;
+
+    lf.clear();
+    lf.push_bytes(b"SYNTH BYTES: ");
+    lf.push_u64(tel.synthesized_bytes as u64);
+    lf.push_bytes(b" B   CACHE: ");
+    lf.push_bytes(match tel.cache_status { 2 => b"HIT (AKNC9)", 1 => b"READY", _ => b"BYPASS" });
+    draw_text_fit(fb, lx, y, max_w, lf.as_bytes(), COL_EMERALD);
+    y += 14;
+
+    lf.clear();
+    lf.push_bytes(b"IR STREAM  : ");
+    lf.push_u64(tel.ir_inst_count as u64);
+    lf.push_bytes(b" insts  CRC32: 0x");
+    lf.push_hex(tel.ir_crc32 as u64, 8);
+    draw_text_fit(fb, lx, y, max_w, lf.as_bytes(), COL_SKY);
+    y += 14;
+
+    lf.clear();
+    lf.push_bytes(b"SMP CORES  : ");
+    lf.push_u64(tel.smp_cpu_count as u64);
+    lf.push_bytes(b"  MMU: ");
+    lf.push_u64(tel.mmu_mapped_pages as u64);
+    lf.push_bytes(b"  ADM8: ");
+    lf.push_u64(tel.bound_drivers as u64);
+    draw_text_fit(fb, lx, y, max_w, lf.as_bytes(), st.personalize.theme.text_fg);
+    y += 14;
+
+    lf.clear();
+    lf.push_bytes(b"AFS24 GEN  : v");
+    lf.push_u64(tel.afs24_generation as u64);
+    lf.push_bytes(b"  RAM: ");
+    lf.push_u64(tel.total_ram_mb);
+    lf.push_bytes(b"MB  KASLR: ");
+    lf.push_bytes(if tel.kaslr_active != 0 { b"ON" } else { b"OFF" });
+    draw_text_fit(fb, lx, y, max_w, lf.as_bytes(), st.personalize.theme.text_fg);
+    y += 14;
+
+    lf.clear();
+    lf.push_bytes(b"ECAM BASE  : 0x");
+    lf.push_hex(tel.ecam_base, 16);
+    draw_text_fit(fb, lx, y, max_w, lf.as_bytes(), st.personalize.theme.text_muted);
+    y += 14;
+
+    lf.clear();
+    lf.push_bytes(b"AHWP9 NODES: ");
+    lf.push_u64(tel.node_count as u64);
+    lf.push_bytes(b"  CRC32: 0x");
+    lf.push_hex(tel.profile_crc32 as u64, 8);
+    draw_text_fit(fb, lx, y, max_w, lf.as_bytes(), COL_SKY);
+    y += 16;
+
+    if y + 20 < max_y {
+        fill_rect_raw(fb, Rect::new(lx, y, max_w.max(20), 1), st.personalize.theme.window_border_idle, 255);
+        y += 6;
+        draw_text_fit(fb, lx, y, max_w, b"BDF      CLS   BAR0 PHYS           IRQ", COL_EMERALD);
+        y += 13;
+        let shown = (tel.node_count as usize).min(MAX_TELEMETRY_NODES);
+        let mut i = 0usize;
+        while i < shown && y + 10 < max_y {
+            let nd = tel.nodes[i];
+            lf.clear();
+            lf.push_hex(nd.bus as u64, 2);
+            lf.push_byte(b':');
+            lf.push_hex(nd.dev as u64, 2);
+            lf.push_byte(b'.');
+            lf.push_hex(nd.func as u64, 1);
+            lf.push_bytes(b"  ");
+            lf.push_bytes(class_label(nd.logical_class));
+            lf.push_bytes(b"  0x");
+            lf.push_hex(nd.bar0_phys, 16);
+            lf.push_bytes(b"  ");
+            lf.push_u64(nd.irq_vector as u64);
+            draw_text_fit(fb, lx, y, max_w, lf.as_bytes(), st.personalize.theme.text_fg);
+            y += 12;
+            i += 1;
+        }
+    }
+}
+
+fn draw_terminal_window(fb: &FbInfo, win: &Window, tel: &KernelTelemetryView, st: &CompositorState, focused: bool) {
+    draw_window_chrome(fb, win, st, focused);
+    let lx = win.rect.x + 12;
+    let max_w = win.rect.w - 24;
+    let mut y = win.rect.y + 34;
+    let mut lf = LineFmt::new();
+
+    draw_text_fit(fb, lx, y, max_w, b"ASUTRA-GUI v9.0 -> Independent Core 03", COL_SKY);
+    y += 15;
+    draw_text_fit(fb, lx, y, max_w, b"$ abanto-ctl --verify-isolation", COL_EMERALD);
+    y += 14;
+    draw_text_fit(fb, lx, y, max_w, b"  Kernel!=OS!=GUI: PASS (Cap FB_PRESENT)", st.personalize.theme.text_fg);
+    y += 14;
+
+    lf.clear();
+    lf.push_bytes(b"  Workspaces: 4 (active=");
+    lf.push_u64(st.wm.active_workspace as u64 + 1);
+    lf.push_bytes(b")  Shell: ");
+    lf.push_bytes(st.personalize.shell.name_bytes());
+    draw_text_fit(fb, lx, y, max_w, lf.as_bytes(), st.personalize.theme.text_muted);
+    y += 14;
+
+    lf.clear();
+    lf.push_bytes(b"  HID Ring: rx=");
+    lf.push_u64(st.hid_count as u64);
+    lf.push_bytes(b" hotplug=");
+    lf.push_u64(st.hotplug_count as u64);
+    lf.push_bytes(b" key='");
+    lf.push_byte(st.last_key);
+    lf.push_byte(b'\'');
+    draw_text_fit(fb, lx, y, max_w, lf.as_bytes(), COL_AMBER);
+    y += 14;
+
+    lf.clear();
+    lf.push_bytes(b"  Trash 30d: ");
+    lf.push_u64(st.trash.active_count() as u64);
+    lf.push_bytes(b" items  AFS24 gen=");
+    lf.push_u64(tel.afs24_generation as u64);
+    draw_text_fit(fb, lx, y, max_w, lf.as_bytes(), COL_EMERALD);
+    y += 18;
+
+    if y + 14 < win.rect.bottom() {
+        lf.clear();
+        lf.push_bytes(b"abanto@ak9:/system$ ");
+        if st.typed_len > 0 {
+            lf.push_bytes(&st.typed_buf[..st.typed_len]);
+        } else {
+            lf.push_byte(b'_');
+        }
+        draw_text_fit(fb, lx, y, max_w, lf.as_bytes(), COL_WHITE);
+    }
+}
+
+fn draw_firefox_window(fb: &FbInfo, win: &Window, tel: &KernelTelemetryView, st: &CompositorState, focused: bool) {
+    draw_window_chrome(fb, win, st, focused);
+    let lx = win.rect.x + 12;
+    let max_w = (win.rect.w - 24).max(20);
+    let mut y = win.rect.y + 34;
+
+    fill_rect_raw(fb, Rect::new(lx, y, max_w, 22), COL_CARD, 240);
+    stroke_rect_raw(fb, Rect::new(lx, y, max_w, 22), COL_VIOLET);
+    draw_text_fit(fb, lx + 8, y + 7, max_w - 14, b"abanto://system/hardware.profile  [Zero-MMIO]", COL_WHITE);
+    y += 30;
+
+    draw_text_fit(
+        fb,
+        lx,
+        y,
+        max_w,
+        if tel.kernel_is_ir != 0 {
+            b"Engine : AKB9-IR -> LIVE SYNTHESIZED NATIVE"
+        } else {
+            b"Engine : AK v9.0 Static"
+        },
+        COL_SKY,
+    );
+    y += 14;
+
+    let mut lf = LineFmt::new();
+    lf.push_bytes(b"AEP8   : ");
+    lf.push_u64(aep_loader::app_count() as u64);
+    lf.push_bytes(b" sandboxed apps (CapPerm gated)");
+    draw_text_fit(fb, lx, y, max_w, lf.as_bytes(), COL_EMERALD);
+    y += 14;
+
+    lf.clear();
+    lf.push_bytes(b"Surface: ");
+    lf.push_u64(fb.width as u64);
+    lf.push_byte(b'x');
+    lf.push_u64(fb.height as u64);
+    lf.push_bytes(b"  Theme: ");
+    lf.push_bytes(st.personalize.theme_id.name_bytes());
+    draw_text_fit(fb, lx, y, max_w, lf.as_bytes(), st.personalize.theme.text_muted);
+}
+
+fn draw_personalize_window(fb: &FbInfo, win: &Window, st: &mut CompositorState, focused: bool) {
+    draw_window_chrome(fb, win, st, focused);
+    let inner = Rect::new(win.rect.x + 8, win.rect.y + 32, win.rect.w - 16, win.rect.h - 40);
+    let xml = st.personalize.build_settings_xml();
+    let theme = st.personalize.theme;
+    let count = eval_xml_ui(xml, inner, &theme, &mut st.xml_actions, |node: XmlDrawNode<'_>| {
+        match node.tag {
+            XmlTagKind::Panel => {
+                fill_rounded_rect_raw(fb, node.rect, node.radius, node.bg, node.alpha);
+                stroke_rect_raw(fb, node.rect, node.border);
+            }
+            XmlTagKind::Button => {
+                fill_rounded_rect_raw(fb, node.rect, 4, node.bg, 240);
+                stroke_rect_raw(fb, node.rect, node.border);
+                draw_text_fit(fb, node.rect.x + 6, node.rect.y + 8, node.rect.w - 10, node.text, node.fg);
+            }
+            XmlTagKind::Label => {
+                draw_text_fit(fb, node.rect.x, node.rect.y + 3, node.rect.w, node.text, node.fg);
+            }
+            XmlTagKind::Progress => {
+                fill_rect_raw(fb, node.rect, node.bg, 255);
+                let fill_w = (node.rect.w.saturating_mul(node.value.max(0))) / node.max.max(1);
+                fill_rect_raw(fb, Rect::new(node.rect.x, node.rect.y, fill_w.min(node.rect.w), node.rect.h), node.border, 255);
+            }
+            _ => {}
+        }
+    });
+    st.xml_action_count = count;
+
+    let mut lf = LineFmt::new();
+    lf.push_bytes(b"ACTIVE: ");
+    lf.push_bytes(st.personalize.theme_id.name_bytes());
+    lf.push_bytes(b"  GLASS: ");
+    lf.push_bytes(if st.personalize.glass_enabled { b"ON" } else { b"OFF" });
+    lf.push_bytes(b"  R=");
+    lf.push_u64(st.personalize.corner_radius as u64);
+    lf.push_bytes(b"px  TRASH=");
+    lf.push_u64(st.trash.retention_days as u64);
+    lf.push_byte(b'd');
+    draw_text_fit(fb, inner.x + 6, win.rect.bottom() - 22, inner.w - 12, lf.as_bytes(), COL_SKY);
+}
+
+fn draw_trash_window(fb: &FbInfo, win: &Window, st: &CompositorState, focused: bool) {
+    draw_window_chrome(fb, win, st, focused);
+    let lx = win.rect.x + 12;
+    let max_w = win.rect.w - 24;
+    let mut y = win.rect.y + 34;
+
+    let mut lf = LineFmt::new();
+    lf.push_bytes(b"abanto://trash  (");
+    lf.push_u64(st.trash.active_count() as u64);
+    lf.push_bytes(b" items, ");
+    lf.push_u64(st.trash.retention_days as u64);
+    lf.push_bytes(b"d retention)");
+    draw_text_fit(fb, lx, y, max_w - 104, lf.as_bytes(), COL_WHITE);
+
+    let empty_btn = Rect::new(win.rect.right() - 104, y, 92, 20);
+    fill_rounded_rect_raw(fb, empty_btn, 4, 0xFF7F_1D1D, 240);
+    stroke_rect_raw(fb, empty_btn, COL_MUTED_RED);
+    draw_text_fit(fb, empty_btn.x + 10, empty_btn.y + 6, empty_btn.w - 12, b"EMPTY BIN", COL_WHITE);
+    y += 28;
+
+    draw_text_fit(fb, lx, y, max_w, b"TYPE  NAME                  BYTES   TTL", COL_EMERALD);
+    y += 14;
+    let mut i = 0usize;
+    while i < MAX_TRASH_ENTRIES && y + 12 < win.rect.bottom() - 10 {
+        let e = &st.trash.entries[i];
+        if e.active {
+            lf.clear();
+            lf.push_bytes(e.kind.label());
+            lf.push_bytes(b"  ");
+            lf.push_bytes(e.item_name_bytes());
+            lf.push_bytes(b"  ");
+            lf.push_u64(e.size_bytes as u64);
+            lf.push_bytes(b"B  ");
+            match e.remaining_days(st.trash.now_epoch_sec, st.trash.retention_days) {
+                Some(d) => {
+                    lf.push_u64(d as u64);
+                    lf.push_byte(b'd');
+                }
+                None => lf.push_bytes(b"KEEP"),
+            }
+            draw_text_fit(fb, lx, y, max_w, lf.as_bytes(), st.personalize.theme.text_fg);
+            y += 14;
+        }
+        i += 1;
+    }
+}
+
+fn draw_explorer_or_apm_window(fb: &FbInfo, win: &Window, st: &CompositorState, focused: bool) {
+    draw_window_chrome(fb, win, st, focused);
+    let lx = win.rect.x + 12;
+    let max_w = win.rect.w - 24;
+    let mut y = win.rect.y + 34;
+
+    if win.kind == WindowKind::Explorer {
+        draw_text_fit(fb, lx, y, max_w, b"URI: abanto://system  (zero POSIX / zero heap)", COL_SKY);
+        y += 18;
+        let files: [&[u8]; 5] = [
+            b"abanto-kernel.akb   [AKB9-IR Bytecode]",
+            b"abanto-os.aos       [AOS9 3-ISA PIE]",
+            b"abanto-drivers.adm  [ADM9 3-ISA PIE]",
+            b"asutra-gui.aui      [AUI9 Core 03]",
+            b"hardware.profile    [AHWP9 CRC32]",
+        ];
+        let mut i = 0usize;
+        while i < files.len() && y + 12 < win.rect.bottom() {
+            draw_text_fit(fb, lx, y, max_w, files[i], st.personalize.theme.text_fg);
+            y += 16;
+            i += 1;
+        }
+    } else {
+        draw_text_fit(fb, lx, y, max_w, b"AEP8 SANDBOXED SURFACE REGISTRY (TOP LAYER)", COL_EMERALD);
+        y += 18;
+        let mut lf = LineFmt::new();
+        let mut i = 0usize;
+        while i < aep_loader::MAX_AEP_SURFACES && y + 12 < win.rect.bottom() - 42 {
+            if let Some(slot) = aep_loader::surface_slot(i) {
+                lf.clear();
+                lf.push_bytes(b"PID ");
+                lf.push_u64(slot.pid as u64);
+                lf.push_bytes(b"  ");
+                lf.push_bytes(slot.name_bytes());
+                lf.push_bytes(b"  ");
+                lf.push_u64(slot.width as u64);
+                lf.push_byte(b'x');
+                lf.push_u64(slot.height as u64);
+                draw_text_fit(fb, lx, y, max_w, lf.as_bytes(), st.personalize.theme.text_fg);
+                y += 16;
+            }
+            i += 1;
+        }
+        let btn = Rect::new(lx, win.rect.bottom() - 34, 140, 22);
+        fill_rounded_rect_raw(fb, btn, 4, 0xFF06_5F46, 240);
+        stroke_rect_raw(fb, btn, COL_EMERALD);
+        draw_text_fit(fb, btn.x + 12, btn.y + 7, btn.w - 16, b"SIGNAL AEP8 IPC", COL_WHITE);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3D Perspective Activities Overview (softfloat-safe Q16.16)
+// ---------------------------------------------------------------------------
+
+fn draw_3d_overview(fb: &FbInfo, st: &CompositorState) {
+    let sw = fb.width as i32;
+    let sh = fb.height as i32;
+    let card_w = (sw / 2 - 48).max(160);
+    let card_h = (sh / 2 - 64).max(100);
+    let s_q = q16_sin_deg(st.wm.overview_angle_deg);
+    let c_q = q16_cos_deg(st.wm.overview_angle_deg);
+    let bob = q16_mul(s_q, 4 * Q16_ONE) >> 16;
+    let persp_x = q16_mul(c_q, 3 * Q16_ONE) >> 16;
+
+    draw_text_fit(fb, 32, 34, sw - 64, b"3D WORKSPACE OVERVIEW (Q16.16 SOFTFLOAT PROJECTION - CLICK TO SWITCH)", COL_SKY);
+
+    let mut ws = 0usize;
+    while ws < WORKSPACE_COUNT {
+        let cx = if ws % 2 == 0 { 32 + persp_x } else { sw / 2 + 16 - persp_x };
+        let cy = if ws < 2 { 52 + bob } else { sh / 2 + 12 - bob };
+        let active = ws as u8 == st.wm.active_workspace;
+        let bdr = if active { COL_SKY } else { st.personalize.theme.window_border_idle };
+        emit_gpu(
+            fb,
+            GuiGpuCommand {
+                op: GuiGpuOp::Card3D,
+                alpha: 230,
+                radius: st.personalize.corner_radius,
+                shader_slot: 0,
+                rect: Rect::new(cx, cy, card_w, card_h),
+                color0: st.personalize.theme.window_bg,
+                color1: st.personalize.theme.window_body,
+                border: bdr,
+                z_depth: if active { 48 } else { 20 },
+            },
+        );
+        flush_gpu_ring(fb);
+
+        let mut lf = LineFmt::new();
+        lf.push_bytes(b"WORKSPACE ");
+        lf.push_u64(ws as u64 + 1);
+        lf.push_bytes(b"  (");
+        lf.push_u64(st.wm.window_count_in_workspace(ws) as u64);
+        lf.push_bytes(b" windows)");
+        draw_text_fit(fb, cx + 12, cy + 12, card_w - 24, lf.as_bytes(), if active { COL_SKY } else { COL_WHITE });
+
+        // Miniaturized window thumbnails inside each 3D workspace card
+        let mut wi = 0usize;
+        let mut thumb_x = cx + 12;
+        while wi < MAX_WINDOWS {
+            let w = &st.wm.windows[wi];
+            if w.active && w.workspace == ws as u8 {
+                let tw = 46.min(card_w / 3 - 10).max(24);
+                let th = 32;
+                if thumb_x + tw < cx + card_w - 8 {
+                    fill_rect_raw(fb, Rect::new(thumb_x, cy + 38, tw, th), w.accent_argb, 190);
+                    stroke_rect_raw(fb, Rect::new(thumb_x, cy + 38, tw, th), COL_WHITE);
+                    thumb_x += tw + 8;
+                }
+            }
+            wi += 1;
+        }
+        ws += 1;
+    }
+}
+
+fn draw_command_palette(fb: &FbInfo, st: &CompositorState) {
+    if !st.wm.palette.open {
+        return;
+    }
+    let ov = CommandPaletteState::overlay_rect(fb.width as i32, fb.height as i32);
+    emit_gpu(
+        fb,
+        GuiGpuCommand {
+            op: GuiGpuOp::Card3D,
+            alpha: 242,
+            radius: st.personalize.corner_radius,
+            shader_slot: 0,
+            rect: ov,
+            color0: 0xFF0F_172A,
+            color1: 0xFF1E_293B,
+            border: COL_SKY,
+            z_depth: 96,
+        },
+    );
+    flush_gpu_ring(fb);
+
+    fill_rect_raw(fb, Rect::new(ov.x + 8, ov.y + 8, ov.w - 16, 26), COL_CARD, 255);
+    stroke_rect_raw(fb, Rect::new(ov.x + 8, ov.y + 8, ov.w - 16, 26), COL_SKY);
+    let mut lf = LineFmt::new();
+    lf.push_bytes(b"> ");
+    lf.push_bytes(st.wm.palette.query_bytes());
+    lf.push_byte(b'_');
+    draw_text_fit(fb, ov.x + 14, ov.y + 17, ov.w - 28, lf.as_bytes(), COL_WHITE);
+
+    let mut matched = [0usize; 14];
+    let cnt = st.wm.palette.matches(&mut matched);
+    let mut row = 0usize;
+    let list_y = ov.y + 44;
+    while row < PALETTE_VISIBLE_ROWS && st.wm.palette.scroll + row < cnt {
+        let idx = matched[st.wm.palette.scroll + row];
+        let it = &PALETTE_ITEMS[idx];
+        let rr = Rect::new(ov.x + 8, list_y + (row as i32) * PALETTE_ROW_H, ov.w - 16, PALETTE_ROW_H - 2);
+        if st.wm.palette.scroll + row == st.wm.palette.selected {
+            fill_rect_raw(fb, rr, 0xFF1E_3A8A, 220);
+        }
+        draw_text_fit(fb, rr.x + 8, rr.y + 6, 48, it.category, it.accent);
+        draw_text_fit(fb, rr.x + 62, rr.y + 6, rr.w - 70, it.label, COL_WHITE);
+        row += 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Top Bar, Dock, Windows 11 Bar & Cursor
+// ---------------------------------------------------------------------------
+
+fn draw_topbar(fb: &FbInfo, st: &CompositorState) {
+    let sw = fb.width as i32;
+    fill_rect_raw(fb, Rect::new(0, 0, sw, TOPBAR_H), st.personalize.theme.topbar_bg, 240);
+    fill_rect_raw(fb, Rect::new(0, TOPBAR_H - 1, sw, 1), st.personalize.theme.window_border_idle, 255);
+
+    let ov_r = topbar_overview_rect();
+    fill_rounded_rect_raw(fb, ov_r, 4, if st.wm.overview_open { COL_SKY } else { 0xFF1E_293B }, 255);
+    draw_text_fit(fb, ov_r.x + 8, ov_r.y + 7, ov_r.w - 10, b"3D ACT", COL_WHITE);
+
+    let mut ws = 0usize;
+    while ws < WORKSPACE_COUNT {
+        let r = topbar_workspace_rect(ws);
+        let active = ws as u8 == st.wm.active_workspace;
+        fill_rounded_rect_raw(fb, r, 4, if active { COL_SKY } else { 0xFF1E_293B }, 255);
+        let ch = [b'1' + ws as u8];
+        draw_text(fb, r.x + 7, r.y + 7, &ch, COL_WHITE, 1);
+        ws += 1;
+    }
+
+    let lay_r = topbar_layout_rect();
+    fill_rounded_rect_raw(fb, lay_r, 4, if st.wm.layout_mode == LayoutMode::AutoTile { 0xFF06_5F46 } else { 0xFF1E_293B }, 255);
+    draw_text_fit(fb, lay_r.x + 8, lay_r.y + 7, lay_r.w - 10, if st.wm.layout_mode == LayoutMode::AutoTile { b"TILE" } else { b"FLOAT" }, COL_WHITE);
+
+    let sh_r = topbar_shell_rect();
+    fill_rounded_rect_raw(fb, sh_r, 4, 0xFF1E_293B, 255);
+    draw_text_fit(fb, sh_r.x + 6, sh_r.y + 7, sh_r.w - 8, st.personalize.shell.name_bytes(), COL_SKY);
+
+    let pal_r = topbar_palette_rect();
+    fill_rounded_rect_raw(fb, pal_r, 4, 0xFF1E_293B, 255);
+    draw_text_fit(fb, pal_r.x + 8, pal_r.y + 7, pal_r.w - 10, b"CTRL+K", COL_AMBER);
+
+    let th_r = topbar_theme_rect(sw);
+    fill_rounded_rect_raw(fb, th_r, 4, 0xFF1E_293B, 255);
+    draw_text_fit(fb, th_r.x + 6, th_r.y + 7, th_r.w - 8, st.personalize.theme_id.name_bytes(), COL_EMERALD);
+
+    let tr_r = topbar_trash_rect(sw);
+    fill_rounded_rect_raw(fb, tr_r, 4, 0xFF4C_1D95, 255);
+    let mut lf = LineFmt::new();
+    lf.push_bytes(b"BIN:");
+    lf.push_u64(st.trash.active_count() as u64);
+    draw_text_fit(fb, tr_r.x + 8, tr_r.y + 7, tr_r.w - 10, lf.as_bytes(), COL_WHITE);
+}
+
+fn draw_dock(fb: &FbInfo, st: &CompositorState) {
+    let sw = fb.width as i32;
+    let sh = fb.height as i32;
+    let cont = dock_container_rect(sw, sh);
+    emit_gpu(
+        fb,
+        GuiGpuCommand {
+            op: GuiGpuOp::GlassPanel,
+            alpha: 225,
+            radius: 10,
+            shader_slot: 2,
+            rect: cont,
+            color0: st.personalize.theme.dock_bg,
+            color1: st.personalize.theme.dock_bg,
+            border: st.personalize.theme.window_border_idle,
+            z_depth: 60,
+        },
+    );
+    flush_gpu_ring(fb);
+
+    let mut i = 0usize;
+    while i < MAX_DOCK_ITEMS {
+        let r = dock_item_rect(sw, sh, i);
+        let it = &DOCK_ITEMS[i];
+        fill_rounded_rect_raw(fb, r, 6, it.fill, 240);
+        stroke_rect_raw(fb, r, it.accent);
+        draw_text_fit(fb, r.x + 4, r.y + 12, r.w - 6, it.badge, COL_WHITE);
+        i += 1;
+    }
+}
+
+fn draw_win11_bar(fb: &FbInfo, st: &CompositorState) {
+    let sw = fb.width as i32;
+    let sh = fb.height as i32;
+    let bar = win11_taskbar_rect(sw, sh);
+    fill_rect_raw(fb, bar, st.personalize.theme.topbar_bg, 245);
+    fill_rect_raw(fb, Rect::new(bar.x, bar.y, bar.w, 1), st.personalize.theme.window_border_idle, 255);
+
+    let sw_r = win11_shell_switch_rect(sh);
+    fill_rounded_rect_raw(fb, sw_r, 4, 0xFF1E_3A8A, 255);
+    draw_text_fit(fb, sw_r.x + 6, sw_r.y + 8, sw_r.w - 10, b"WIN11", COL_WHITE);
+
+    let mut i = 0usize;
+    while i < WIN11_PINNED_COUNT {
+        let r = win11_pinned_rect(sw, sh, i);
+        let it = &WIN11_PINNED_ITEMS[i];
+        fill_rounded_rect_raw(fb, r, 4, it.fill, 240);
+        stroke_rect_raw(fb, r, it.accent);
+        draw_text_fit(fb, r.x + 4, r.y + 8, r.w - 6, it.badge, COL_WHITE);
+        i += 1;
+    }
+
+    let mut ws = 0usize;
+    while ws < WORKSPACE_COUNT {
+        let r = win11_ws_rect(sw, sh, ws);
+        let active = ws as u8 == st.wm.active_workspace;
+        fill_rounded_rect_raw(fb, r, 4, if active { COL_SKY } else { 0xFF1E_293B }, 255);
+        draw_text(fb, r.x + 7, r.y + 8, &[b'1' + ws as u8], COL_WHITE, 1);
+        ws += 1;
+    }
+}
+
+fn save_cursor_under(fb: &FbInfo, cx: i32, cy: i32, saved: &mut [u32; 144]) {
+    let mut dy = 0i32;
+    while dy < 12 {
+        let mut dx = 0i32;
+        while dx < 12 {
+            saved[(dy as usize) * 12 + (dx as usize)] = get_pixel(fb, cx + dx, cy + dy);
+            dx += 1;
+        }
+        dy += 1;
+    }
+}
+
+fn restore_cursor_under(fb: &FbInfo, cx: i32, cy: i32, saved: &[u32; 144]) {
+    let mut dy = 0i32;
+    while dy < 12 {
+        let mut dx = 0i32;
+        while dx < 12 {
+            put_pixel(fb, cx + dx, cy + dy, saved[(dy as usize) * 12 + (dx as usize)]);
+            dx += 1;
+        }
+        dy += 1;
+    }
+}
+
+fn draw_cursor(fb: &FbInfo, cx: i32, cy: i32) {
+    let mut dy = 0i32;
+    while dy < 12 {
+        let w = if dy < 9 { dy + 1 } else { 4 };
+        let mut dx = 0i32;
+        while dx < w {
+            let col = if dx == 0 || dy == dx || dy == 11 { 0xFF0F_172A } else { COL_WHITE };
+            put_pixel(fb, cx + dx, cy + dy, col);
+            dx += 1;
+        }
+        dy += 1;
+    }
+}
+
+/// Zero-flicker incremental redraw driven by damage tracker and cursor sprite restore.
+pub fn render_dirty_region(fb: &FbInfo, tel: &KernelTelemetryView) {
+    if fb.phys_addr == 0 || fb.width == 0 || fb.height == 0 || fb.stride_pixels == 0 {
+        return;
+    }
+    // SAFETY: Single compositor owner.
+    let full = unsafe { (*COMP.0.get()).wm.damage.is_full_dirty() };
+    if full {
+        render_desktop_with_telemetry(fb, tel);
+        return;
+    }
+    // SAFETY: Single compositor owner.
+    let st = unsafe { &mut *COMP.0.get() };
+    if st.cursor_saved_valid != 0 {
+        restore_cursor_under(fb, st.last_drawn_cx, st.last_drawn_cy, &st.cursor_saved);
+    }
+    if st.wm.snap_preview != SnapMode::None {
+        let pr = st.wm.snap_preview_rect(st.wm.snap_preview, st.personalize.shell);
+        stroke_rect_raw(fb, pr, COL_SKY);
+    }
+    save_cursor_under(fb, st.cursor_x, st.cursor_y, &mut st.cursor_saved);
+    st.cursor_saved_valid = 1;
+    st.last_drawn_cx = st.cursor_x;
+    st.last_drawn_cy = st.cursor_y;
+    draw_cursor(fb, st.cursor_x, st.cursor_y);
+    st.wm.damage.clear();
+}
+
+/// Full composited frame: gradient wallpaper, topbar/dock/taskbar, Z-order occlusion-culled
+/// windows across 4 workspaces, optional 3D overview, `Ctrl+K` command palette, and cursor.
+pub fn render_desktop_with_telemetry(fb: &FbInfo, tel: &KernelTelemetryView) {
+    if fb.phys_addr == 0 || fb.width == 0 || fb.height == 0 || fb.stride_pixels == 0 {
+        return;
+    }
+    // SAFETY: Single compositor owner.
+    let st = unsafe { &mut *COMP.0.get() };
+    st.xml_action_count = 0;
+
+    // Gradient wallpaper via GPU command ring
+    emit_gpu(
+        fb,
+        GuiGpuCommand {
+            op: GuiGpuOp::GradientRect,
+            alpha: 255,
+            radius: 0,
+            shader_slot: 3,
+            rect: Rect::new(0, 0, fb.width as i32, fb.height as i32),
+            color0: st.personalize.theme.wallpaper_top,
+            color1: st.personalize.theme.wallpaper_bot,
+            border: 0,
+            z_depth: 0,
+        },
+    );
+    flush_gpu_ring(fb);
+
+    // Subtle spatial dot matrix
+    let mut gy = 48u32;
+    while gy < fb.height {
+        let mut gx = 24u32;
+        while gx < fb.width {
+            put_pixel(fb, gx as i32, gy as i32, 0xFF1E_293B);
+            gx += 32;
+        }
+        gy += 32;
+    }
+
+    if st.wm.overview_open {
+        draw_3d_overview(fb, st);
+    } else {
+        let occluded = st.wm.compute_occluded_mask(st.personalize.glass_enabled);
+        let z_count = st.wm.z_count.min(MAX_WINDOWS);
+        let mut zi = 0usize;
+        while zi < z_count {
+            let slot = st.wm.z_order[zi];
+            let win = st.wm.windows[slot];
+            if win.active
+                && win.visible
+                && !win.minimized
+                && win.workspace == st.wm.active_workspace
+                && !occluded[slot]
+            {
+                let focused = st.wm.focused_slot == Some(slot);
+                match win.kind {
+                    WindowKind::Telemetry => draw_telemetry_window(fb, &win, tel, st, focused),
+                    WindowKind::Terminal => draw_terminal_window(fb, &win, tel, st, focused),
+                    WindowKind::Firefox | WindowKind::Chrome => draw_firefox_window(fb, &win, tel, st, focused),
+                    WindowKind::Personalize => draw_personalize_window(fb, &win, st, focused),
+                    WindowKind::RecycleBin => draw_trash_window(fb, &win, st, focused),
+                    WindowKind::Explorer | WindowKind::ApmCenter | WindowKind::ExternalAep => {
+                        draw_explorer_or_apm_window(fb, &win, st, focused);
+                    }
+                }
+            }
+            zi += 1;
+        }
+
+        if st.wm.snap_preview != SnapMode::None {
+            let pr = st.wm.snap_preview_rect(st.wm.snap_preview, st.personalize.shell);
+            fill_rect_raw(fb, pr, COL_SKY, 48);
+            stroke_rect_raw(fb, pr, COL_SKY);
+        }
+    }
+
+    if st.personalize.shell.has_topbar() {
+        draw_topbar(fb, st);
+    }
+    if st.personalize.shell.has_macos_dock() {
+        draw_dock(fb, st);
+    } else if st.personalize.shell.has_win11_bar() {
+        draw_win11_bar(fb, st);
+    }
+
+    draw_command_palette(fb, st);
+
+    save_cursor_under(fb, st.cursor_x, st.cursor_y, &mut st.cursor_saved);
+    st.cursor_saved_valid = 1;
+    st.last_drawn_cx = st.cursor_x;
+    st.last_drawn_cy = st.cursor_y;
+    draw_cursor(fb, st.cursor_x, st.cursor_y);
+    st.wm.damage.clear();
+}
+"""
+)
+
+reg(
+    "crates/asutra-gui/src/core_util.rs",
+    r"""
+#![deny(unsafe_op_in_unsafe_fn)]
+
+//! Pure `#![no_std]`, zero-heap utility primitives and `softfloat`-safe Q16.16 fixed-point
+//! math for `asutra-gui.aui` (Independent Core 03).
+//! Zero `std`, zero `alloc`, zero SIMD intrinsics, zero floating-point instructions.
+
+/// Fixed-size stack string formatter (`[u8; 160]`, zero heap).
+#[derive(Clone, Copy)]
+pub struct LineFmt {
+    buf: [u8; 160],
+    len: usize,
+}
+
+impl LineFmt {
+    pub const fn new() -> Self {
+        Self { buf: [0u8; 160], len: 0 }
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn push_byte(&mut self, b: u8) {
+        if self.len < self.buf.len() {
+            self.buf[self.len] = b;
+            self.len += 1;
+        }
+    }
+
+    #[inline]
+    pub fn push_bytes(&mut self, src: &[u8]) {
+        let avail = self.buf.len().saturating_sub(self.len);
+        let n = src.len().min(avail);
+        if n > 0 {
+            self.buf[self.len..self.len + n].copy_from_slice(&src[..n]);
+            self.len += n;
+        }
+    }
+
+    #[inline]
+    pub fn push_str(&mut self, s: &str) {
+        self.push_bytes(s.as_bytes());
+    }
+
+    pub fn push_u64(&mut self, mut val: u64) {
+        if val == 0 {
+            self.push_byte(b'0');
+            return;
+        }
+        let mut tmp = [0u8; 20];
+        let mut n = 0usize;
+        while val > 0 && n < tmp.len() {
+            tmp[n] = b'0' + (val % 10) as u8;
+            val /= 10;
+            n += 1;
+        }
+        while n > 0 {
+            n -= 1;
+            self.push_byte(tmp[n]);
+        }
+    }
+
+    pub fn push_i32(&mut self, val: i32) {
+        if val < 0 {
+            self.push_byte(b'-');
+            self.push_u64(val.unsigned_abs() as u64);
+        } else {
+            self.push_u64(val as u64);
+        }
+    }
+
+    pub fn push_hex(&mut self, val: u64, digits: usize) {
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        let mut shift = digits.saturating_mul(4);
+        while shift > 0 {
+            shift -= 4;
+            let nib = ((val >> shift) & 0xF) as usize;
+            self.push_byte(HEX[nib]);
+        }
+    }
+}
+
+#[inline]
+pub fn to_lower_ascii(b: u8) -> u8 {
+    if b.is_ascii_uppercase() { b + 32 } else { b }
+}
+
+#[inline]
+pub fn ascii_eq_ignore_case(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < a.len() {
+        if to_lower_ascii(a[i]) != to_lower_ascii(b[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[inline]
+pub fn trim_ascii(mut s: &[u8]) -> &[u8] {
+    while let Some(&first) = s.first() {
+        if first == b' ' || first == b'\t' || first == b'\r' || first == b'\n' {
+            s = &s[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&last) = s.last() {
+        if last == b' ' || last == b'\t' || last == b'\r' || last == b'\n' {
+            s = &s[..s.len() - 1];
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+/// Case-insensitive ASCII substring search (zero heap).
+pub fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    if needle.len() > haystack.len() {
+        return None;
+    }
+    let limit = haystack.len() - needle.len();
+    let mut i = 0usize;
+    while i <= limit {
+        let mut j = 0usize;
+        while j < needle.len() && to_lower_ascii(haystack[i + j]) == to_lower_ascii(needle[j]) {
+            j += 1;
+        }
+        if j == needle.len() {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+pub fn parse_u64_ascii(raw: &[u8]) -> Option<u64> {
+    let s = trim_ascii(raw);
+    if s.is_empty() {
+        return None;
+    }
+    let mut acc: u64 = 0;
+    let mut i = 0usize;
+    while i < s.len() {
+        let b = s[i];
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        acc = acc.checked_mul(10)?.checked_add((b - b'0') as u64)?;
+        i += 1;
+    }
+    Some(acc)
+}
+
+pub fn parse_i32_ascii(raw: &[u8]) -> Option<i32> {
+    let s = trim_ascii(raw);
+    if s.is_empty() {
+        return None;
+    }
+    let (neg, digits) = if s[0] == b'-' {
+        (true, &s[1..])
+    } else if s[0] == b'+' {
+        (false, &s[1..])
+    } else {
+        (false, s)
+    };
+    let mag = parse_u64_ascii(digits)?;
+    if neg {
+        if mag > (i32::MAX as u64) + 1 {
+            return None;
+        }
+        Some((mag as i64).wrapping_neg() as i32)
+    } else {
+        if mag > i32::MAX as u64 {
+            return None;
+        }
+        Some(mag as i32)
+    }
+}
+
+#[inline]
+fn hex_nibble(b: u8) -> Option<u32> {
+    match b {
+        b'0'..=b'9' => Some((b - b'0') as u32),
+        b'a'..=b'f' => Some((b - b'a' + 10) as u32),
+        b'A'..=b'F' => Some((b - b'A' + 10) as u32),
+        _ => None,
+    }
+}
+
+/// Parses `#RRGGBB` or `#AARRGGBB` (or `0x...`) into packed ARGB8888 (`u32`).
+pub fn parse_hex_color(raw: &[u8]) -> Option<u32> {
+    let s = trim_ascii(raw);
+    let hex = if s.first() == Some(&b'#') {
+        &s[1..]
+    } else if s.len() >= 2 && s[0] == b'0' && (s[1] == b'x' || s[1] == b'X') {
+        &s[2..]
+    } else {
+        s
+    };
+    if hex.len() != 6 && hex.len() != 8 {
+        return None;
+    }
+    let mut val: u32 = 0;
+    let mut i = 0usize;
+    while i < hex.len() {
+        val = (val << 4) | hex_nibble(hex[i])?;
+        i += 1;
+    }
+    if hex.len() == 6 {
+        val |= 0xFF00_0000;
+    }
+    Some(val)
+}
+
+// ---------------------------------------------------------------------------
+// Softfloat-Safe Q16.16 Fixed-Point Math (x86_64 / AArch64 / RISC-V 64)
+// ---------------------------------------------------------------------------
+
+pub const Q16_SHIFT: u32 = 16;
+pub const Q16_ONE: i32 = 1 << Q16_SHIFT;
+
+#[inline]
+pub const fn q16_from_int(v: i32) -> i32 {
+    v.saturating_mul(Q16_ONE)
+}
+
+#[inline]
+pub const fn q16_to_int(v: i32) -> i32 {
+    v >> Q16_SHIFT
+}
+
+#[inline]
+pub const fn q16_mul(a: i32, b: i32) -> i32 {
+    (((a as i64) * (b as i64)) >> Q16_SHIFT) as i32
+}
+
+#[inline]
+pub const fn q16_div(a: i32, b: i32) -> i32 {
+    if b == 0 {
+        return 0;
+    }
+    (((a as i64) << Q16_SHIFT) / (b as i64)) as i32
+}
+
+#[inline]
+pub const fn q16_lerp(a: i32, b: i32, t_q16: i32) -> i32 {
+    let clamped = if t_q16 < 0 {
+        0
+    } else if t_q16 > Q16_ONE {
+        Q16_ONE
+    } else {
+        t_q16
+    };
+    a.saturating_add(q16_mul(b.saturating_sub(a), clamped))
+}
+
+/// Integer square root via Newton-Raphson (zero floating-point).
+pub fn isqrt_u32(n: u32) -> u32 {
+    if n < 2 {
+        return n;
+    }
+    let mut x = n;
+    let mut y = (x + 1) >> 1;
+    while y < x {
+        x = y;
+        y = (x + n / x) >> 1;
+    }
+    x
+}
+
+/// Quarter-wave sine LUT in Q16.16 (0..=90 deg in 16 steps).
+const SIN_Q16_LUT: [i32; 17] = [
+    0, 6424, 12785, 19024, 25080, 30893, 36410, 41576, 46341, 50660, 54491, 57798, 60547, 62714,
+    64277, 65220, 65536,
+];
+
+/// Fixed-point sine for angle in discrete degrees (`0..=359`), returning Q16.16 in `[-65536, 65536]`.
+pub fn q16_sin_deg(deg: i32) -> i32 {
+    let mut d = deg % 360;
+    if d < 0 {
+        d += 360;
+    }
+    let (quad, local) = (d / 90, d % 90);
+    let idx = (local * 16) / 90;
+    let frac = ((local * 16) % 90) * Q16_ONE / 90;
+    let (a, b) = match quad {
+        0 => (idx as usize, (idx + 1).min(16) as usize),
+        1 => ((16 - idx) as usize, (15 - idx).max(0) as usize),
+        2 => (idx as usize, (idx + 1).min(16) as usize),
+        _ => ((16 - idx) as usize, (15 - idx).max(0) as usize),
+    };
+    let mag = q16_lerp(SIN_Q16_LUT[a], SIN_Q16_LUT[b], frac);
+    if quad >= 2 { -mag } else { mag }
+}
+
+/// Fixed-point cosine for angle in discrete degrees.
+#[inline]
+pub fn q16_cos_deg(deg: i32) -> i32 {
+    q16_sin_deg(deg + 90)
+}
+
+/// ARGB8888 linear interpolation (`num / den`), pure integer math.
+#[inline]
+pub fn lerp_argb(c0: u32, c1: u32, num: i32, den: i32) -> u32 {
+    if den <= 0 || num <= 0 {
+        return c0;
+    }
+    if num >= den {
+        return c1;
+    }
+    let n = num as u32;
+    let d = den as u32;
+    let inv = d - n;
+    let a = (((c0 >> 24) & 0xFF) * inv + ((c1 >> 24) & 0xFF) * n) / d;
+    let r = (((c0 >> 16) & 0xFF) * inv + ((c1 >> 16) & 0xFF) * n) / d;
+    let g = (((c0 >> 8) & 0xFF) * inv + ((c1 >> 8) & 0xFF) * n) / d;
+    let b = ((c0 & 0xFF) * inv + (c1 & 0xFF) * n) / d;
+    (a << 24) | (r << 16) | (g << 8) | b
+}
+
+/// Source-over ARGB8888 alpha blend (`alpha` in `0..=255`).
+#[inline]
+pub fn blend_argb(dst: u32, src: u32, alpha: u8) -> u32 {
+    if alpha == 255 {
+        return src | 0xFF00_0000;
+    }
+    if alpha == 0 {
+        return dst;
+    }
+    let a = alpha as u32;
+    let inv = 255 - a;
+    let r = (((src >> 16) & 0xFF) * a + ((dst >> 16) & 0xFF) * inv) / 255;
+    let g = (((src >> 8) & 0xFF) * a + ((dst >> 8) & 0xFF) * inv) / 255;
+    let b = ((src & 0xFF) * a + (dst & 0xFF) * inv) / 255;
+    0xFF00_0000 | (r << 16) | (g << 8) | b
+}
+"""
 )
 
 reg(
     "crates/asutra-gui/src/font8x8.rs",
-    """
+    r"""
+#![deny(unsafe_op_in_unsafe_fn)]
+
 //! Pure `#![no_std]`, zero-heap embedded 8x8 ASCII bitmap font (0x20..=0x7E).
 //! Owned exclusively by `asutra-gui.aui` — never linked into `abanto-kernel.akb`.
 
@@ -11322,7 +13617,7 @@ pub const FONT8X8_ASCII: [[u8; 8]; 95] = [
     [0x0C, 0x3E, 0x03, 0x1E, 0x30, 0x1F, 0x0C, 0x00], // '$'
     [0x00, 0x63, 0x33, 0x18, 0x0C, 0x66, 0x63, 0x00], // '%'
     [0x1C, 0x36, 0x1C, 0x6E, 0x3B, 0x33, 0x6E, 0x00], // '&'
-    [0x06, 0x06, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00], // '\\''
+    [0x06, 0x06, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00], // '\''
     [0x18, 0x0C, 0x06, 0x06, 0x06, 0x0C, 0x18, 0x00], // '('
     [0x06, 0x0C, 0x18, 0x18, 0x18, 0x0C, 0x06, 0x00], // ')'
     [0x00, 0x66, 0x3C, 0xFF, 0x3C, 0x66, 0x00, 0x00], // '*'
@@ -11375,7 +13670,7 @@ pub const FONT8X8_ASCII: [[u8; 8]; 95] = [
     [0x33, 0x33, 0x33, 0x1E, 0x0C, 0x0C, 0x1E, 0x00], // 'Y'
     [0x7F, 0x63, 0x31, 0x18, 0x4C, 0x66, 0x7F, 0x00], // 'Z'
     [0x1E, 0x06, 0x06, 0x06, 0x06, 0x06, 0x1E, 0x00], // '['
-    [0x03, 0x06, 0x0C, 0x18, 0x30, 0x60, 0x40, 0x00], // '\\\\'
+    [0x03, 0x06, 0x0C, 0x18, 0x30, 0x60, 0x40, 0x00], // '\\'
     [0x1E, 0x18, 0x18, 0x18, 0x18, 0x18, 0x1E, 0x00], // ']'
     [0x08, 0x1C, 0x36, 0x63, 0x00, 0x00, 0x00, 0x00], // '^'
     [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF], // '_'
@@ -11420,865 +13715,2291 @@ pub fn glyph(ch: u8) -> [u8; 8] {
         FONT8X8_ASCII[0]
     }
 }
-""",
+
+#[inline]
+pub fn glyph_bits(ch: u8) -> [u8; 8] {
+    glyph(ch)
+}
+
+/// Computes exact horizontal pixel width of `bytes` at integer scale `scale`.
+#[inline]
+pub fn measure_text_px(bytes: &[u8], scale: i32) -> i32 {
+    let s = scale.max(1);
+    (bytes.len() as i32).saturating_mul(8).saturating_mul(s)
+}
+
+/// Clips `bytes` so rendered width never exceeds `max_px_w`.
+#[inline]
+pub fn clip_text_fit<'a>(bytes: &'a [u8], max_px_w: i32, scale: i32) -> &'a [u8] {
+    if max_px_w <= 0 {
+        return b"";
+    }
+    let adv = 8 * scale.max(1);
+    let max_chars = (max_px_w / adv).max(0) as usize;
+    if bytes.len() <= max_chars {
+        bytes
+    } else {
+        &bytes[..max_chars]
+    }
+}
+"""
 )
 
 reg(
-    "crates/asutra-gui/src/compositor.rs",
-    r"""
-//! Zero-Heap 2D/3D Cyber-Slate Desktop Compositor (`asutra-gui.aui`).
-//! Renders interactive `.aep` sandboxed app windows (`terminal.aep`, `firefox.aep`),
-//! hardware cursor driven by `SpscRing<IpcMessage, 64>` HID events, taskbar, and
-//! live `KernelTelemetryView` using the embedded `font8x8` bitmap font.
+    "crates/asutra-gui/src/layout.rs",
+    """
+#![deny(unsafe_op_in_unsafe_fn)]
 
-use crate::{aep_loader, font8x8};
-use abanto_abi::{
-    DeviceClass, FbInfo, IpcMessage, IsaKind, KernelTelemetryView, SpscRing, HID_OP_HOTPLUG,
-    HID_OP_KEY, HID_OP_MOUSE, MAX_TELEMETRY_NODES,
-};
-use core::cell::UnsafeCell;
+//! Responsive Geometric Layout Primitives & Switchable Desktop Shell Paradigms
+//! (`macOS Dock`, `Windows 11 Bar`, `Hyprland Tile`) ported from v8.0 `layout/mod.rs`
+//! and `shell_modes.rs`. Zero heap, pure integer coordinates.
 
-pub const MAX_WINDOWS: usize = 16;
+pub const TOPBAR_H: i32 = 30;
+pub const DOCK_H: i32 = 52;
+pub const WIN11_TASKBAR_H: i32 = 34;
+pub const TITLE_H: i32 = 26;
+pub const MIN_WIN_W: i32 = 260;
+pub const MIN_WIN_H: i32 = 160;
+pub const MAX_DOCK_ITEMS: usize = 10;
+pub const WIN11_PINNED_COUNT: usize = 8;
+pub const CORNER_RADIUS_DEFAULT: u8 = 8;
+pub const WORKSPACE_COUNT: usize = 4;
 
-// Dark cyber-slate palette (#0B1120 desktop, #0F172A topbar, #111827 window surface)
-const COL_BG: u32 = 0x000B_1120;
-const COL_GRID: u32 = 0x0013_1C31;
-const COL_TOPBAR: u32 = 0x000F_172A;
-const COL_BORDER: u32 = 0x0033_4155;
-const COL_WIN_BODY: u32 = 0x0011_1827;
-const COL_CARD: u32 = 0x0018_2234;
-const COL_SKY: u32 = 0x000E_A5E9;
-const COL_EMERALD: u32 = 0x0010_B981;
-const COL_AMBER: u32 = 0x00F5_9E0B;
-const COL_VIOLET: u32 = 0x008B_5CF6;
-const COL_SLATE_TXT: u32 = 0x0094_A3B8;
-const COL_WHITE: u32 = 0x00F8_FAFC;
-const COL_MUTED_RED: u32 = 0x00EF_4444;
-
+#[derive(Copy, Clone, Eq, PartialEq)]
 #[repr(C)]
-#[derive(Clone, Copy)]
-pub struct WindowSurface {
-    pub id: u16,
-    pub visible: u8,
-    pub z_order: u8,
+pub struct Rect {
     pub x: i32,
     pub y: i32,
-    pub w: u32,
-    pub h: u32,
-    pub depth_z: i32,
-    pub accent_argb: u32,
+    pub w: i32,
+    pub h: i32,
 }
 
-impl WindowSurface {
-    const fn empty() -> Self {
-        Self { id: 0, visible: 0, z_order: 0, x: 0, y: 0, w: 0, h: 0, depth_z: 0, accent_argb: 0 }
+impl Rect {
+    pub const ZERO: Self = Self { x: 0, y: 0, w: 0, h: 0 };
+
+    #[inline]
+    pub const fn new(x: i32, y: i32, w: i32, h: i32) -> Self {
+        Self { x, y, w, h }
     }
-}
 
-struct CompositorState {
-    initialized: u8,
-    width: u32,
-    height: u32,
-    cursor_x: i32,
-    cursor_y: i32,
-    last_drawn_cx: i32,
-    last_drawn_cy: i32,
-    cursor_saved_valid: u8,
-    cursor_saved: [u32; 144],
-    hid_count: u32,
-    hotplug_count: u32,
-    last_key: u8,
-    typed_len: usize,
-    typed_buf: [u8; 44],
-    windows: [WindowSurface; MAX_WINDOWS],
-}
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.w <= 0 || self.h <= 0
+    }
 
-struct SyncCompositor(UnsafeCell<CompositorState>);
+    #[inline]
+    pub const fn right(&self) -> i32 {
+        self.x.saturating_add(self.w)
+    }
 
-// SAFETY: Owned exclusively by the independent GUI compositor module.
-unsafe impl Sync for SyncCompositor {}
+    #[inline]
+    pub const fn bottom(&self) -> i32 {
+        self.y.saturating_add(self.h)
+    }
 
-static COMP: SyncCompositor = SyncCompositor(UnsafeCell::new(CompositorState {
-    initialized: 0,
-    width: 0,
-    height: 0,
-    cursor_x: 420,
-    cursor_y: 260,
-    last_drawn_cx: 420,
-    last_drawn_cy: 260,
-    cursor_saved_valid: 0,
-    cursor_saved: [0; 144],
-    hid_count: 0,
-    hotplug_count: 0,
-    last_key: b'_',
-    typed_len: 0,
-    typed_buf: [0; 44],
-    windows: [WindowSurface::empty(); MAX_WINDOWS],
-}));
+    #[inline]
+    pub const fn contains(&self, px: i32, py: i32) -> bool {
+        px >= self.x && px < self.x.saturating_add(self.w) && py >= self.y && py < self.y.saturating_add(self.h)
+    }
 
-pub fn is_initialized() -> bool {
-    // SAFETY: Single compositor thread.
-    let st = unsafe { &*COMP.0.get() };
-    st.initialized != 0
-}
+    #[inline]
+    pub fn intersects(&self, other: Self) -> bool {
+        if self.is_empty() || other.is_empty() {
+            return false;
+        }
+        self.x < other.right()
+            && self.right() > other.x
+            && self.y < other.bottom()
+            && self.bottom() > other.y
+    }
 
-pub fn init(fb: &FbInfo) {
-    // SAFETY: Single compositor thread.
-    let st = unsafe { &mut *COMP.0.get() };
-    st.initialized = 1;
-    st.width = fb.width;
-    st.height = fb.height;
-    st.cursor_x = (fb.width / 2) as i32;
-    st.cursor_y = (fb.height / 2) as i32;
-    st.last_drawn_cx = st.cursor_x;
-    st.last_drawn_cy = st.cursor_y;
-    st.cursor_saved_valid = 0;
-
-    let pad: u32 = if fb.width >= 960 { 20 } else { 10 };
-    let top_y: u32 = 38;
-    let bottom_bar: u32 = 30;
-    let avail_w = fb.width.saturating_sub(pad * 3);
-    let left_w = (avail_w * 42) / 100;
-    let right_w = avail_w.saturating_sub(left_w);
-    let total_h = fb.height.saturating_sub(top_y + bottom_bar + 12);
-    let term_h = (total_h * 52) / 100;
-    let ff_h = total_h.saturating_sub(term_h + 10);
-
-    // Window 0: AK v9.0 Live Architecture & Telemetry (Left Column)
-    st.windows[0] = WindowSurface {
-        id: 1,
-        visible: 1,
-        z_order: 1,
-        x: pad as i32,
-        y: top_y as i32,
-        w: left_w,
-        h: total_h,
-        depth_z: 10,
-        accent_argb: COL_SKY,
-    };
-    // Window 1: terminal.aep [Ring-3 Sandbox | PID 5]
-    st.windows[1] = WindowSurface {
-        id: 2,
-        visible: 1,
-        z_order: 2,
-        x: (pad * 2 + left_w) as i32,
-        y: top_y as i32,
-        w: right_w,
-        h: term_h,
-        depth_z: 20,
-        accent_argb: COL_EMERALD,
-    };
-    // Window 2: firefox.aep [Ring-3 Sandbox | PID 4]
-    st.windows[2] = WindowSurface {
-        id: 3,
-        visible: 1,
-        z_order: 3,
-        x: (pad * 2 + left_w) as i32,
-        y: (top_y + term_h + 10) as i32,
-        w: right_w,
-        h: ff_h,
-        depth_z: 30,
-        accent_argb: COL_VIOLET,
-    };
-}
-
-/// Drains HID pointer, keyboard, and hot-plug events from Ring-0 `SpscRing`.
-/// Returns `true` if visible state changed and a dirty redraw is required.
-pub fn process_hid_ring(ring: &SpscRing<IpcMessage, 64>) -> bool {
-    // SAFETY: Single compositor thread.
-    let st = unsafe { &mut *COMP.0.get() };
-    let mut dirty = false;
-    while let Some(msg) = ring.pop() {
-        st.hid_count = st.hid_count.saturating_add(1);
-        if msg.opcode == HID_OP_MOUSE {
-            let max_x = st.width.saturating_sub(14) as i32;
-            let max_y = st.height.saturating_sub(16) as i32;
-            if (msg.payload[0] & (1u64 << 40)) != 0 {
-                let dx = ((msg.payload[0] & 0xFFFF) as u16) as i16 as i32;
-                let dy = (((msg.payload[0] >> 16) & 0xFFFF) as u16) as i16 as i32;
-                st.cursor_x = st.cursor_x.saturating_add(dx).clamp(4, max_x.max(4));
-                st.cursor_y = st.cursor_y.saturating_add(dy).clamp(4, max_y.max(4));
-            } else {
-                let nx = (msg.arg0 as i32).clamp(4, max_x.max(4));
-                let ny = (msg.arg1 as i32).clamp(4, max_y.max(4));
-                st.cursor_x = nx;
-                st.cursor_y = ny;
-            }
-            dirty = true;
-        } else if msg.opcode == HID_OP_KEY {
-            let ch = (msg.arg0 & 0x7F) as u8;
-            if ch == 0x08 || ch == 0x7F {
-                if st.typed_len > 0 {
-                    st.typed_len -= 1;
-                }
-                dirty = true;
-            } else if ch == b'\r' || ch == b'\n' {
-                st.typed_len = 0;
-                st.last_key = b'>';
-                dirty = true;
-            } else if (0x20..=0x7E).contains(&ch) {
-                st.last_key = ch;
-                if st.typed_len >= st.typed_buf.len() {
-                    st.typed_len = 0;
-                }
-                st.typed_buf[st.typed_len] = ch;
-                st.typed_len += 1;
-                dirty = true;
-            }
-        } else if msg.opcode == HID_OP_HOTPLUG {
-            st.hotplug_count = st.hotplug_count.saturating_add(1);
-            dirty = true;
+    #[inline]
+    pub fn intersection(&self, other: Self) -> Self {
+        let x1 = self.x.max(other.x);
+        let y1 = self.y.max(other.y);
+        let x2 = self.right().min(other.right());
+        let y2 = self.bottom().min(other.bottom());
+        if x2 <= x1 || y2 <= y1 {
+            Self::ZERO
+        } else {
+            Self { x: x1, y: y1, w: x2 - x1, h: y2 - y1 }
         }
     }
-    dirty
+
+    #[inline]
+    pub fn union(&self, other: Self) -> Self {
+        if self.is_empty() {
+            return other;
+        }
+        if other.is_empty() {
+            return *self;
+        }
+        let x1 = self.x.min(other.x);
+        let y1 = self.y.min(other.y);
+        let x2 = self.right().max(other.right());
+        let y2 = self.bottom().max(other.bottom());
+        Self { x: x1, y: y1, w: x2 - x1, h: y2 - y1 }
+    }
+
+    #[inline]
+    pub fn inset(&self, pad: i32) -> Self {
+        let w = self.w.saturating_sub(pad.saturating_mul(2)).max(0);
+        let h = self.h.saturating_sub(pad.saturating_mul(2)).max(0);
+        Self { x: self.x.saturating_add(pad), y: self.y.saturating_add(pad), w, h }
+    }
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub enum DockTarget {
+    Overview,
+    Telemetry,
+    Explorer,
+    Terminal,
+    ApmCenter,
+    Chrome,
+    Firefox,
+    RecycleBin,
+    Palette,
+    Personalize,
+}
+
+#[derive(Copy, Clone)]
+pub struct DockItem {
+    pub target: DockTarget,
+    pub badge: &'static [u8],
+    pub label: &'static [u8],
+    pub fill: u32,
+    pub accent: u32,
+}
+
+pub const DOCK_ITEMS: [DockItem; MAX_DOCK_ITEMS] = [
+    DockItem { target: DockTarget::Overview, badge: b"3D", label: b"Overview", fill: 0xFF1E_40AF, accent: 0xFF38_BDF8 },
+    DockItem { target: DockTarget::Telemetry, badge: b"AK9", label: b"Telem", fill: 0xFF0C_4A6E, accent: 0xFF0E_A5E9 },
+    DockItem { target: DockTarget::Explorer, badge: b"FILE", label: b"Files", fill: 0xFF1D_4ED8, accent: 0xFF60_A5FA },
+    DockItem { target: DockTarget::Terminal, badge: b">_", label: b"Term", fill: 0xFF0F_172A, accent: 0xFF10_B981 },
+    DockItem { target: DockTarget::ApmCenter, badge: b"AEP", label: b"Apps", fill: 0xFF06_5F46, accent: 0xFF34_D399 },
+    DockItem { target: DockTarget::Chrome, badge: b"CHR", label: b"Chrome", fill: 0xFF1D_4ED8, accent: 0xFFFA_CC15 },
+    DockItem { target: DockTarget::Firefox, badge: b"FF", label: b"Firefox", fill: 0xFF9A_3412, accent: 0xFFFB_923C },
+    DockItem { target: DockTarget::RecycleBin, badge: b"BIN", label: b"Trash", fill: 0xFF4C_1D95, accent: 0xFFA7_8BFA },
+    DockItem { target: DockTarget::Palette, badge: b"CMD", label: b"Ctrl+K", fill: 0xFF1E_293B, accent: 0xFF93_C5FD },
+    DockItem { target: DockTarget::Personalize, badge: b"XML", label: b"Themes", fill: 0xFF0F_766E, accent: 0xFF2D_D4BF },
+];
+
+pub const WIN11_PINNED_ITEMS: [DockItem; WIN11_PINNED_COUNT] = [
+    DockItem { target: DockTarget::Telemetry, badge: b"AK9", label: b"Telem", fill: 0xFF0C_4A6E, accent: 0xFF0E_A5E9 },
+    DockItem { target: DockTarget::Terminal, badge: b">_", label: b"Term", fill: 0xFF0F_172A, accent: 0xFF10_B981 },
+    DockItem { target: DockTarget::Firefox, badge: b"FF", label: b"Firefox", fill: 0xFF9A_3412, accent: 0xFFFB_923C },
+    DockItem { target: DockTarget::Explorer, badge: b"FILE", label: b"Files", fill: 0xFF1D_4ED8, accent: 0xFF60_A5FA },
+    DockItem { target: DockTarget::ApmCenter, badge: b"AEP", label: b"AEP8", fill: 0xFF06_5F46, accent: 0xFF34_D399 },
+    DockItem { target: DockTarget::RecycleBin, badge: b"BIN", label: b"Trash", fill: 0xFF4C_1D95, accent: 0xFFA7_8BFA },
+    DockItem { target: DockTarget::Personalize, badge: b"XML", label: b"Theme", fill: 0xFF0F_766E, accent: 0xFF2D_D4BF },
+    DockItem { target: DockTarget::Overview, badge: b"3D", label: b"3D", fill: 0xFF1E_40AF, accent: 0xFF38_BDF8 },
+];
+
+/// Active desktop shell paradigm (switchable live without closing `.aep` windows).
+#[derive(Copy, Clone, Eq, PartialEq)]
+#[repr(u8)]
+pub enum ShellParadigm {
+    MacOsDock = 0,
+    Windows11Bar = 1,
+    HyprlandTile = 2,
+}
+
+impl ShellParadigm {
+    #[inline]
+    pub fn name_bytes(self) -> &'static [u8] {
+        match self {
+            ShellParadigm::MacOsDock => b"MACOS",
+            ShellParadigm::Windows11Bar => b"WIN11",
+            ShellParadigm::HyprlandTile => b"HYPRLAND",
+        }
+    }
+
+    #[inline]
+    pub fn from_action(act: &[u8]) -> Option<Self> {
+        if act == b"shell:macos" {
+            Some(ShellParadigm::MacOsDock)
+        } else if act == b"shell:win11" {
+            Some(ShellParadigm::Windows11Bar)
+        } else if act == b"shell:hyprland" {
+            Some(ShellParadigm::HyprlandTile)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn cycle(self) -> Self {
+        match self {
+            ShellParadigm::MacOsDock => ShellParadigm::Windows11Bar,
+            ShellParadigm::Windows11Bar => ShellParadigm::HyprlandTile,
+            ShellParadigm::HyprlandTile => ShellParadigm::MacOsDock,
+        }
+    }
+
+    #[inline]
+    pub fn has_topbar(self) -> bool {
+        matches!(self, ShellParadigm::MacOsDock | ShellParadigm::HyprlandTile)
+    }
+
+    #[inline]
+    pub fn has_macos_dock(self) -> bool {
+        matches!(self, ShellParadigm::MacOsDock)
+    }
+
+    #[inline]
+    pub fn has_win11_bar(self) -> bool {
+        matches!(self, ShellParadigm::Windows11Bar)
+    }
+
+    #[inline]
+    pub fn top_inset(self) -> i32 {
+        if self.has_topbar() { TOPBAR_H } else { 0 }
+    }
+
+    #[inline]
+    pub fn bottom_inset(self) -> i32 {
+        match self {
+            ShellParadigm::MacOsDock => DOCK_H,
+            ShellParadigm::Windows11Bar => WIN11_TASKBAR_H,
+            ShellParadigm::HyprlandTile => 0,
+        }
+    }
 }
 
 #[inline]
-fn get_pixel(fb: &FbInfo, x: i32, y: i32) -> u32 {
-    if x < 0 || y < 0 || (x as u32) >= fb.width || (y as u32) >= fb.height {
-        return COL_BG;
-    }
-    let idx = (y as usize) * (fb.stride_pixels as usize) + (x as usize);
-    let max_px = (fb.size_bytes / 4) as usize;
-    if idx < max_px {
-        let base = fb.phys_addr as *const u32;
-        // SAFETY: Bounded strictly by `max_px` derived from `fb.size_bytes`.
-        unsafe { core::ptr::read_volatile(base.add(idx)) }
-    } else {
-        COL_BG
+pub fn dock_container_rect(screen_w: i32, screen_h: i32) -> Rect {
+    let slot_step = 50i32;
+    let pad = 16i32;
+    let dock_w = ((MAX_DOCK_ITEMS as i32) * slot_step + pad).min((screen_w - 24).max(280));
+    Rect {
+        x: ((screen_w - dock_w) / 2).max(12),
+        y: screen_h - DOCK_H + 4,
+        w: dock_w,
+        h: DOCK_H - 8,
     }
 }
 
 #[inline]
-fn put_pixel(fb: &FbInfo, x: i32, y: i32, color: u32) {
-    if x < 0 || y < 0 || (x as u32) >= fb.width || (y as u32) >= fb.height {
-        return;
-    }
-    let idx = (y as usize) * (fb.stride_pixels as usize) + (x as usize);
-    let max_px = (fb.size_bytes / 4) as usize;
-    if idx < max_px {
-        let base = fb.phys_addr as *mut u32;
-        // SAFETY: Bounded strictly by `max_px` derived from `fb.size_bytes`.
-        unsafe { core::ptr::write_volatile(base.add(idx), color) };
-    }
-}
-
-fn fill_rect(fb: &FbInfo, x: i32, y: i32, w: u32, h: u32, color: u32) {
-    let mut dy = 0u32;
-    while dy < h {
-        let py = y + dy as i32;
-        if py >= 0 && (py as u32) < fb.height {
-            let mut dx = 0u32;
-            while dx < w {
-                put_pixel(fb, x + dx as i32, py, color);
-                dx += 1;
-            }
-        }
-        dy += 1;
+pub fn dock_item_rect(screen_w: i32, screen_h: i32, idx: usize) -> Rect {
+    let cont = dock_container_rect(screen_w, screen_h);
+    let inner_w = (cont.w - 16).max(100);
+    let step = (inner_w / (MAX_DOCK_ITEMS as i32)).max(24);
+    let icon_w = (step - 6).clamp(22, 44);
+    let x_pad = (cont.w - step * (MAX_DOCK_ITEMS as i32)) / 2;
+    Rect {
+        x: cont.x + x_pad + (idx as i32) * step + (step - icon_w) / 2,
+        y: cont.y + 6,
+        w: icon_w,
+        h: 32,
     }
 }
 
-fn stroke_rect(fb: &FbInfo, x: i32, y: i32, w: u32, h: u32, color: u32) {
-    if w == 0 || h == 0 {
-        return;
-    }
-    fill_rect(fb, x, y, w, 1, color);
-    fill_rect(fb, x, y + (h as i32) - 1, w, 1, color);
-    fill_rect(fb, x, y, 1, h, color);
-    fill_rect(fb, x + (w as i32) - 1, y, 1, h, color);
+#[inline]
+pub fn topbar_overview_rect() -> Rect {
+    Rect { x: 8, y: 4, w: 66, h: TOPBAR_H - 8 }
 }
 
-fn draw_char(fb: &FbInfo, x: i32, y: i32, ch: u8, color: u32, scale: i32) {
-    let bits = font8x8::glyph(ch);
-    let mut row = 0usize;
-    while row < 8 {
-        let b = bits[row];
-        let mut col = 0usize;
-        while col < 8 {
-            if (b & (1 << col)) != 0 {
-                let mut sy = 0;
-                while sy < scale {
-                    let mut sx = 0;
-                    while sx < scale {
-                        put_pixel(
-                            fb,
-                            x + (col as i32) * scale + sx,
-                            y + (row as i32) * scale + sy,
-                            color,
-                        );
-                        sx += 1;
-                    }
-                    sy += 1;
-                }
-            }
-            col += 1;
-        }
-        row += 1;
-    }
+#[inline]
+pub fn topbar_workspace_rect(ws: usize) -> Rect {
+    Rect { x: 80 + (ws as i32) * 26, y: 4, w: 22, h: TOPBAR_H - 8 }
 }
 
-fn draw_text(fb: &FbInfo, x: i32, y: i32, text: &[u8], color: u32, scale: i32) {
-    let advance = 8 * scale;
-    let mut cx = x;
-    let mut i = 0usize;
-    while i < text.len() {
-        draw_char(fb, cx, y, text[i], color, scale);
-        cx += advance;
-        i += 1;
-    }
+#[inline]
+pub fn topbar_layout_rect() -> Rect {
+    Rect { x: 192, y: 4, w: 72, h: TOPBAR_H - 8 }
 }
 
-fn push_bytes(buf: &mut [u8], pos: &mut usize, src: &[u8]) {
-    let mut i = 0usize;
-    while i < src.len() && *pos < buf.len() {
-        buf[*pos] = src[i];
-        *pos += 1;
-        i += 1;
-    }
+#[inline]
+pub fn topbar_shell_rect() -> Rect {
+    Rect { x: 270, y: 4, w: 74, h: TOPBAR_H - 8 }
 }
 
-fn push_u64_dec(buf: &mut [u8], pos: &mut usize, mut val: u64) {
-    let mut tmp = [0u8; 20];
-    if val == 0 {
-        push_bytes(buf, pos, b"0");
-        return;
-    }
-    let mut n = 0usize;
-    while val > 0 && n < tmp.len() {
-        tmp[n] = b'0' + (val % 10) as u8;
-        val /= 10;
-        n += 1;
-    }
-    while n > 0 {
-        n -= 1;
-        push_bytes(buf, pos, &[tmp[n]]);
-    }
+#[inline]
+pub fn topbar_palette_rect() -> Rect {
+    Rect { x: 350, y: 4, w: 68, h: TOPBAR_H - 8 }
 }
 
-fn push_hex(buf: &mut [u8], pos: &mut usize, val: u64, digits: usize) {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut shift = digits.saturating_mul(4);
-    while shift > 0 {
-        shift -= 4;
-        let nib = ((val >> shift) & 0xF) as usize;
-        push_bytes(buf, pos, &[HEX[nib]]);
-    }
+#[inline]
+pub fn topbar_theme_rect(screen_w: i32) -> Rect {
+    Rect { x: (screen_w - 162).max(428), y: 4, w: 72, h: TOPBAR_H - 8 }
 }
 
-fn isa_label(isa: IsaKind) -> &'static [u8] {
-    match isa {
-        IsaKind::X86_64 => b"x86_64",
-        IsaKind::AArch64 => b"AArch64",
-        IsaKind::RiscV64 => b"RISC-V 64",
-        IsaKind::Unknown => b"UNKNOWN",
-    }
+#[inline]
+pub fn topbar_trash_rect(screen_w: i32) -> Rect {
+    Rect { x: (screen_w - 82).max(504), y: 4, w: 72, h: TOPBAR_H - 8 }
 }
 
-fn class_label(cls: DeviceClass) -> &'static [u8] {
-    match cls {
-        DeviceClass::StorageNvme => b"NVME",
-        DeviceClass::StorageAhci => b"AHCI",
-        DeviceClass::StorageUfs => b"UFS ",
-        DeviceClass::UsbXhci => b"XHCI",
-        DeviceClass::UsbHid => b"HID ",
-        DeviceClass::NetworkEth => b"ETH ",
-        DeviceClass::NetworkWifi => b"WIFI",
-        DeviceClass::DisplayGpu => b"GPU ",
-        DeviceClass::Audio => b"AUD ",
-        DeviceClass::I2cBus => b"I2C ",
-        DeviceClass::InterruptCtrl => b"INTC",
-        DeviceClass::Timer => b"TMR ",
-        DeviceClass::PcieBridge => b"BRG ",
-        DeviceClass::Unknown => b"DEV ",
-    }
+#[inline]
+pub fn win11_taskbar_rect(screen_w: i32, screen_h: i32) -> Rect {
+    Rect { x: 0, y: screen_h - WIN11_TASKBAR_H, w: screen_w, h: WIN11_TASKBAR_H }
 }
 
-fn draw_window_chrome(fb: &FbInfo, win: &WindowSurface, title: &[u8]) {
-    fill_rect(fb, win.x, win.y, win.w, win.h, COL_WIN_BODY);
-    fill_rect(fb, win.x, win.y, win.w, 26, win.accent_argb);
-    stroke_rect(fb, win.x, win.y, win.w, win.h, COL_BORDER);
-    draw_text(fb, win.x + 10, win.y + 9, title, COL_WHITE, 1);
-
-    let cy = win.y + 8;
-    fill_rect(fb, win.x + win.w as i32 - 48, cy, 10, 10, COL_EMERALD);
-    fill_rect(fb, win.x + win.w as i32 - 33, cy, 10, 10, COL_AMBER);
-    fill_rect(fb, win.x + win.w as i32 - 18, cy, 10, 10, COL_MUTED_RED);
+#[inline]
+pub fn win11_pinned_rect(screen_w: i32, screen_h: i32, idx: usize) -> Rect {
+    let total_w = (WIN11_PINNED_COUNT as i32) * 44;
+    let start_x = ((screen_w - total_w) / 2).max(90);
+    Rect { x: start_x + (idx as i32) * 44, y: screen_h - WIN11_TASKBAR_H + 5, w: 40, h: 24 }
 }
 
-fn draw_telemetry_window(fb: &FbInfo, win: &WindowSurface, tel: &KernelTelemetryView) {
-    draw_window_chrome(fb, win, b"AK v9.0 Hardware Telemetry");
-
-    let lx = win.x + 12;
-    let mut y = win.y + 36;
-    let max_y = win.y + win.h as i32 - 12;
-    let mut line = [0u8; 96];
-
-    fill_rect(fb, lx, y, win.w.saturating_sub(24), 38, 0x000C_4A6E);
-    stroke_rect(fb, lx, y, win.w.saturating_sub(24), 38, COL_SKY);
-    draw_text(
-        fb,
-        lx + 8,
-        y + 6,
-        b"KERNEL FORMAT: AKB9-IR (ZERO PRE-COMPILED MACHINE CODE)",
-        COL_WHITE,
-        1,
-    );
-    let mut synth_line = [0u8; 80];
-    let mut sn = 0usize;
-    push_bytes(&mut synth_line, &mut sn, b"CODE SYNTHESIS: LIVE JIT/AOT EMITTED FOR ");
-    push_bytes(&mut synth_line, &mut sn, isa_label(tel.isa));
-    draw_text(fb, lx + 8, y + 22, &synth_line[..sn], COL_EMERALD, 1);
-    y += 46;
-
-    let mut n = 0usize;
-    push_bytes(&mut line, &mut n, b"SYNTHESIZED BYTES: ");
-    push_u64_dec(&mut line, &mut n, tel.synthesized_bytes as u64);
-    push_bytes(&mut line, &mut n, b" B  NATIVE CACHE: ");
-    push_bytes(
-        &mut line,
-        &mut n,
-        match tel.cache_status {
-            2 => b"HIT (AKNC9)",
-            1 => b"READY",
-            _ => b"BYPASS",
-        },
-    );
-    draw_text(fb, lx, y, &line[..n], COL_EMERALD, 1);
-    y += 15;
-
-    n = 0;
-    push_bytes(&mut line, &mut n, b"IR STREAM  : ");
-    push_u64_dec(&mut line, &mut n, tel.ir_inst_count as u64);
-    push_bytes(&mut line, &mut n, b" insts  CRC32: 0x");
-    push_hex(&mut line, &mut n, tel.ir_crc32 as u64, 8);
-    draw_text(fb, lx, y, &line[..n], COL_SKY, 1);
-    y += 15;
-
-    n = 0;
-    push_bytes(&mut line, &mut n, b"SMP CORES  : ");
-    push_u64_dec(&mut line, &mut n, tel.smp_cpu_count as u64);
-    push_bytes(&mut line, &mut n, b"  MMU PAGES: ");
-    push_u64_dec(&mut line, &mut n, tel.mmu_mapped_pages as u64);
-    draw_text(fb, lx, y, &line[..n], COL_WHITE, 1);
-    y += 15;
-
-    n = 0;
-    push_bytes(&mut line, &mut n, b"INTC IRQS  : ");
-    push_u64_dec(&mut line, &mut n, tel.irq_vectors_configured as u64);
-    push_bytes(&mut line, &mut n, b"  ADM8 BOUND: ");
-    push_u64_dec(&mut line, &mut n, tel.bound_drivers as u64);
-    draw_text(fb, lx, y, &line[..n], COL_EMERALD, 1);
-    y += 15;
-
-    n = 0;
-    push_bytes(&mut line, &mut n, b"AFS24 GEN  : v");
-    push_u64_dec(&mut line, &mut n, tel.afs24_generation as u64);
-    push_bytes(&mut line, &mut n, b"  RAM: ");
-    push_u64_dec(&mut line, &mut n, tel.total_ram_mb);
-    push_bytes(&mut line, &mut n, b" MB  KASLR: ");
-    push_bytes(&mut line, &mut n, if tel.kaslr_active != 0 { b"ON" } else { b"OFF" });
-    draw_text(fb, lx, y, &line[..n], COL_WHITE, 1);
-    y += 15;
-
-    n = 0;
-    push_bytes(&mut line, &mut n, b"ECAM BASE  : 0x");
-    push_hex(&mut line, &mut n, tel.ecam_base, 16);
-    draw_text(fb, lx, y, &line[..n], COL_SLATE_TXT, 1);
-    y += 15;
-
-    n = 0;
-    push_bytes(&mut line, &mut n, b"INTC/TIMER : 0x");
-    push_hex(&mut line, &mut n, tel.intc_base, 8);
-    push_bytes(&mut line, &mut n, b" / 0x");
-    push_hex(&mut line, &mut n, tel.timer_base, 8);
-    draw_text(fb, lx, y, &line[..n], COL_SLATE_TXT, 1);
-    y += 15;
-
-    n = 0;
-    push_bytes(&mut line, &mut n, b"AHWP9 NODES: ");
-    push_u64_dec(&mut line, &mut n, tel.node_count as u64);
-    push_bytes(&mut line, &mut n, b"  CRC32: 0x");
-    push_hex(&mut line, &mut n, tel.profile_crc32 as u64, 8);
-    draw_text(fb, lx, y, &line[..n], COL_SKY, 1);
-    y += 18;
-
-    if y + 14 < max_y {
-        fill_rect(fb, lx, y, win.w.saturating_sub(24), 1, COL_BORDER);
-        y += 6;
-        draw_text(fb, lx, y, b"BDF      CLS   BAR0 PHYS           IRQ", COL_EMERALD, 1);
-        y += 14;
-
-        let shown = (tel.node_count as usize).min(MAX_TELEMETRY_NODES);
-        let mut i = 0usize;
-        while i < shown && y + 10 < max_y {
-            let nd = tel.nodes[i];
-            n = 0;
-            push_hex(&mut line, &mut n, nd.bus as u64, 2);
-            push_bytes(&mut line, &mut n, b":");
-            push_hex(&mut line, &mut n, nd.dev as u64, 2);
-            push_bytes(&mut line, &mut n, b".");
-            push_hex(&mut line, &mut n, nd.func as u64, 1);
-            push_bytes(&mut line, &mut n, b"  ");
-            push_bytes(&mut line, &mut n, class_label(nd.logical_class));
-            push_bytes(&mut line, &mut n, b"  0x");
-            push_hex(&mut line, &mut n, nd.bar0_phys, 16);
-            push_bytes(&mut line, &mut n, b"  ");
-            push_u64_dec(&mut line, &mut n, nd.irq_vector as u64);
-            draw_text(fb, lx, y, &line[..n], COL_WHITE, 1);
-            y += 13;
-            i += 1;
-        }
-    }
+#[inline]
+pub fn win11_shell_switch_rect(screen_h: i32) -> Rect {
+    Rect { x: 8, y: screen_h - WIN11_TASKBAR_H + 5, w: 72, h: 24 }
 }
 
-fn draw_terminal_window(
-    fb: &FbInfo,
-    win: &WindowSurface,
-    tel: &KernelTelemetryView,
-    st: &CompositorState,
-) {
-    draw_window_chrome(fb, win, b"terminal.aep  [Ring-3 Sandbox | PID 5]");
-
-    let lx = win.x + 12;
-    let mut y = win.y + 36;
-    let mut line = [0u8; 96];
-
-    draw_text(fb, lx, y, b"ASUTRA-GUI v9.0 Desktop -> Independent Shell", COL_SKY, 1);
-    y += 16;
-    draw_text(fb, lx, y, b"$ abanto-ctl --verify-isolation", COL_EMERALD, 1);
-    y += 15;
-    draw_text(fb, lx, y, b"  Kernel!=OS!=GUI: PASS (GUI ABI v9 Cap FB_PRESENT)", COL_WHITE, 1);
-    y += 15;
-
-    let mut n = 0usize;
-    push_bytes(&mut line, &mut n, b"  AFS24 Persist : ahwp9+aknc9 gen=");
-    push_u64_dec(&mut line, &mut n, tel.afs24_generation as u64);
-    push_bytes(&mut line, &mut n, b" tasks=");
-    push_u64_dec(&mut line, &mut n, tel.active_tasks as u64);
-    draw_text(fb, lx, y, &line[..n], COL_SLATE_TXT, 1);
-    y += 15;
-
-    n = 0;
-    push_bytes(&mut line, &mut n, b"  HID SpscRing  : rx=");
-    push_u64_dec(&mut line, &mut n, st.hid_count as u64);
-    push_bytes(&mut line, &mut n, b" hotplug=");
-    push_u64_dec(&mut line, &mut n, st.hotplug_count as u64);
-    push_bytes(&mut line, &mut n, b" key='");
-    push_bytes(&mut line, &mut n, &[st.last_key]);
-    push_bytes(&mut line, &mut n, b"'");
-    draw_text(fb, lx, y, &line[..n], COL_AMBER, 1);
-    y += 15;
-
-    n = 0;
-    push_bytes(&mut line, &mut n, b"  MMU UC Guard  : ");
-    push_bytes(&mut line, &mut n, if tel.mmu_isolated != 0 { b"ACTIVE" } else { b"INIT" });
-    push_bytes(&mut line, &mut n, b"   INTC+Timer: ");
-    push_bytes(&mut line, &mut n, if tel.intc_timer_ready != 0 { b"ONLINE" } else { b"WAIT" });
-    draw_text(fb, lx, y, &line[..n], COL_EMERALD, 1);
-    y += 18;
-
-    if y + 16 < win.y + win.h as i32 {
-        n = 0;
-        push_bytes(&mut line, &mut n, b"abanto@ak9:/system$ ");
-        if st.typed_len > 0 {
-            push_bytes(&mut line, &mut n, &st.typed_buf[..st.typed_len]);
-        } else {
-            push_bytes(&mut line, &mut n, b"_");
-        }
-        draw_text(fb, lx, y, &line[..n], COL_WHITE, 1);
-    }
+#[inline]
+pub fn win11_ws_rect(screen_w: i32, screen_h: i32, ws: usize) -> Rect {
+    let base = (screen_w - 120).max(460);
+    Rect { x: base + (ws as i32) * 26, y: screen_h - WIN11_TASKBAR_H + 5, w: 22, h: 24 }
 }
 
-fn draw_terminal_dynamic_rows(fb: &FbInfo, win: &WindowSurface, st: &CompositorState) {
-    if win.visible == 0 || win.w <= 24 {
-        return;
-    }
-    let lx = win.x + 12;
-    let clear_w = win.w.saturating_sub(24);
-    let mut line = [0u8; 96];
-
-    // Row 5 (y = win.y + 36 + 16 + 15 + 15 + 15 = win.y + 97): HID SpscRing stats
-    let hid_y = win.y + 97;
-    if hid_y + 12 < win.y + win.h as i32 {
-        fill_rect(fb, lx, hid_y, clear_w, 12, COL_WIN_BODY);
-        let mut n = 0usize;
-        push_bytes(&mut line, &mut n, b"  HID SpscRing  : rx=");
-        push_u64_dec(&mut line, &mut n, st.hid_count as u64);
-        push_bytes(&mut line, &mut n, b" hotplug=");
-        push_u64_dec(&mut line, &mut n, st.hotplug_count as u64);
-        push_bytes(&mut line, &mut n, b" key='");
-        push_bytes(&mut line, &mut n, &[st.last_key]);
-        push_bytes(&mut line, &mut n, b"'");
-        draw_text(fb, lx, hid_y, &line[..n], COL_AMBER, 1);
-    }
-
-    // Row 7 (y = win.y + 36 + 16 + 15 + 15 + 15 + 15 + 18 = win.y + 130): Interactive command input
-    let cmd_y = win.y + 130;
-    if cmd_y + 14 < win.y + win.h as i32 {
-        fill_rect(fb, lx, cmd_y, clear_w, 14, COL_WIN_BODY);
-        let mut n = 0usize;
-        push_bytes(&mut line, &mut n, b"abanto@ak9:/system$ ");
-        if st.typed_len > 0 {
-            push_bytes(&mut line, &mut n, &st.typed_buf[..st.typed_len]);
-        } else {
-            push_bytes(&mut line, &mut n, b"_");
-        }
-        draw_text(fb, lx, cmd_y, &line[..n], COL_WHITE, 1);
+#[inline]
+pub fn usable_desktop_rect(screen_w: i32, screen_h: i32, paradigm: ShellParadigm) -> Rect {
+    let top = paradigm.top_inset();
+    let bot = paradigm.bottom_inset();
+    Rect {
+        x: 0,
+        y: top,
+        w: screen_w.max(320),
+        h: screen_h.saturating_sub(top + bot).max(200),
     }
 }
-
-fn draw_firefox_window(fb: &FbInfo, win: &WindowSurface, tel: &KernelTelemetryView) {
-    draw_window_chrome(fb, win, b"firefox.aep  [Ring-3 Sandbox | PID 4]");
-
-    let lx = win.x + 12;
-    let mut y = win.y + 34;
-    let inner_w = win.w.saturating_sub(24);
-
-    // Address bar card
-    fill_rect(fb, lx, y, inner_w, 22, COL_CARD);
-    stroke_rect(fb, lx, y, inner_w, 22, COL_VIOLET);
-    draw_text(fb, lx + 8, y + 7, b"abanto://system/hardware.profile  [Zero-MMIO]", COL_WHITE, 1);
-    y += 30;
-
-    draw_text(
-        fb,
-        lx,
-        y,
-        if tel.kernel_is_ir != 0 {
-            b"Engine : AKB9-IR -> LIVE SYNTHESIZED NATIVE"
-        } else {
-            b"Engine : AK v9.0 Static"
-        },
-        COL_SKY,
-        1,
-    );
-    y += 15;
-
-    let app_cnt = aep_loader::app_count();
-    let mut line = [0u8; 88];
-    let mut n = 0usize;
-    push_bytes(&mut line, &mut n, b"AEP8   : ");
-    push_u64_dec(&mut line, &mut n, app_cnt as u64);
-    push_bytes(&mut line, &mut n, b" sandboxed apps (firefox.aep, terminal.aep)");
-    draw_text(fb, lx, y, &line[..n], COL_EMERALD, 1);
-    y += 15;
-
-    n = 0;
-    push_bytes(&mut line, &mut n, b"Surface: ");
-    push_u64_dec(&mut line, &mut n, fb.width as u64);
-    push_bytes(&mut line, &mut n, b"x");
-    push_u64_dec(&mut line, &mut n, fb.height as u64);
-    push_bytes(&mut line, &mut n, b"x");
-    push_u64_dec(&mut line, &mut n, fb.pixel_format as u64);
-    push_bytes(&mut line, &mut n, b"bpp  PID:4  Tier:Ring-3");
-    draw_text(fb, lx, y, &line[..n], COL_SLATE_TXT, 1);
-}
-
-fn save_cursor_under(fb: &FbInfo, cx: i32, cy: i32, saved: &mut [u32; 144]) {
-    let mut dy = 0i32;
-    while dy < 12 {
-        let mut dx = 0i32;
-        while dx < 12 {
-            saved[(dy as usize) * 12 + (dx as usize)] = get_pixel(fb, cx + dx, cy + dy);
-            dx += 1;
-        }
-        dy += 1;
-    }
-}
-
-fn restore_cursor_under(fb: &FbInfo, cx: i32, cy: i32, saved: &[u32; 144]) {
-    let mut dy = 0i32;
-    while dy < 12 {
-        let mut dx = 0i32;
-        while dx < 12 {
-            put_pixel(fb, cx + dx, cy + dy, saved[(dy as usize) * 12 + (dx as usize)]);
-            dx += 1;
-        }
-        dy += 1;
-    }
-}
-
-fn draw_cursor(fb: &FbInfo, cx: i32, cy: i32) {
-    // Crisp 10x12 arrow cursor outline + white fill
-    let mut dy = 0i32;
-    while dy < 12 {
-        let w = if dy < 9 { dy + 1 } else { 4 };
-        let mut dx = 0i32;
-        while dx < w {
-            let col = if dx == 0 || dy == dx || dy == 11 { COL_TOPBAR } else { COL_WHITE };
-            put_pixel(fb, cx + dx, cy + dy, col);
-            dx += 1;
-        }
-        dy += 1;
-    }
-}
-
-/// Zero-flicker incremental redraw when HID cursor/keyboard/hotplug events arrive.
-pub fn render_dirty_region(fb: &FbInfo, _tel: &KernelTelemetryView) {
-    if fb.phys_addr == 0 || fb.width == 0 || fb.height == 0 || fb.stride_pixels == 0 {
-        return;
-    }
-    // SAFETY: Single compositor thread.
-    let st = unsafe { &mut *COMP.0.get() };
-    if st.cursor_saved_valid != 0 {
-        restore_cursor_under(fb, st.last_drawn_cx, st.last_drawn_cy, &st.cursor_saved);
-    }
-    draw_terminal_dynamic_rows(fb, &st.windows[1], st);
-    save_cursor_under(fb, st.cursor_x, st.cursor_y, &mut st.cursor_saved);
-    st.cursor_saved_valid = 1;
-    st.last_drawn_cx = st.cursor_x;
-    st.last_drawn_cy = st.cursor_y;
-    draw_cursor(fb, st.cursor_x, st.cursor_y);
-}
-
-/// Renders the dark cyber-slate desktop, interactive `.aep` windows, and live telemetry.
-pub fn render_desktop_with_telemetry(fb: &FbInfo, tel: &KernelTelemetryView) {
-    if fb.phys_addr == 0 || fb.width == 0 || fb.height == 0 || fb.stride_pixels == 0 {
-        return;
-    }
-
-    // Background fill (#0B1120) with subtle cyber grid dots
-    fill_rect(fb, 0, 0, fb.width, fb.height, COL_BG);
-    let mut gy = 48u32;
-    while gy < fb.height {
-        let mut gx = 24u32;
-        while gx < fb.width {
-            put_pixel(fb, gx as i32, gy as i32, COL_GRID);
-            gx += 32;
-        }
-        gy += 32;
-    }
-
-    // Top system bar
-    fill_rect(fb, 0, 0, fb.width, 28, COL_TOPBAR);
-    fill_rect(fb, 0, 28, fb.width, 1, COL_BORDER);
-    draw_text(
-        fb,
-        14,
-        10,
-        b"ASUTRA-GUI v9.0  |  INDEPENDENT MODULE (asutra-gui.aui)  |  KERNEL != OS != GUI",
-        COL_WHITE,
-        1,
-    );
-
-    // SAFETY: Single compositor thread.
-    let st = unsafe { &mut *COMP.0.get() };
-    if st.windows[0].visible != 0 {
-        draw_telemetry_window(fb, &st.windows[0], tel);
-    }
-    if st.windows[1].visible != 0 {
-        draw_terminal_window(fb, &st.windows[1], tel, st);
-    }
-    if st.windows[2].visible != 0 {
-        draw_firefox_window(fb, &st.windows[2], tel);
-    }
-
-    // Bottom taskbar
-    let tb_y = fb.height.saturating_sub(26) as i32;
-    fill_rect(fb, 0, tb_y, fb.width, 26, COL_TOPBAR);
-    fill_rect(fb, 0, tb_y, fb.width, 1, COL_BORDER);
-    draw_text(
-        fb,
-        14,
-        tb_y + 9,
-        b"[ASUTRA]  [AK9 Telemetry]  [terminal.aep]  [firefox.aep]  [HOT-PLUG: ARMED]",
-        COL_SKY,
-        1,
-    );
-
-    save_cursor_under(fb, st.cursor_x, st.cursor_y, &mut st.cursor_saved);
-    st.cursor_saved_valid = 1;
-    st.last_drawn_cx = st.cursor_x;
-    st.last_drawn_cy = st.cursor_y;
-    draw_cursor(fb, st.cursor_x, st.cursor_y);
-}
-""",
+"""
 )
 
 reg(
-    "crates/asutra-gui/src/aep_loader.rs",
+    "crates/asutra-gui/src/lib.rs",
+    """
+#![no_std]
+#![no_main]
+#![deny(unsafe_op_in_unsafe_fn)]
+
+//! ASUTRA GUI v9.0 (`asutra-gui.aui`) — Independent Core 03.
+//!
+//! Full v8.0 feature port strictly isolated to `abanto-abi` + `core`:
+//! - 2D/3D lock-free `SpscRing` GPU command compositor + ASBC shader bytecode
+//! - Window manager with 4 virtual workspaces, Master-Stack auto-tiling, Aero Snap,
+//!   Z-order occlusion culling, damage tracking, Q16.16 animations, & `Ctrl+K` palette
+//! - Switchable shell paradigms (`macOS Dock`, `Windows 11 Bar`, `Hyprland Tile`)
+//! - Zero-heap declarative XML UI & live theme engine (`COSMIC`, `LIGHT`, `NEON`, `EMERALD`)
+//! - Zero-heap 30-day Recycle Bin (`abanto://trash`, `TRSH` + IEEE CRC32)
+//! - Sandboxed `AEP8` app package & surface descriptor loader
+//!
+//! Zero direct syscalls (`int 0x80` / `syscall` / `svc` / `ecall`), zero MMIO/port I/O,
+//! zero heap allocation, zero SIMD intrinsics, zero floating-point math (`softfloat`-safe).
+
+pub mod aep_loader;
+pub mod compositor;
+pub mod core_util;
+pub mod font8x8;
+pub mod layout;
+pub mod personalize;
+pub mod trash;
+pub mod window;
+pub mod xml_ui;
+
+use abanto_abi::{CapPerm, GuiAbiHandshake, GUI_ABI_VERSION};
+use core::panic::PanicInfo;
+
+/// Capability-gated ABI entry point matching `abanto_abi::GuiAbiEntryFn`.
+/// Invoked strictly through the `abanto-abi` boundary with zero direct kernel linkage.
+#[no_mangle]
+#[link_section = ".text.entry"]
+pub extern "C" fn asutra_gui_abi_entry(handshake: *const GuiAbiHandshake) -> i32 {
+    if handshake.is_null() {
+        return -1;
+    }
+    // SAFETY: Caller passes a valid `GuiAbiHandshake` across the C ABI boundary.
+    let hs = unsafe { &*handshake };
+    if hs.abi_version != GUI_ABI_VERSION {
+        return -2;
+    }
+    // Zero-trust gate: refuse to touch framebuffer memory without `CapPerm::FB_PRESENT`.
+    if !hs.surface.cap.has_perm(CapPerm::FB_PRESENT) {
+        return -3;
+    }
+    if hs.surface.fb.phys_addr == 0
+        || hs.surface.fb.width == 0
+        || hs.surface.fb.height == 0
+        || hs.surface.fb.stride_pixels < hs.surface.fb.width
+    {
+        return -4;
+    }
+
+    if !compositor::is_initialized() || hs.frame_seq == 0 {
+        compositor::init(&hs.surface.fb);
+        aep_loader::register_builtin_manifests();
+        if !hs.surface.hid_event_ring.is_null() {
+            // SAFETY: Ring-0 granted read-only SPSC consumer handle for HID & HotPlug IPC.
+            let ring = unsafe { &*hs.surface.hid_event_ring };
+            let _ = compositor::process_hid_ring(ring);
+        }
+        compositor::render_desktop_with_telemetry(&hs.surface.fb, &hs.telemetry);
+    } else {
+        let mut dirty = false;
+        if !hs.surface.hid_event_ring.is_null() {
+            // SAFETY: Ring-0 granted SPSC consumer handle for HID & HotPlug IPC.
+            let ring = unsafe { &*hs.surface.hid_event_ring };
+            dirty = compositor::process_hid_ring(ring);
+        }
+        if dirty {
+            compositor::render_dirty_region(&hs.surface.fb, &hs.telemetry);
+        }
+    }
+    0
+}
+
+#[cfg(not(test))]
+#[panic_handler]
+fn gui_panic(_info: &PanicInfo<'_>) -> ! {
+    loop {
+        core::hint::spin_loop();
+    }
+}
+"""
+)
+
+reg(
+    "crates/asutra-gui/src/personalize.rs",
     r"""
-//! Sandboxed `.aep` Application Package Loader (`AEP8` magic header).
-//! Enforces capability checks before mapping apps such as `firefox.aep` and `terminal.aep`.
+#![deny(unsafe_op_in_unsafe_fn)]
 
-use abanto_abi::{Aep8Header, CapPerm, AEP8_MAGIC};
-use core::cell::UnsafeCell;
+//! Live Theme Engine & `ASUTRA PERSONALIZE` Settings State ported from v8.0 `personalize.rs`.
+//! Powered directly by `xml_ui::parse_theme_xml` (`COSMIC`, `LIGHT`, `NEON`, `EMERALD`)
+//! with zero heap allocation and zero syscalls.
 
-pub const MAX_APPS: usize = 8;
+use crate::layout::{ShellParadigm, CORNER_RADIUS_DEFAULT};
+use crate::trash::DEFAULT_TRASH_RETENTION_DAYS;
+use crate::xml_ui::{parse_theme_xml, XmlTheme};
 
-struct RegistryState {
+#[derive(Copy, Clone, Eq, PartialEq)]
+#[repr(u8)]
+pub enum ThemeId {
+    Cosmic = 0,
+    Light = 1,
+    Neon = 2,
+    Emerald = 3,
+}
+
+impl ThemeId {
+    pub fn name_bytes(self) -> &'static [u8] {
+        match self {
+            ThemeId::Cosmic => b"COSMIC",
+            ThemeId::Light => b"LIGHT",
+            ThemeId::Neon => b"NEON",
+            ThemeId::Emerald => b"EMERALD",
+        }
+    }
+
+    pub fn cycle(self) -> Self {
+        match self {
+            ThemeId::Cosmic => ThemeId::Light,
+            ThemeId::Light => ThemeId::Neon,
+            ThemeId::Neon => ThemeId::Emerald,
+            ThemeId::Emerald => ThemeId::Cosmic,
+        }
+    }
+
+    pub fn from_action(act: &[u8]) -> Option<Self> {
+        if act == b"theme:cosmic" {
+            Some(ThemeId::Cosmic)
+        } else if act == b"theme:light" {
+            Some(ThemeId::Light)
+        } else if act == b"theme:neon" {
+            Some(ThemeId::Neon)
+        } else if act == b"theme:emerald" {
+            Some(ThemeId::Emerald)
+        } else {
+            None
+        }
+    }
+
+    pub fn xml_doc(self) -> &'static [u8] {
+        match self {
+            ThemeId::Cosmic => {
+                b"<asutra-desktop><theme name=\"COSMIC\" grad_top=\"#0D2E5C\" grad_mid=\"#154C8A\" grad_bot=\"#07162D\" bg=\"#122747\" fg=\"#F8FAFC\" border=\"#38BDF8\" hover_bg=\"#0EA5E9\" pressed_bg=\"#0F172A\" radius=\"8\" alpha=\"232\"/></asutra-desktop>"
+            }
+            ThemeId::Light => {
+                b"<asutra-desktop><theme name=\"LIGHT\" grad_top=\"#93C5FD\" grad_mid=\"#DBEAFE\" grad_bot=\"#CBD5E1\" bg=\"#EFF6FF\" fg=\"#0F172A\" border=\"#2563EB\" hover_bg=\"#1D4ED8\" pressed_bg=\"#E2E8F0\" radius=\"10\" alpha=\"242\"/></asutra-desktop>"
+            }
+            ThemeId::Neon => {
+                b"<asutra-desktop><theme name=\"NEON\" grad_top=\"#2E1065\" grad_mid=\"#4C1D95\" grad_bot=\"#090414\" bg=\"#17092B\" fg=\"#FDF4FF\" border=\"#F472B6\" hover_bg=\"#22D3EE\" pressed_bg=\"#1E0B38\" radius=\"6\" alpha=\"228\"/></asutra-desktop>"
+            }
+            ThemeId::Emerald => {
+                b"<asutra-desktop><theme name=\"EMERALD\" grad_top=\"#064E3B\" grad_mid=\"#047857\" grad_bot=\"#021A14\" bg=\"#072E24\" fg=\"#ECFDF5\" border=\"#34D399\" hover_bg=\"#10B981\" pressed_bg=\"#05241C\" radius=\"8\" alpha=\"234\"/></asutra-desktop>"
+            }
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+pub struct PersonalizeState {
+    pub theme_id: ThemeId,
+    pub theme: XmlTheme,
+    pub shell: ShellParadigm,
+    pub glass_enabled: bool,
+    pub corner_radius: u8,
+    pub trash_retention_days: u16,
+}
+
+impl PersonalizeState {
+    pub const fn new() -> Self {
+        Self {
+            theme_id: ThemeId::Cosmic,
+            theme: XmlTheme::COSMIC_DEFAULT,
+            shell: ShellParadigm::MacOsDock,
+            glass_enabled: true,
+            corner_radius: CORNER_RADIUS_DEFAULT,
+            trash_retention_days: DEFAULT_TRASH_RETENTION_DAYS,
+        }
+    }
+
+    pub fn apply_theme(&mut self, id: ThemeId) {
+        self.theme_id = id;
+        if let Some(parsed) = parse_theme_xml(id.xml_doc()) {
+            self.theme = parsed;
+            match id {
+                ThemeId::Cosmic => {
+                    self.theme.window_body = 0xFF11_1827;
+                    self.theme.window_border_idle = 0xFF33_4155;
+                    self.theme.text_muted = 0xFF94_A3B8;
+                }
+                ThemeId::Light => {
+                    self.theme.window_body = 0xFFE2_E8F0;
+                    self.theme.window_border_idle = 0xFF64_748B;
+                    self.theme.text_muted = 0xFF33_4155;
+                }
+                ThemeId::Neon => {
+                    self.theme.window_body = 0xFF0E_051C;
+                    self.theme.window_border_idle = 0xFF7E_22CE;
+                    self.theme.text_muted = 0xFFD8_B4FE;
+                }
+                ThemeId::Emerald => {
+                    self.theme.window_body = 0xFF04_1E18;
+                    self.theme.window_border_idle = 0xFF05_9669;
+                    self.theme.text_muted = 0xFFA7_F3D0;
+                }
+            }
+            self.corner_radius = self.theme.default_radius;
+        }
+    }
+
+    pub fn cycle_radius(&mut self) {
+        self.corner_radius = match self.corner_radius {
+            0 => 6,
+            6 => 8,
+            8 => 12,
+            _ => 0,
+        };
+    }
+
+    pub fn cycle_trash_retention(&mut self) {
+        self.trash_retention_days = match self.trash_retention_days {
+            7 => 30,
+            30 => 90,
+            90 => 0,
+            _ => 7,
+        };
+    }
+
+    /// Generates the declarative XML UI fragment for the `ASUTRA PERSONALIZE` window.
+    pub fn build_settings_xml(&self) -> &'static [u8] {
+        b"<asutra-desktop>\
+<panel pad=\"6\" gap=\"6\" h=\"168\" bg=\"#182234\" border=\"#334155\">\
+<label text=\"XML THEME ENGINE (LIVE ZERO-HEAP PARSER)\" fg=\"#38BDF8\"/>\
+<row h=\"24\" gap=\"6\">\
+<button w=\"72\" text=\"COSMIC\" action=\"theme:cosmic\" bg=\"#1E3A8A\" border=\"#38BDF8\"/>\
+<button w=\"72\" text=\"LIGHT\" action=\"theme:light\" bg=\"#475569\" border=\"#93C5FD\"/>\
+<button w=\"72\" text=\"NEON\" action=\"theme:neon\" bg=\"#4C1D95\" border=\"#F472B6\"/>\
+<button w=\"72\" text=\"EMERALD\" action=\"theme:emerald\" bg=\"#065F46\" border=\"#34D399\"/>\
+</row>\
+<label text=\"SHELL PARADIGM (LIVE SWITCH)\" fg=\"#10B981\"/>\
+<row h=\"24\" gap=\"6\">\
+<button w=\"92\" text=\"MACOS DOCK\" action=\"shell:macos\" bg=\"#0F172A\" border=\"#7DD3FC\"/>\
+<button w=\"92\" text=\"WIN11 BAR\" action=\"shell:win11\" bg=\"#0F172A\" border=\"#60A5FA\"/>\
+<button w=\"92\" text=\"HYPR TILE\" action=\"shell:hyprland\" bg=\"#0F172A\" border=\"#34D399\"/>\
+</row>\
+<label text=\"GLASS + 30-DAY RECYCLE BIN\" fg=\"#F59E0B\"/>\
+<row h=\"24\" gap=\"6\">\
+<button w=\"96\" text=\"TOGGLE GLASS\" action=\"opt:glass\" bg=\"#1E293B\" border=\"#38BDF8\"/>\
+<button w=\"96\" text=\"RADIUS CYCLE\" action=\"opt:radius\" bg=\"#1E293B\" border=\"#A78BFA\"/>\
+<button w=\"96\" text=\"PURGE CYCLE\" action=\"opt:trash_days\" bg=\"#1E293B\" border=\"#F59E0B\"/>\
+</row>\
+</panel>\
+</asutra-desktop>"
+    }
+}
+"""
+)
+
+reg(
+    "crates/asutra-gui/src/trash.rs",
+    """
+#![deny(unsafe_op_in_unsafe_fn)]
+
+//! Zero-Heap 30-Day Recycle Bin (`abanto://trash`) ported from v8.0 `trash.rs`.
+//! Uses pure static fixed-size arrays (`MAX_TRASH_ENTRIES = 32`), zero-wipe on permanent
+//! deletion, `TRSH` binary index serialization with `abanto_abi::ieee_crc32`, and
+//! monotonic clock updates delivered strictly via `abanto-abi` IPC/heartbeat messages
+//! (zero direct syscalls).
+
+use abanto_abi::ieee_crc32;
+
+pub const MAX_TRASH_ENTRIES: usize = 32;
+pub const MAX_TRASH_NAME: usize = 32;
+pub const MAX_TRASH_PATH: usize = 64;
+pub const DEFAULT_TRASH_RETENTION_DAYS: u16 = 30;
+pub const SECS_PER_DAY: u64 = 86_400;
+
+pub const TRASH_DIR_URI: &[u8] = b"abanto://trash";
+pub const TRASH_INDEX_URI: &[u8] = b"abanto://trash/index.bin";
+
+const TRASH_MAGIC: u32 = 0x5452_5348; // "TRSH"
+const TRASH_VERSION: u16 = 1;
+const TRASH_HDR_BYTES: usize = 16;
+const TRASH_ENTRY_BYTES: usize = 112;
+pub const TRASH_INDEX_BYTES: usize = TRASH_HDR_BYTES + MAX_TRASH_ENTRIES * TRASH_ENTRY_BYTES;
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+#[repr(u8)]
+pub enum TrashItemKind {
+    File = 0,
+    Folder = 1,
+    AepApp = 2,
+}
+
+impl TrashItemKind {
+    #[inline]
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => TrashItemKind::Folder,
+            2 => TrashItemKind::AepApp,
+            _ => TrashItemKind::File,
+        }
+    }
+
+    #[inline]
+    pub const fn label(self) -> &'static [u8] {
+        match self {
+            TrashItemKind::File => b"FILE",
+            TrashItemKind::Folder => b"DIR ",
+            TrashItemKind::AepApp => b"AEP8",
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+pub struct TrashEntry {
+    pub active: bool,
+    pub kind: TrashItemKind,
+    pub item_name: [u8; MAX_TRASH_NAME],
+    pub item_name_len: u8,
+    pub original_path: [u8; MAX_TRASH_PATH],
+    pub original_path_len: u8,
+    pub size_bytes: u32,
+    pub deleted_epoch_sec: u64,
+}
+
+impl TrashEntry {
+    pub const EMPTY: Self = Self {
+        active: false,
+        kind: TrashItemKind::File,
+        item_name: [0; MAX_TRASH_NAME],
+        item_name_len: 0,
+        original_path: [0; MAX_TRASH_PATH],
+        original_path_len: 0,
+        size_bytes: 0,
+        deleted_epoch_sec: 0,
+    };
+
+    #[inline]
+    pub fn item_name_bytes(&self) -> &[u8] {
+        &self.item_name[..(self.item_name_len as usize).min(MAX_TRASH_NAME)]
+    }
+
+    #[inline]
+    pub fn original_path_bytes(&self) -> &[u8] {
+        &self.original_path[..(self.original_path_len as usize).min(MAX_TRASH_PATH)]
+    }
+
+    #[inline]
+    pub fn is_expired(&self, now_sec: u64, retention_days: u16) -> bool {
+        if !self.active || retention_days == 0 {
+            return false;
+        }
+        now_sec.saturating_sub(self.deleted_epoch_sec) >= u64::from(retention_days) * SECS_PER_DAY
+    }
+
+    /// Returns `None` when retention is `0` (keep forever), else remaining whole days.
+    #[inline]
+    pub fn remaining_days(&self, now_sec: u64, retention_days: u16) -> Option<u32> {
+        if retention_days == 0 {
+            return None;
+        }
+        let limit = u64::from(retention_days) * SECS_PER_DAY;
+        let elapsed = now_sec.saturating_sub(self.deleted_epoch_sec);
+        if elapsed >= limit {
+            return Some(0);
+        }
+        let rem = limit - elapsed;
+        let days = (rem + SECS_PER_DAY - 1) / SECS_PER_DAY;
+        Some(days.min(u32::MAX as u64) as u32)
+    }
+
+    /// Securely wipes metadata bytes on permanent removal.
+    pub fn zero_wipe(&mut self) {
+        self.active = false;
+        self.kind = TrashItemKind::File;
+        let mut i = 0usize;
+        while i < MAX_TRASH_NAME {
+            self.item_name[i] = 0;
+            i += 1;
+        }
+        let mut j = 0usize;
+        while j < MAX_TRASH_PATH {
+            self.original_path[j] = 0;
+            j += 1;
+        }
+        self.item_name_len = 0;
+        self.original_path_len = 0;
+        self.size_bytes = 0;
+        self.deleted_epoch_sec = 0;
+    }
+}
+
+pub struct TrashRegistry {
+    pub entries: [TrashEntry; MAX_TRASH_ENTRIES],
+    pub retention_days: u16,
+    pub now_epoch_sec: u64,
+    pub purged_total: u32,
+}
+
+impl TrashRegistry {
+    pub const fn new() -> Self {
+        Self {
+            entries: [TrashEntry::EMPTY; MAX_TRASH_ENTRIES],
+            retention_days: DEFAULT_TRASH_RETENTION_DAYS,
+            now_epoch_sec: 0,
+            purged_total: 0,
+        }
+    }
+
+    pub fn seed_defaults(&mut self) {
+        if self.active_count() > 0 {
+            return;
+        }
+        let _ = self.move_to_trash(
+            TrashItemKind::File,
+            b"boot-legacy.cfg",
+            b"abanto://system/boot-legacy.cfg",
+            4096,
+            self.now_epoch_sec,
+        );
+        let _ = self.move_to_trash(
+            TrashItemKind::AepApp,
+            b"demo-calc.aep",
+            b"abanto://apps/demo-calc.aep",
+            32768,
+            self.now_epoch_sec,
+        );
+    }
+
+    pub fn active_count(&self) -> usize {
+        let mut cnt = 0usize;
+        let mut i = 0usize;
+        while i < MAX_TRASH_ENTRIES {
+            if self.entries[i].active {
+                cnt += 1;
+            }
+            i += 1;
+        }
+        cnt
+    }
+
+    pub fn total_bytes(&self) -> u64 {
+        let mut total = 0u64;
+        let mut i = 0usize;
+        while i < MAX_TRASH_ENTRIES {
+            if self.entries[i].active {
+                total = total.saturating_add(self.entries[i].size_bytes as u64);
+            }
+            i += 1;
+        }
+        total
+    }
+
+    pub fn move_to_trash(
+        &mut self,
+        kind: TrashItemKind,
+        name: &[u8],
+        original_path: &[u8],
+        size_bytes: u32,
+        now_sec: u64,
+    ) -> Option<usize> {
+        let mut slot = 0usize;
+        while slot < MAX_TRASH_ENTRIES {
+            if !self.entries[slot].active {
+                let mut entry = TrashEntry::EMPTY;
+                entry.active = true;
+                entry.kind = kind;
+                let nlen = name.len().min(MAX_TRASH_NAME);
+                entry.item_name[..nlen].copy_from_slice(&name[..nlen]);
+                entry.item_name_len = nlen as u8;
+                let plen = original_path.len().min(MAX_TRASH_PATH);
+                entry.original_path[..plen].copy_from_slice(&original_path[..plen]);
+                entry.original_path_len = plen as u8;
+                entry.size_bytes = size_bytes;
+                entry.deleted_epoch_sec = now_sec;
+                self.entries[slot] = entry;
+                return Some(slot);
+            }
+            slot += 1;
+        }
+        None
+    }
+
+    pub fn restore_entry(&mut self, slot: usize) -> Option<TrashEntry> {
+        if slot >= MAX_TRASH_ENTRIES || !self.entries[slot].active {
+            return None;
+        }
+        let copy = self.entries[slot];
+        self.entries[slot].zero_wipe();
+        Some(copy)
+    }
+
+    pub fn delete_permanent(&mut self, slot: usize) -> bool {
+        if slot >= MAX_TRASH_ENTRIES || !self.entries[slot].active {
+            return false;
+        }
+        self.entries[slot].zero_wipe();
+        self.purged_total = self.purged_total.saturating_add(1);
+        true
+    }
+
+    pub fn empty_trash(&mut self) -> u32 {
+        let mut removed = 0u32;
+        let mut i = 0usize;
+        while i < MAX_TRASH_ENTRIES {
+            if self.entries[i].active {
+                self.entries[i].zero_wipe();
+                removed += 1;
+            }
+            i += 1;
+        }
+        self.purged_total = self.purged_total.saturating_add(removed);
+        removed
+    }
+
+    /// Auto-purges items older than `retention_days` (default 30 days) using IPC epoch seconds.
+    pub fn purge_expired(&mut self, now_sec: u64) -> u32 {
+        self.now_epoch_sec = now_sec;
+        let mut purged = 0u32;
+        let mut i = 0usize;
+        while i < MAX_TRASH_ENTRIES {
+            if self.entries[i].is_expired(now_sec, self.retention_days) {
+                self.entries[i].zero_wipe();
+                purged += 1;
+            }
+            i += 1;
+        }
+        self.purged_total = self.purged_total.saturating_add(purged);
+        purged
+    }
+
+    /// Serializes the recycle bin index into `out` (`TRSH` header + IEEE CRC32).
+    pub fn serialize(&self, out: &mut [u8; TRASH_INDEX_BYTES]) -> usize {
+        let mut pos = 0usize;
+        out[0..4].copy_from_slice(&TRASH_MAGIC.to_le_bytes());
+        out[4..6].copy_from_slice(&TRASH_VERSION.to_le_bytes());
+        out[6..8].copy_from_slice(&self.retention_days.to_le_bytes());
+        out[8..12].copy_from_slice(&(self.active_count() as u32).to_le_bytes());
+        out[12..16].copy_from_slice(&0u32.to_le_bytes());
+        pos += TRASH_HDR_BYTES;
+
+        let mut i = 0usize;
+        while i < MAX_TRASH_ENTRIES {
+            let e = &self.entries[i];
+            out[pos] = u8::from(e.active);
+            out[pos + 1] = e.kind as u8;
+            out[pos + 2] = e.item_name_len;
+            out[pos + 3] = e.original_path_len;
+            out[pos + 4..pos + 8].copy_from_slice(&e.size_bytes.to_le_bytes());
+            out[pos + 8..pos + 16].copy_from_slice(&e.deleted_epoch_sec.to_le_bytes());
+            out[pos + 16..pos + 48].copy_from_slice(&e.item_name);
+            out[pos + 48..pos + 112].copy_from_slice(&e.original_path);
+            pos += TRASH_ENTRY_BYTES;
+            i += 1;
+        }
+        let crc = ieee_crc32(&out[TRASH_HDR_BYTES..pos]);
+        out[12..16].copy_from_slice(&crc.to_le_bytes());
+        pos
+    }
+
+    /// Deserializes and CRC32-verifies a `TRSH` index buffer.
+    pub fn deserialize(&mut self, data: &[u8]) -> bool {
+        if data.len() < TRASH_INDEX_BYTES {
+            return false;
+        }
+        let magic = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+        let ver = u16::from_le_bytes([data[4], data[5]]);
+        let ret = u16::from_le_bytes([data[6], data[7]]);
+        let stored_crc = u32::from_le_bytes([data[12], data[13], data[14], data[15]]);
+        if magic != TRASH_MAGIC || ver != TRASH_VERSION {
+            return false;
+        }
+        if ieee_crc32(&data[TRASH_HDR_BYTES..TRASH_INDEX_BYTES]) != stored_crc {
+            return false;
+        }
+        self.retention_days = ret;
+        let mut pos = TRASH_HDR_BYTES;
+        let mut i = 0usize;
+        while i < MAX_TRASH_ENTRIES {
+            let mut e = TrashEntry::EMPTY;
+            e.active = data[pos] != 0;
+            e.kind = TrashItemKind::from_u8(data[pos + 1]);
+            e.item_name_len = data[pos + 2].min(MAX_TRASH_NAME as u8);
+            e.original_path_len = data[pos + 3].min(MAX_TRASH_PATH as u8);
+            e.size_bytes = u32::from_le_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]]);
+            e.deleted_epoch_sec = u64::from_le_bytes([
+                data[pos + 8], data[pos + 9], data[pos + 10], data[pos + 11],
+                data[pos + 12], data[pos + 13], data[pos + 14], data[pos + 15],
+            ]);
+            e.item_name.copy_from_slice(&data[pos + 16..pos + 48]);
+            e.original_path.copy_from_slice(&data[pos + 48..pos + 112]);
+            self.entries[i] = e;
+            pos += TRASH_ENTRY_BYTES;
+            i += 1;
+        }
+        true
+    }
+}
+"""
+)
+
+reg(
+    "crates/asutra-gui/src/window.rs",
+    """
+#![deny(unsafe_op_in_unsafe_fn)]
+
+//! Window Manager, 4 Virtual Workspaces, Auto-Tiling/Aero Snap, Damage Tracker,
+//! Z-Order Occlusion Culling, Frame Animations, and `Ctrl+K` Command Palette ported
+//! from v8.0 `window/mod.rs`, `occlusion.rs`, `animation/mod.rs`, and `command_palette.rs`.
+//! Zero heap, pure integer & Q16.16 fixed-point math.
+
+use crate::core_util::{find_bytes, Q16_ONE};
+use crate::layout::{usable_desktop_rect, Rect, ShellParadigm, MIN_WIN_H, MIN_WIN_W, TITLE_H, WORKSPACE_COUNT};
+
+pub const MAX_WINDOWS: usize = 32;
+pub const MAX_GUI_DAMAGE: usize = 32;
+pub const MAX_TITLE_LEN: usize = 48;
+
+pub const PALETTE_W: i32 = 380;
+pub const PALETTE_H: i32 = 216;
+pub const PALETTE_MAX_QUERY: usize = 24;
+pub const PALETTE_VISIBLE_ROWS: usize = 6;
+pub const PALETTE_ROW_H: i32 = 22;
+pub const COMMAND_COUNT: usize = 14;
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+#[repr(u8)]
+pub enum WindowKind {
+    Telemetry = 0,
+    Terminal = 1,
+    Firefox = 2,
+    Explorer = 3,
+    ApmCenter = 4,
+    Chrome = 5,
+    Personalize = 6,
+    RecycleBin = 7,
+    ExternalAep = 8,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+#[repr(u8)]
+pub enum SnapMode {
+    None = 0,
+    Left = 1,
+    Right = 2,
+    Top = 3,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+#[repr(u8)]
+pub enum ResizeEdge {
+    None = 0,
+    Right = 1,
+    Bottom = 2,
+    Corner = 3,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+#[repr(u8)]
+pub enum LayoutMode {
+    AutoTile = 0,
+    Floating = 1,
+}
+
+#[derive(Copy, Clone)]
+pub struct Window {
+    pub id: u16,
+    pub active: bool,
+    pub visible: bool,
+    pub minimized: bool,
+    pub maximized: bool,
+    pub workspace: u8,
+    pub kind: WindowKind,
+    pub snap: SnapMode,
+    pub rect: Rect,
+    pub restore_rect: Rect,
+    pub depth_z: i32,
+    pub tilt_q16: i32,
+    pub accent_argb: u32,
+    pub aep_slot: i8,
+    pub anim_ticks: u16,
+    pub title: [u8; MAX_TITLE_LEN],
+    pub title_len: u8,
+}
+
+impl Window {
+    pub const EMPTY: Self = Self {
+        id: 0,
+        active: false,
+        visible: false,
+        minimized: false,
+        maximized: false,
+        workspace: 0,
+        kind: WindowKind::Telemetry,
+        snap: SnapMode::None,
+        rect: Rect::ZERO,
+        restore_rect: Rect::ZERO,
+        depth_z: 0,
+        tilt_q16: 0,
+        accent_argb: 0xFF0E_A5E9,
+        aep_slot: -1,
+        anim_ticks: 0,
+        title: [0u8; MAX_TITLE_LEN],
+        title_len: 0,
+    };
+
+    pub fn set_title(&mut self, s: &[u8]) {
+        let n = s.len().min(MAX_TITLE_LEN);
+        self.title[..n].copy_from_slice(&s[..n]);
+        self.title_len = n as u8;
+    }
+
+    #[inline]
+    pub fn title_bytes(&self) -> &[u8] {
+        &self.title[..(self.title_len as usize).min(MAX_TITLE_LEN)]
+    }
+
+    #[inline]
+    pub fn title_bar_rect(&self) -> Rect {
+        Rect { x: self.rect.x, y: self.rect.y, w: self.rect.w, h: TITLE_H }
+    }
+
+    #[inline]
+    pub fn close_btn_rect(&self) -> Rect {
+        Rect { x: self.rect.right() - 18, y: self.rect.y + 8, w: 10, h: 10 }
+    }
+
+    #[inline]
+    pub fn max_btn_rect(&self) -> Rect {
+        Rect { x: self.rect.right() - 33, y: self.rect.y + 8, w: 10, h: 10 }
+    }
+
+    #[inline]
+    pub fn min_btn_rect(&self) -> Rect {
+        Rect { x: self.rect.right() - 48, y: self.rect.y + 8, w: 10, h: 10 }
+    }
+}
+
+/// Zero-heap dirty-region damage tracker ported from v8.0 `GuiDamageTracker`.
+pub struct GuiDamageTracker {
+    rects: [Rect; MAX_GUI_DAMAGE],
     count: usize,
-    apps: [Aep8Header; MAX_APPS],
+    full_dirty: bool,
 }
 
-struct AppRegistry(UnsafeCell<RegistryState>);
+impl GuiDamageTracker {
+    pub const fn new() -> Self {
+        Self { rects: [Rect::ZERO; MAX_GUI_DAMAGE], count: 0, full_dirty: true }
+    }
 
-// SAFETY: Managed exclusively by the GUI loader task.
-unsafe impl Sync for AppRegistry {}
+    #[inline]
+    pub fn clear(&mut self) {
+        self.count = 0;
+        self.full_dirty = false;
+    }
 
-const fn empty_aep() -> Aep8Header {
-    Aep8Header {
-        magic: [0; 4],
-        abi_version: 0,
-        required_caps: 0,
-        stack_pages: 0,
-        entry_offset: 0,
-        code_size: 0,
-        crc32: 0,
-        name: [0; 28],
+    #[inline]
+    pub fn is_dirty(&self) -> bool {
+        self.full_dirty || self.count > 0
+    }
+
+    #[inline]
+    pub fn is_full_dirty(&self) -> bool {
+        self.full_dirty
+    }
+
+    #[inline]
+    pub fn mark_full(&mut self) {
+        self.full_dirty = true;
+    }
+
+    pub fn mark_dirty(&mut self, rect: Rect) {
+        if rect.is_empty() || self.full_dirty {
+            return;
+        }
+        let mut i = 0usize;
+        while i < self.count {
+            if self.rects[i].intersects(rect) {
+                self.rects[i] = self.rects[i].union(rect);
+                return;
+            }
+            i += 1;
+        }
+        if self.count < MAX_GUI_DAMAGE {
+            self.rects[self.count] = rect;
+            self.count += 1;
+        } else {
+            self.full_dirty = true;
+        }
+    }
+
+    #[inline]
+    pub fn mark_pair_dirty(&mut self, old_rect: Rect, new_rect: Rect) {
+        self.mark_dirty(old_rect);
+        self.mark_dirty(new_rect);
+    }
+
+    pub fn snapshot_into(&self, out: &mut [Rect; MAX_GUI_DAMAGE]) -> (usize, bool) {
+        let mut i = 0usize;
+        while i < self.count {
+            out[i] = self.rects[i];
+            i += 1;
+        }
+        (self.count, self.full_dirty)
     }
 }
 
-static REGISTRY: AppRegistry = AppRegistry(UnsafeCell::new(RegistryState {
-    count: 0,
-    apps: [empty_aep(); MAX_APPS],
-}));
-
-pub fn validate_package(hdr: &Aep8Header, granted_caps: u32) -> bool {
-    hdr.magic == AEP8_MAGIC
-        && hdr.abi_version == 8
-        && (hdr.required_caps & granted_caps) == hdr.required_caps
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub enum CommandAction {
+    LaunchTelemetry,
+    LaunchTerminal,
+    LaunchFirefox,
+    LaunchExplorer,
+    LaunchSettings,
+    LaunchRecycleBin,
+    ToggleOverview,
+    ToggleLayout,
+    ThemeCosmic,
+    ThemeLight,
+    ThemeNeon,
+    ThemeEmerald,
+    ShellMacOs,
+    ShellHyprland,
 }
 
-pub fn app_count() -> usize {
-    // SAFETY: Single loader thread.
-    let st = unsafe { &*REGISTRY.0.get() };
-    st.count
+#[derive(Copy, Clone)]
+pub struct PaletteItem {
+    pub action: CommandAction,
+    pub label: &'static [u8],
+    pub category: &'static [u8],
+    pub keywords: &'static [u8],
+    pub accent: u32,
 }
 
-pub fn register_builtin_manifests() {
-    let mut firefox_name = [0u8; 28];
-    firefox_name[..11].copy_from_slice(b"firefox.aep");
-    let mut term_name = [0u8; 28];
-    term_name[..12].copy_from_slice(b"terminal.aep");
+pub const PALETTE_ITEMS: [PaletteItem; COMMAND_COUNT] = [
+    PaletteItem { action: CommandAction::LaunchTelemetry, label: b"AK v9.0 Telemetry", category: b"APP", keywords: b"telemetry kernel hardware ahwp9", accent: 0xFF0E_A5E9 },
+    PaletteItem { action: CommandAction::LaunchTerminal, label: b"terminal.aep", category: b"APP", keywords: b"terminal term shell cli console", accent: 0xFF10_B981 },
+    PaletteItem { action: CommandAction::LaunchFirefox, label: b"firefox.aep", category: b"APP", keywords: b"firefox ff browser web aep8", accent: 0xFFFB_923C },
+    PaletteItem { action: CommandAction::LaunchExplorer, label: b"explorer.aep", category: b"APP", keywords: b"explorer files manager abanto", accent: 0xFF60_A5FA },
+    PaletteItem { action: CommandAction::LaunchSettings, label: b"XML Personalize", category: b"APP", keywords: b"settings personalize xml theme", accent: 0xFF2D_D4BF },
+    PaletteItem { action: CommandAction::LaunchRecycleBin, label: b"Recycle Bin (30d)", category: b"APP", keywords: b"trash recycle bin 30 day delete", accent: 0xFFA7_8BFA },
+    PaletteItem { action: CommandAction::ToggleOverview, label: b"3D Overview", category: b"WM", keywords: b"3d overview workspaces activities", accent: 0xFF38_BDF8 },
+    PaletteItem { action: CommandAction::ToggleLayout, label: b"Toggle Auto-Tile", category: b"WM", keywords: b"tile autotile floating snap", accent: 0xFF34_D399 },
+    PaletteItem { action: CommandAction::ThemeCosmic, label: b"Theme: Cosmic", category: b"XML", keywords: b"theme cosmic blue dark glass", accent: 0xFF38_BDF8 },
+    PaletteItem { action: CommandAction::ThemeLight, label: b"Theme: Light", category: b"XML", keywords: b"theme light bright daylight", accent: 0xFF93_C5FD },
+    PaletteItem { action: CommandAction::ThemeNeon, label: b"Theme: Neon", category: b"XML", keywords: b"theme neon cyber purple pink", accent: 0xFFF4_72B6 },
+    PaletteItem { action: CommandAction::ThemeEmerald, label: b"Theme: Emerald", category: b"XML", keywords: b"theme emerald green teal", accent: 0xFF34_D399 },
+    PaletteItem { action: CommandAction::ShellMacOs, label: b"Shell: macOS Dock", category: b"SHELL", keywords: b"shell macos dock topbar", accent: 0xFF7D_D3FC },
+    PaletteItem { action: CommandAction::ShellHyprland, label: b"Shell: Hyprland", category: b"SHELL", keywords: b"shell hyprland tile tiling", accent: 0xFF34_D399 },
+];
 
-    // SAFETY: Single loader initialization.
-    unsafe {
-        let st = &mut *REGISTRY.0.get();
-        st.apps[0] = Aep8Header {
-            magic: AEP8_MAGIC,
-            abi_version: 8,
-            required_caps: CapPerm::FB_PRESENT | CapPerm::IPC_SEND | CapPerm::IPC_RECV,
-            stack_pages: 16,
-            entry_offset: 0x1000,
-            code_size: 0,
-            crc32: 0,
-            name: firefox_name,
-        };
-        st.apps[1] = Aep8Header {
-            magic: AEP8_MAGIC,
-            abi_version: 8,
-            required_caps: CapPerm::FB_PRESENT | CapPerm::IPC_SEND | CapPerm::FS_READ,
-            stack_pages: 8,
-            entry_offset: 0x1000,
-            code_size: 0,
-            crc32: 0,
-            name: term_name,
-        };
-        st.count = 2;
+#[derive(Copy, Clone)]
+pub struct CommandPaletteState {
+    pub open: bool,
+    pub query: [u8; PALETTE_MAX_QUERY],
+    pub query_len: u8,
+    pub selected: usize,
+    pub scroll: usize,
+}
+
+impl CommandPaletteState {
+    pub const fn new() -> Self {
+        Self { open: false, query: [0u8; PALETTE_MAX_QUERY], query_len: 0, selected: 0, scroll: 0 }
+    }
+
+    #[inline]
+    pub fn query_bytes(&self) -> &[u8] {
+        &self.query[..(self.query_len as usize).min(PALETTE_MAX_QUERY)]
+    }
+
+    pub fn push_char(&mut self, ch: u8) {
+        let len = self.query_len as usize;
+        if len < PALETTE_MAX_QUERY && (0x20..=0x7E).contains(&ch) {
+            self.query[len] = ch;
+            self.query_len = (len + 1) as u8;
+            self.selected = 0;
+            self.scroll = 0;
+        }
+    }
+
+    pub fn pop_char(&mut self) {
+        if self.query_len > 0 {
+            self.query_len -= 1;
+            self.selected = 0;
+            self.scroll = 0;
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.query_len = 0;
+        self.selected = 0;
+        self.scroll = 0;
+    }
+
+    pub fn matches(&self, out: &mut [usize; COMMAND_COUNT]) -> usize {
+        let q = self.query_bytes();
+        let mut n = 0usize;
+        let mut i = 0usize;
+        while i < COMMAND_COUNT {
+            let it = &PALETTE_ITEMS[i];
+            if q.is_empty()
+                || find_bytes(it.label, q).is_some()
+                || find_bytes(it.category, q).is_some()
+                || find_bytes(it.keywords, q).is_some()
+            {
+                out[n] = i;
+                n += 1;
+            }
+            i += 1;
+        }
+        n
+    }
+
+    #[inline]
+    pub fn overlay_rect(screen_w: i32, screen_h: i32) -> Rect {
+        let w = PALETTE_W.min((screen_w - 32).max(260));
+        let h = PALETTE_H.min((screen_h - 48).max(160));
+        Rect { x: (screen_w - w) / 2, y: (screen_h - h) / 3, w, h }
     }
 }
-""",
+
+pub struct WindowManager {
+    pub windows: [Window; MAX_WINDOWS],
+    pub z_order: [usize; MAX_WINDOWS],
+    pub z_count: usize,
+    pub next_win_id: u16,
+    pub active_workspace: u8,
+    pub focused_slot: Option<usize>,
+    pub layout_mode: LayoutMode,
+    pub overview_open: bool,
+    pub overview_angle_deg: i32,
+    pub snap_preview: SnapMode,
+    pub dragging_win: Option<usize>,
+    pub drag_off_x: i32,
+    pub drag_off_y: i32,
+    pub resizing_win: Option<usize>,
+    pub resize_edge: ResizeEdge,
+    pub screen_w: i32,
+    pub screen_h: i32,
+    pub damage: GuiDamageTracker,
+    pub palette: CommandPaletteState,
+}
+
+impl WindowManager {
+    pub const fn new() -> Self {
+        Self {
+            windows: [Window::EMPTY; MAX_WINDOWS],
+            z_order: [0usize; MAX_WINDOWS],
+            z_count: 0,
+            next_win_id: 1,
+            active_workspace: 0,
+            focused_slot: None,
+            layout_mode: LayoutMode::Floating,
+            overview_open: false,
+            overview_angle_deg: 0,
+            snap_preview: SnapMode::None,
+            dragging_win: None,
+            drag_off_x: 0,
+            drag_off_y: 0,
+            resizing_win: None,
+            resize_edge: ResizeEdge::None,
+            screen_w: 1024,
+            screen_h: 768,
+            damage: GuiDamageTracker::new(),
+            palette: CommandPaletteState::new(),
+        }
+    }
+
+    pub fn init_default_layout(&mut self, screen_w: i32, screen_h: i32, paradigm: ShellParadigm) {
+        self.screen_w = screen_w.max(320);
+        self.screen_h = screen_h.max(200);
+        self.windows = [Window::EMPTY; MAX_WINDOWS];
+        self.z_count = 0;
+        self.next_win_id = 1;
+        self.active_workspace = 0;
+        self.overview_open = false;
+
+        let desk = usable_desktop_rect(self.screen_w, self.screen_h, paradigm);
+        let pad = if desk.w >= 900 { 16 } else { 8 };
+        let avail_w = desk.w.saturating_sub(pad * 3);
+        let left_w = (avail_w * 42) / 100;
+        let right_w = avail_w.saturating_sub(left_w);
+        let total_h = desk.h.saturating_sub(pad * 2);
+        let term_h = (total_h * 52) / 100;
+        let ff_h = total_h.saturating_sub(term_h + 10);
+
+        // Workspace 0: Telemetry + terminal.aep + firefox.aep
+        self.spawn_window(
+            WindowKind::Telemetry,
+            0,
+            Rect::new(desk.x + pad, desk.y + pad, left_w, total_h),
+            b"AK v9.0 Hardware Telemetry",
+            0xFF0E_A5E9,
+            -1,
+        );
+        self.spawn_window(
+            WindowKind::Terminal,
+            0,
+            Rect::new(desk.x + pad * 2 + left_w, desk.y + pad, right_w, term_h),
+            b"terminal.aep  [Ring-3 Sandbox | PID 5]",
+            0xFF10_B981,
+            1,
+        );
+        self.spawn_window(
+            WindowKind::Firefox,
+            0,
+            Rect::new(desk.x + pad * 2 + left_w, desk.y + pad + term_h + 10, right_w, ff_h),
+            b"firefox.aep  [Ring-3 Sandbox | PID 4]",
+            0xFF8B_5CF6,
+            0,
+        );
+
+        // Workspace 1: XML Personalize + Recycle Bin (30-day)
+        let half_w = avail_w / 2;
+        self.spawn_window(
+            WindowKind::Personalize,
+            1,
+            Rect::new(desk.x + pad, desk.y + pad, half_w, total_h.min(340)),
+            b"ASUTRA XML Personalize & Themes",
+            0xFF14_B8A6,
+            -1,
+        );
+        self.spawn_window(
+            WindowKind::RecycleBin,
+            1,
+            Rect::new(desk.x + pad * 2 + half_w, desk.y + pad, avail_w - half_w, total_h.min(340)),
+            b"Recycle Bin  [abanto://trash | 30d]",
+            0xFFA7_8BFA,
+            -1,
+        );
+
+        // Workspace 2: AEP8 Sandboxed App Manager + Explorer
+        self.spawn_window(
+            WindowKind::Explorer,
+            2,
+            Rect::new(desk.x + pad, desk.y + pad, half_w, total_h.min(320)),
+            b"explorer.aep  [abanto://system]",
+            0xFF3B_82F6,
+            2,
+        );
+        self.spawn_window(
+            WindowKind::ApmCenter,
+            2,
+            Rect::new(desk.x + pad * 2 + half_w, desk.y + pad, avail_w - half_w, total_h.min(320)),
+            b"AEP8 Surface Loader & Sandbox",
+            0xFF10_B981,
+            3,
+        );
+
+        self.damage.mark_full();
+    }
+
+    pub fn spawn_window(
+        &mut self,
+        kind: WindowKind,
+        workspace: u8,
+        rect: Rect,
+        title: &[u8],
+        accent_argb: u32,
+        aep_slot: i8,
+    ) -> Option<usize> {
+        let mut slot = 0usize;
+        while slot < MAX_WINDOWS {
+            if !self.windows[slot].active {
+                let mut w = Window::EMPTY;
+                w.id = self.next_win_id;
+                self.next_win_id = self.next_win_id.wrapping_add(1).max(1);
+                w.active = true;
+                w.visible = true;
+                w.workspace = workspace % (WORKSPACE_COUNT as u8);
+                w.kind = kind;
+                w.rect = rect;
+                w.restore_rect = rect;
+                w.depth_z = (self.z_count as i32 + 1) * 10;
+                w.accent_argb = accent_argb;
+                w.aep_slot = aep_slot;
+                w.set_title(title);
+                self.windows[slot] = w;
+                if self.z_count < MAX_WINDOWS {
+                    self.z_order[self.z_count] = slot;
+                    self.z_count += 1;
+                }
+                if w.workspace == self.active_workspace {
+                    self.focused_slot = Some(slot);
+                }
+                self.damage.mark_dirty(rect);
+                return Some(slot);
+            }
+            slot += 1;
+        }
+        None
+    }
+
+    pub fn find_or_focus_kind(&mut self, kind: WindowKind, paradigm: ShellParadigm) -> Option<usize> {
+        let mut i = 0usize;
+        while i < self.z_count {
+            let slot = self.z_order[i];
+            if self.windows[slot].active && self.windows[slot].kind == kind {
+                let ws = self.windows[slot].workspace;
+                self.active_workspace = ws;
+                self.windows[slot].minimized = false;
+                self.windows[slot].visible = true;
+                self.bring_to_front(slot);
+                self.damage.mark_full();
+                return Some(slot);
+            }
+            i += 1;
+        }
+        let desk = usable_desktop_rect(self.screen_w, self.screen_h, paradigm);
+        let rect = Rect::new(desk.x + 40, desk.y + 32, (desk.w - 80).clamp(MIN_WIN_W, 560), (desk.h - 64).clamp(MIN_WIN_H, 360));
+        let (title, accent, aep_slot) = match kind {
+            WindowKind::Telemetry => (&b"AK v9.0 Hardware Telemetry"[..], 0xFF0E_A5E9, -1),
+            WindowKind::Terminal => (&b"terminal.aep  [Ring-3 Sandbox | PID 5]"[..], 0xFF10_B981, 1),
+            WindowKind::Firefox => (&b"firefox.aep  [Ring-3 Sandbox | PID 4]"[..], 0xFF8B_5CF6, 0),
+            WindowKind::Explorer => (&b"explorer.aep  [abanto://system]"[..], 0xFF3B_82F6, 2),
+            WindowKind::ApmCenter => (&b"AEP8 Surface Loader & Sandbox"[..], 0xFF10_B981, 3),
+            WindowKind::Chrome => (&b"chrome.aep  [Sandboxed Surface]"[..], 0xFFFA_CC15, -1),
+            WindowKind::Personalize => (&b"ASUTRA XML Personalize & Themes"[..], 0xFF14_B8A6, -1),
+            WindowKind::RecycleBin => (&b"Recycle Bin  [abanto://trash | 30d]"[..], 0xFFA7_8BFA, -1),
+            WindowKind::ExternalAep => (&b"app.aep  [Sandboxed Surface]"[..], 0xFF38_BDF8, -1),
+        };
+        let spawned = self.spawn_window(kind, self.active_workspace, rect, title, accent, aep_slot);
+        if self.layout_mode == LayoutMode::AutoTile {
+            self.apply_auto_tile(paradigm);
+        }
+        self.damage.mark_full();
+        spawned
+    }
+
+    pub fn bring_to_front(&mut self, slot: usize) {
+        if slot >= MAX_WINDOWS || !self.windows[slot].active {
+            return;
+        }
+        let mut pos = None;
+        let mut i = 0usize;
+        while i < self.z_count {
+            if self.z_order[i] == slot {
+                pos = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        if let Some(p) = pos {
+            let mut j = p;
+            while j + 1 < self.z_count {
+                self.z_order[j] = self.z_order[j + 1];
+                j += 1;
+            }
+            self.z_order[self.z_count - 1] = slot;
+        }
+        let mut k = 0usize;
+        while k < self.z_count {
+            let s = self.z_order[k];
+            self.windows[s].depth_z = (k as i32 + 1) * 10;
+            k += 1;
+        }
+        self.focused_slot = Some(slot);
+        self.damage.mark_dirty(self.windows[slot].rect);
+    }
+
+    pub fn switch_workspace(&mut self, ws: usize, paradigm: ShellParadigm) {
+        let next = (ws % WORKSPACE_COUNT) as u8;
+        if next != self.active_workspace {
+            self.active_workspace = next;
+            self.dragging_win = None;
+            self.resizing_win = None;
+            self.snap_preview = SnapMode::None;
+            self.focused_slot = None;
+            let mut i = self.z_count;
+            while i > 0 {
+                i -= 1;
+                let s = self.z_order[i];
+                if self.windows[s].active && self.windows[s].workspace == next && !self.windows[s].minimized {
+                    self.focused_slot = Some(s);
+                    break;
+                }
+            }
+            if self.layout_mode == LayoutMode::AutoTile {
+                self.apply_auto_tile(paradigm);
+            }
+            self.damage.mark_full();
+        }
+    }
+
+    pub fn move_window_to_workspace(&mut self, slot: usize, ws: usize) {
+        if slot >= MAX_WINDOWS || !self.windows[slot].active {
+            return;
+        }
+        self.windows[slot].workspace = (ws % WORKSPACE_COUNT) as u8;
+        self.damage.mark_full();
+    }
+
+    pub fn window_count_in_workspace(&self, ws: usize) -> usize {
+        let target = (ws % WORKSPACE_COUNT) as u8;
+        let mut cnt = 0usize;
+        let mut i = 0usize;
+        while i < MAX_WINDOWS {
+            if self.windows[i].active && self.windows[i].workspace == target {
+                cnt += 1;
+            }
+            i += 1;
+        }
+        cnt
+    }
+
+    pub fn toggle_maximize(&mut self, slot: usize, paradigm: ShellParadigm) {
+        if slot >= MAX_WINDOWS || !self.windows[slot].active {
+            return;
+        }
+        let desk = usable_desktop_rect(self.screen_w, self.screen_h, paradigm);
+        let old = self.windows[slot].rect;
+        if self.windows[slot].maximized || self.windows[slot].snap != SnapMode::None {
+            self.windows[slot].rect = self.windows[slot].restore_rect;
+            self.windows[slot].maximized = false;
+            self.windows[slot].snap = SnapMode::None;
+        } else {
+            self.windows[slot].restore_rect = old;
+            self.windows[slot].rect = desk.inset(4);
+            self.windows[slot].maximized = true;
+            self.windows[slot].snap = SnapMode::Top;
+        }
+        self.damage.mark_pair_dirty(old, self.windows[slot].rect);
+    }
+
+    pub fn apply_snap(&mut self, slot: usize, mode: SnapMode, paradigm: ShellParadigm) {
+        if slot >= MAX_WINDOWS || !self.windows[slot].active {
+            return;
+        }
+        let desk = usable_desktop_rect(self.screen_w, self.screen_h, paradigm);
+        let old = self.windows[slot].rect;
+        if !self.windows[slot].maximized && self.windows[slot].snap == SnapMode::None {
+            self.windows[slot].restore_rect = old;
+        }
+        let gap = 6;
+        let half = (desk.w - gap * 3) / 2;
+        match mode {
+            SnapMode::Top => {
+                self.windows[slot].rect = desk.inset(4);
+                self.windows[slot].maximized = true;
+                self.windows[slot].snap = SnapMode::Top;
+            }
+            SnapMode::Left => {
+                self.windows[slot].rect = Rect::new(desk.x + gap, desk.y + gap, half, desk.h - gap * 2);
+                self.windows[slot].maximized = false;
+                self.windows[slot].snap = SnapMode::Left;
+            }
+            SnapMode::Right => {
+                self.windows[slot].rect = Rect::new(desk.x + gap * 2 + half, desk.y + gap, desk.w - half - gap * 3, desk.h - gap * 2);
+                self.windows[slot].maximized = false;
+                self.windows[slot].snap = SnapMode::Right;
+            }
+            SnapMode::None => {
+                self.windows[slot].rect = self.windows[slot].restore_rect;
+                self.windows[slot].maximized = false;
+                self.windows[slot].snap = SnapMode::None;
+            }
+        }
+        self.damage.mark_pair_dirty(old, self.windows[slot].rect);
+    }
+
+    pub fn snap_preview_rect(&self, mode: SnapMode, paradigm: ShellParadigm) -> Rect {
+        let desk = usable_desktop_rect(self.screen_w, self.screen_h, paradigm);
+        let gap = 6;
+        let half = (desk.w - gap * 3) / 2;
+        match mode {
+            SnapMode::Top => desk.inset(4),
+            SnapMode::Left => Rect::new(desk.x + gap, desk.y + gap, half, desk.h - gap * 2),
+            SnapMode::Right => Rect::new(desk.x + gap * 2 + half, desk.y + gap, desk.w - half - gap * 3, desk.h - gap * 2),
+            SnapMode::None => Rect::ZERO,
+        }
+    }
+
+    pub fn switch_to_floating(&mut self) {
+        self.layout_mode = LayoutMode::Floating;
+    }
+
+    pub fn toggle_layout_mode(&mut self, paradigm: ShellParadigm) {
+        if self.layout_mode == LayoutMode::AutoTile {
+            self.layout_mode = LayoutMode::Floating;
+        } else {
+            self.layout_mode = LayoutMode::AutoTile;
+            self.apply_auto_tile(paradigm);
+        }
+        self.damage.mark_full();
+    }
+
+    /// Master-Stack Auto-Tiling for the active workspace (ported from v8.0 `apply_auto_tile`).
+    pub fn apply_auto_tile(&mut self, paradigm: ShellParadigm) {
+        let desk = usable_desktop_rect(self.screen_w, self.screen_h, paradigm);
+        let mut slots = [0usize; MAX_WINDOWS];
+        let mut count = 0usize;
+        let mut i = 0usize;
+        while i < self.z_count {
+            let s = self.z_order[i];
+            let w = &self.windows[s];
+            if w.active && w.visible && !w.minimized && w.workspace == self.active_workspace {
+                slots[count] = s;
+                count += 1;
+            }
+            i += 1;
+        }
+        if count == 0 {
+            return;
+        }
+        let gap = 8;
+        if count == 1 {
+            let s = slots[0];
+            self.windows[s].rect = desk.inset(gap);
+            self.windows[s].snap = SnapMode::None;
+            self.windows[s].maximized = false;
+            self.damage.mark_full();
+            return;
+        }
+        // Topmost tileable window takes the left Master pane
+        let master = slots[count - 1];
+        let master_w = (desk.w - gap * 3) / 2;
+        let stack_w = desk.w - master_w - gap * 3;
+        self.windows[master].rect = Rect::new(desk.x + gap, desk.y + gap, master_w, desk.h - gap * 2);
+        self.windows[master].snap = SnapMode::None;
+        self.windows[master].maximized = false;
+
+        let stack_cnt = (count - 1) as i32;
+        let avail_h = desk.h - gap * (stack_cnt + 1);
+        let row_h = (avail_h / stack_cnt).max(80);
+        let mut row = 0usize;
+        while row < count - 1 {
+            let s = slots[row];
+            let ry = desk.y + gap + (row as i32) * (row_h + gap);
+            let rh = if row == count - 2 {
+                (desk.bottom() - gap - ry).max(60)
+            } else {
+                row_h
+            };
+            self.windows[s].rect = Rect::new(desk.x + gap * 2 + master_w, ry, stack_w, rh);
+            self.windows[s].snap = SnapMode::None;
+            self.windows[s].maximized = false;
+            row += 1;
+        }
+        self.damage.mark_full();
+    }
+
+    pub fn hit_test_window(&self, px: i32, py: i32) -> Option<usize> {
+        let mut i = self.z_count;
+        while i > 0 {
+            i -= 1;
+            let s = self.z_order[i];
+            let w = &self.windows[s];
+            if w.active && w.visible && !w.minimized && w.workspace == self.active_workspace && w.rect.contains(px, py) {
+                return Some(s);
+            }
+        }
+        None
+    }
+
+    /// Zero-heap Z-order occlusion culling mask ported from v8.0 `occlusion.rs`.
+    pub fn compute_occluded_mask(&self, glass_enabled: bool) -> [bool; MAX_WINDOWS] {
+        let mut occluded = [false; MAX_WINDOWS];
+        if glass_enabled || self.overview_open {
+            return occluded;
+        }
+        let z_count = self.z_count.min(MAX_WINDOWS);
+        let mut i = 0usize;
+        while i < z_count {
+            let back_slot = self.z_order[i];
+            let back = &self.windows[back_slot];
+            if !back.active || !back.visible || back.minimized || back.workspace != self.active_workspace {
+                i += 1;
+                continue;
+            }
+            let (bx1, by1, bx2, by2) = (back.rect.x, back.rect.y, back.rect.right(), back.rect.bottom());
+            let mut j = i + 1;
+            while j < z_count {
+                let front_slot = self.z_order[j];
+                let front = &self.windows[front_slot];
+                if !front.active || !front.visible || front.minimized || front.workspace != self.active_workspace {
+                    j += 1;
+                    continue;
+                }
+                if front.rect.x <= bx1
+                    && front.rect.y <= by1
+                    && front.rect.right() >= bx2
+                    && front.rect.bottom() >= by2
+                {
+                    occluded[back_slot] = true;
+                    break;
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        occluded
+    }
+
+    /// Ticks fixed-point Q16.16 window animations (3D overview tilt and focus pulse).
+    pub fn tick_animations(&mut self) -> bool {
+        let mut dirty = false;
+        if self.overview_open {
+            self.overview_angle_deg = (self.overview_angle_deg + 2) % 360;
+            dirty = true;
+        }
+        let mut i = 0usize;
+        while i < self.z_count {
+            let s = self.z_order[i];
+            let w = &mut self.windows[s];
+            if w.active && w.anim_ticks > 0 {
+                w.anim_ticks -= 1;
+                w.tilt_q16 = (w.anim_ticks as i32) * (Q16_ONE / 16);
+                self.damage.mark_dirty(w.rect);
+                dirty = true;
+            }
+            i += 1;
+        }
+        dirty
+    }
+}
+"""
+)
+
+reg(
+    "crates/asutra-gui/src/xml_ui.rs",
+    r"""
+#![deny(unsafe_op_in_unsafe_fn)]
+
+//! Zero-Copy Declarative XML UI & Theme Engine (`#![no_std]`, Zero-Heap) ported from v8.0.
+//!
+//! Parses `&[u8]` XML documents in-place with a fixed stack of depth `MAX_XML_STACK` (16).
+//! Supported tags: `<asutra-desktop>`, `<theme>`, `<topbar>`, `<dock>`, `<window>`, `<row>`,
+//! `<col>`, `<panel>`, `<button>`, `<label>`, `<progress>`.
+//! Zero heap allocation, zero syscalls, zero floating-point math.
+
+use crate::core_util::{ascii_eq_ignore_case, parse_hex_color, parse_i32_ascii, parse_u64_ascii, trim_ascii};
+use crate::layout::Rect;
+
+pub const MAX_XML_STACK: usize = 16;
+pub const MAX_XML_ACTIONS: usize = 32;
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub enum XmlTagKind {
+    AsutraDesktop,
+    Theme,
+    Topbar,
+    Dock,
+    Window,
+    Row,
+    Col,
+    Panel,
+    Button,
+    Label,
+    Progress,
+    Unknown,
+}
+
+impl XmlTagKind {
+    pub fn from_name(name: &[u8]) -> Self {
+        if ascii_eq_ignore_case(name, b"asutra-desktop") {
+            Self::AsutraDesktop
+        } else if ascii_eq_ignore_case(name, b"theme") {
+            Self::Theme
+        } else if ascii_eq_ignore_case(name, b"topbar") {
+            Self::Topbar
+        } else if ascii_eq_ignore_case(name, b"dock") {
+            Self::Dock
+        } else if ascii_eq_ignore_case(name, b"window") {
+            Self::Window
+        } else if ascii_eq_ignore_case(name, b"row") {
+            Self::Row
+        } else if ascii_eq_ignore_case(name, b"col") {
+            Self::Col
+        } else if ascii_eq_ignore_case(name, b"panel") {
+            Self::Panel
+        } else if ascii_eq_ignore_case(name, b"button") {
+            Self::Button
+        } else if ascii_eq_ignore_case(name, b"label") {
+            Self::Label
+        } else if ascii_eq_ignore_case(name, b"progress") {
+            Self::Progress
+        } else {
+            Self::Unknown
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+pub struct XmlTheme {
+    pub wallpaper_top: u32,
+    pub wallpaper_mid: u32,
+    pub wallpaper_bot: u32,
+    pub window_bg: u32,
+    pub window_body: u32,
+    pub window_border: u32,
+    pub window_border_idle: u32,
+    pub topbar_bg: u32,
+    pub dock_bg: u32,
+    pub accent: u32,
+    pub text_fg: u32,
+    pub text_muted: u32,
+    pub default_radius: u8,
+    pub glass_alpha: u8,
+}
+
+impl XmlTheme {
+    pub const COSMIC_DEFAULT: Self = Self {
+        wallpaper_top: 0xFF0B_1120,
+        wallpaper_mid: 0xFF0F_2447,
+        wallpaper_bot: 0xFF07_1022,
+        window_bg: 0xFF12_2747,
+        window_body: 0xFF11_1827,
+        window_border: 0xFF38_BDF8,
+        window_border_idle: 0xFF33_4155,
+        topbar_bg: 0xFF0F_172A,
+        dock_bg: 0xFF0C_223E,
+        accent: 0xFF0E_A5E9,
+        text_fg: 0xFFF8_FAFC,
+        text_muted: 0xFF94_A3B8,
+        default_radius: 8,
+        glass_alpha: 232,
+    };
+}
+
+/// Emitted primitive node from the XML layout engine (rendered through the GPU command ring).
+#[derive(Copy, Clone)]
+pub struct XmlDrawNode<'a> {
+    pub tag: XmlTagKind,
+    pub rect: Rect,
+    pub bg: u32,
+    pub fg: u32,
+    pub border: u32,
+    pub hover_bg: u32,
+    pub pressed_bg: u32,
+    pub alpha: u8,
+    pub radius: u8,
+    pub value: i32,
+    pub max: i32,
+    pub text: &'a [u8],
+    pub action: &'a [u8],
+}
+
+/// Fixed-size action hit-test entry recorded when evaluating interactive XML views.
+#[derive(Copy, Clone)]
+pub struct XmlActionHit {
+    pub rect: Rect,
+    pub action: [u8; 32],
+    pub action_len: u8,
+}
+
+impl XmlActionHit {
+    pub const EMPTY: Self = Self { rect: Rect::ZERO, action: [0u8; 32], action_len: 0 };
+
+    #[inline]
+    pub fn action_bytes(&self) -> &[u8] {
+        &self.action[..self.action_len as usize]
+    }
+}
+
+#[derive(Copy, Clone)]
+struct XmlAttrs<'a> {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    gap: i32,
+    pad: i32,
+    bg: u32,
+    fg: u32,
+    border: u32,
+    hover_bg: u32,
+    pressed_bg: u32,
+    alpha: u8,
+    radius: u8,
+    value: i32,
+    max: i32,
+    grad_top: u32,
+    grad_mid: u32,
+    grad_bot: u32,
+    title: &'a [u8],
+    text: &'a [u8],
+    action: &'a [u8],
+}
+
+impl<'a> XmlAttrs<'a> {
+    fn default_for(tag: XmlTagKind, theme: &XmlTheme) -> Self {
+        let def_bg = match tag {
+            XmlTagKind::Topbar => theme.topbar_bg,
+            XmlTagKind::Dock => theme.dock_bg,
+            XmlTagKind::Window => theme.window_bg,
+            XmlTagKind::Button => 0xFF1B_3358,
+            XmlTagKind::Panel => theme.window_body,
+            XmlTagKind::Progress => 0xFF0F_172A,
+            _ => theme.window_body,
+        };
+        Self {
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+            gap: 6,
+            pad: 6,
+            bg: def_bg,
+            fg: theme.text_fg,
+            border: theme.window_border_idle,
+            hover_bg: theme.accent,
+            pressed_bg: 0xFF02_84C7,
+            alpha: theme.glass_alpha,
+            radius: theme.default_radius.min(8),
+            value: 0,
+            max: 100,
+            grad_top: theme.wallpaper_top,
+            grad_mid: theme.wallpaper_mid,
+            grad_bot: theme.wallpaper_bot,
+            title: b"",
+            text: b"",
+            action: b"",
+        }
+    }
+
+    fn apply_attr(&mut self, key: &[u8], val: &'a [u8]) {
+        if ascii_eq_ignore_case(key, b"x") {
+            if let Some(v) = parse_i32_ascii(val) { self.x = v; }
+        } else if ascii_eq_ignore_case(key, b"y") {
+            if let Some(v) = parse_i32_ascii(val) { self.y = v; }
+        } else if ascii_eq_ignore_case(key, b"w") {
+            if let Some(v) = parse_i32_ascii(val) { self.w = v.max(0); }
+        } else if ascii_eq_ignore_case(key, b"h") {
+            if let Some(v) = parse_i32_ascii(val) { self.h = v.max(0); }
+        } else if ascii_eq_ignore_case(key, b"gap") {
+            if let Some(v) = parse_i32_ascii(val) { self.gap = v.clamp(0, 64); }
+        } else if ascii_eq_ignore_case(key, b"pad") {
+            if let Some(v) = parse_i32_ascii(val) { self.pad = v.clamp(0, 64); }
+        } else if ascii_eq_ignore_case(key, b"bg") {
+            if let Some(c) = parse_hex_color(val) { self.bg = c; }
+        } else if ascii_eq_ignore_case(key, b"fg") {
+            if let Some(c) = parse_hex_color(val) { self.fg = c; }
+        } else if ascii_eq_ignore_case(key, b"border") {
+            if let Some(c) = parse_hex_color(val) { self.border = c; }
+        } else if ascii_eq_ignore_case(key, b"hover_bg") {
+            if let Some(c) = parse_hex_color(val) { self.hover_bg = c; }
+        } else if ascii_eq_ignore_case(key, b"pressed_bg") {
+            if let Some(c) = parse_hex_color(val) { self.pressed_bg = c; }
+        } else if ascii_eq_ignore_case(key, b"grad_top") {
+            if let Some(c) = parse_hex_color(val) { self.grad_top = c; }
+        } else if ascii_eq_ignore_case(key, b"grad_mid") {
+            if let Some(c) = parse_hex_color(val) { self.grad_mid = c; }
+        } else if ascii_eq_ignore_case(key, b"grad_bot") {
+            if let Some(c) = parse_hex_color(val) { self.grad_bot = c; }
+        } else if ascii_eq_ignore_case(key, b"alpha") {
+            if let Some(v) = parse_u64_ascii(val) { self.alpha = v.min(255) as u8; }
+        } else if ascii_eq_ignore_case(key, b"radius") {
+            if let Some(v) = parse_u64_ascii(val) { self.radius = v.min(24) as u8; }
+        } else if ascii_eq_ignore_case(key, b"value") {
+            if let Some(v) = parse_i32_ascii(val) { self.value = v; }
+        } else if ascii_eq_ignore_case(key, b"max") {
+            if let Some(v) = parse_i32_ascii(val) { self.max = v.max(1); }
+        } else if ascii_eq_ignore_case(key, b"title") {
+            self.title = val;
+        } else if ascii_eq_ignore_case(key, b"text") {
+            self.text = val;
+        } else if ascii_eq_ignore_case(key, b"action") {
+            self.action = val;
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+struct LayoutFrame {
+    tag: XmlTagKind,
+    rect: Rect,
+    cursor_x: i32,
+    cursor_y: i32,
+    gap: i32,
+    pad: i32,
+}
+
+impl LayoutFrame {
+    const EMPTY: Self = Self {
+        tag: XmlTagKind::Unknown,
+        rect: Rect::ZERO,
+        cursor_x: 0,
+        cursor_y: 0,
+        gap: 6,
+        pad: 6,
+    };
+}
+
+fn is_ws(b: u8) -> bool {
+    b == b' ' || b == b'\t' || b == b'\r' || b == b'\n'
+}
+
+fn parse_tag_attrs<'a>(inner: &'a [u8], tag: XmlTagKind, theme: &XmlTheme) -> XmlAttrs<'a> {
+    let mut attrs = XmlAttrs::default_for(tag, theme);
+    let mut i = 0usize;
+    while i < inner.len() {
+        while i < inner.len() && is_ws(inner[i]) {
+            i += 1;
+        }
+        let k_start = i;
+        while i < inner.len() && !is_ws(inner[i]) && inner[i] != b'=' {
+            i += 1;
+        }
+        let key = trim_ascii(&inner[k_start..i]);
+        while i < inner.len() && is_ws(inner[i]) {
+            i += 1;
+        }
+        if i >= inner.len() || inner[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < inner.len() && is_ws(inner[i]) {
+            i += 1;
+        }
+        if i >= inner.len() {
+            break;
+        }
+        let quote = inner[i];
+        let val = if quote == b'"' || quote == b'\'' {
+            i += 1;
+            let v_start = i;
+            while i < inner.len() && inner[i] != quote {
+                i += 1;
+            }
+            let slice = &inner[v_start..i];
+            if i < inner.len() {
+                i += 1;
+            }
+            slice
+        } else {
+            let v_start = i;
+            while i < inner.len() && !is_ws(inner[i]) {
+                i += 1;
+            }
+            &inner[v_start..i]
+        };
+        if !key.is_empty() {
+            attrs.apply_attr(key, val);
+        }
+    }
+    attrs
+}
+
+/// Parses the first `<theme .../>` element inside an XML document without allocation.
+pub fn parse_theme_xml(xml: &[u8]) -> Option<XmlTheme> {
+    let mut theme = XmlTheme::COSMIC_DEFAULT;
+    let mut found = false;
+    let mut i = 0usize;
+    while i < xml.len() {
+        let Some(rel) = xml[i..].iter().position(|&b| b == b'<') else {
+            break;
+        };
+        let lt = i + rel;
+        let Some(end_rel) = xml[lt + 1..].iter().position(|&b| b == b'>') else {
+            break;
+        };
+        let gt = lt + 1 + end_rel;
+        let mut body = trim_ascii(&xml[lt + 1..gt]);
+        i = gt + 1;
+        if body.is_empty() || body[0] == b'/' || body[0] == b'!' || body[0] == b'?' {
+            continue;
+        }
+        if body.last() == Some(&b'/') {
+            body = trim_ascii(&body[..body.len() - 1]);
+        }
+        let name_end = body.iter().position(|&b| is_ws(b)).unwrap_or(body.len());
+        let tag = XmlTagKind::from_name(&body[..name_end]);
+        if tag == XmlTagKind::Theme {
+            let attrs = parse_tag_attrs(&body[name_end..], tag, &theme);
+            theme.wallpaper_top = attrs.grad_top;
+            theme.wallpaper_mid = attrs.grad_mid;
+            theme.wallpaper_bot = attrs.grad_bot;
+            theme.window_bg = attrs.bg;
+            theme.window_border = attrs.border;
+            theme.topbar_bg = attrs.pressed_bg;
+            theme.dock_bg = attrs.pressed_bg;
+            theme.accent = attrs.hover_bg;
+            theme.text_fg = attrs.fg;
+            theme.default_radius = attrs.radius;
+            theme.glass_alpha = attrs.alpha;
+            found = true;
+            break;
+        }
+    }
+    if found { Some(theme) } else { None }
+}
+
+/// Evaluates an XML UI document inside `bounds`, emitting resolved `XmlDrawNode` primitives
+/// to `emit` and populating clickable `actions` for zero-heap pointer dispatch.
+pub fn eval_xml_ui<'a, F>(
+    xml: &'a [u8],
+    bounds: Rect,
+    theme: &XmlTheme,
+    actions: &mut [XmlActionHit; MAX_XML_ACTIONS],
+    mut emit: F,
+) -> usize
+where
+    F: FnMut(XmlDrawNode<'a>),
+{
+    let mut stack = [LayoutFrame::EMPTY; MAX_XML_STACK];
+    let mut sp: usize = 0;
+    stack[0] = LayoutFrame {
+        tag: XmlTagKind::AsutraDesktop,
+        rect: bounds,
+        cursor_x: bounds.x + 6,
+        cursor_y: bounds.y + 6,
+        gap: 6,
+        pad: 6,
+    };
+    sp = 1;
+
+    let mut action_count = 0usize;
+    let mut i = 0usize;
+    while i < xml.len() {
+        let Some(rel) = xml[i..].iter().position(|&b| b == b'<') else {
+            break;
+        };
+        let lt = i + rel;
+        let Some(end_rel) = xml[lt + 1..].iter().position(|&b| b == b'>') else {
+            break;
+        };
+        let gt = lt + 1 + end_rel;
+        let mut body = trim_ascii(&xml[lt + 1..gt]);
+        i = gt + 1;
+
+        if body.is_empty() || body[0] == b'!' || body[0] == b'?' {
+            continue;
+        }
+        if body[0] == b'/' {
+            if sp > 1 {
+                sp -= 1;
+            }
+            continue;
+        }
+        let self_closing = body.last() == Some(&b'/');
+        if self_closing {
+            body = trim_ascii(&body[..body.len() - 1]);
+        }
+
+        let name_end = body.iter().position(|&b| is_ws(b)).unwrap_or(body.len());
+        let tag = XmlTagKind::from_name(&body[..name_end]);
+        let attrs = parse_tag_attrs(&body[name_end..], tag, theme);
+
+        let parent_idx = sp - 1;
+        let parent = stack[parent_idx];
+        let in_row = parent.tag == XmlTagKind::Row;
+
+        let default_w = if attrs.w > 0 {
+            attrs.w
+        } else if in_row {
+            match tag {
+                XmlTagKind::Button => 78,
+                XmlTagKind::Label => (attrs.text.len() as i32) * 8 + 8,
+                _ => 90,
+            }
+        } else {
+            (parent.rect.w - parent.pad * 2).max(40)
+        };
+        let default_h = if attrs.h > 0 {
+            attrs.h
+        } else {
+            match tag {
+                XmlTagKind::Row => 26,
+                XmlTagKind::Button => 22,
+                XmlTagKind::Label => 14,
+                XmlTagKind::Progress => 12,
+                XmlTagKind::Panel => 42,
+                _ => 24,
+            }
+        };
+
+        let rx = if attrs.x != 0 {
+            parent.rect.x + attrs.x
+        } else {
+            parent.cursor_x
+        };
+        let ry = if attrs.y != 0 {
+            parent.rect.y + attrs.y
+        } else {
+            parent.cursor_y
+        };
+        let rect = Rect { x: rx, y: ry, w: default_w, h: default_h };
+
+        if in_row {
+            stack[parent_idx].cursor_x = stack[parent_idx].cursor_x.saturating_add(rect.w + parent.gap);
+        } else {
+            stack[parent_idx].cursor_y = stack[parent_idx].cursor_y.saturating_add(rect.h + parent.gap);
+        }
+
+        if tag == XmlTagKind::Button && !attrs.action.is_empty() && action_count < MAX_XML_ACTIONS {
+            let mut act = [0u8; 32];
+            let n = attrs.action.len().min(32);
+            act[..n].copy_from_slice(&attrs.action[..n]);
+            actions[action_count] = XmlActionHit { rect, action: act, action_len: n as u8 };
+            action_count += 1;
+        }
+
+        if !matches!(tag, XmlTagKind::AsutraDesktop | XmlTagKind::Theme | XmlTagKind::Unknown) {
+            emit(XmlDrawNode {
+                tag,
+                rect,
+                bg: attrs.bg,
+                fg: attrs.fg,
+                border: attrs.border,
+                hover_bg: attrs.hover_bg,
+                pressed_bg: attrs.pressed_bg,
+                alpha: attrs.alpha,
+                radius: attrs.radius,
+                value: attrs.value,
+                max: attrs.max,
+                text: if !attrs.text.is_empty() { attrs.text } else { attrs.title },
+                action: attrs.action,
+            });
+        }
+
+        if !self_closing && sp < MAX_XML_STACK {
+            stack[sp] = LayoutFrame {
+                tag,
+                rect,
+                cursor_x: rect.x + attrs.pad,
+                cursor_y: rect.y + attrs.pad,
+                gap: attrs.gap,
+                pad: attrs.pad,
+            };
+            sp += 1;
+        }
+    }
+    action_count
+}
+"""
 )
 
 
