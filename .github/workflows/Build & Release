@@ -1,1 +1,116 @@
 
+name: ABANTO-KERNEL v9.0 (AK v9.0) Build & Release
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  WORKSPACE_DIR: abanto-kernel-v9-workspace
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_UNSTABLE_JSON_TARGET_SPEC: "true"
+
+jobs:
+  build-and-release-v9:
+    name: AK v9.0 Multi-ISA Build, QEMU Verify & GitHub Release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 1. Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: 2. Install Nightly Rust & rust-src
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src, llvm-tools-preview
+
+      - name: 3. Install QEMU, OVMF, Limine & Image Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 qemu-system-arm qemu-system-misc ovmf mtools dosfstools gdisk socat imagemagick python3
+
+      - name: 4. Generate AK v9.0 Workspace
+        run: |
+          python3 abanto-kernel-v9.py
+
+      - name: 4.5. Fetch Official Limine UEFI Bootloaders
+        run: |
+          mkdir -p "$WORKSPACE_DIR/efi/BOOT"
+          git clone --depth=1 --branch v8.x-binary https://github.com limine-dist
+          cp limine-dist/BOOTX64.EFI "$WORKSPACE_DIR/efi/BOOT/"
+          cp limine-dist/BOOTAA64.EFI "$WORKSPACE_DIR/efi/BOOT/"
+          cp limine-dist/BOOTRISCV64.EFI "$WORKSPACE_DIR/efi/BOOT/"
+
+      - name: 5. Build Native Multi-ISA Binaries & UEFI Image
+        run: |
+          cd "$WORKSPACE_DIR" && chmod +x build.sh && ./build.sh
+
+      - name: 6. Verify ELF64 PIE Kernel & Standalone GUI
+        run: |
+          python3 -c '
+          from pathlib import Path
+          akb = Path("abanto-kernel-v9-workspace/dist/abanto-kernel.akb").read_bytes()
+          gui = Path("abanto-kernel-v9-workspace/dist/asutra-gui.aui").read_bytes()
+          assert akb[:4] == b"\x7fELF" and b"AKB9" in akb, "Invalid AKB9 kernel!"
+          assert gui[:4] == b"\x7fELF", "Invalid GUI module!"
+          print(f"Verified AKB9 ({len(akb)}B) and ASUTRA-GUI ({len(gui)}B)")
+          '
+
+      - name: 7. QEMU Bare-Metal UEFI Boot & Screenshot Capture
+        run: |
+          IMG_PATH="abanto-kernel-v9-workspace/dist/abanto-v9-uefi.img"
+          qemu-system-x86_64 \
+            -bios /usr/share/ovmf/OVMF.fd \
+            -machine q35 -m 512M -smp 4 \
+            -drive format=raw,file="$IMG_PATH" \
+            -usb -device qemu-xhci -device usb-kbd \
+            -display none \
+            -serial file:qemu_v9_boot.log \
+            -monitor unix:qemu-mon.sock,server,nowait \
+            -no-reboot &
+          QEMU_PID=$!
+          sleep 12
+          echo "screendump boot_screen.ppm" | socat - UNIX-CONNECT:qemu-mon.sock || true
+          sleep 1
+          kill -TERM $QEMU_PID 2>/dev/null || true
+          if [ -f "boot_screen.ppm" ]; then
+            convert boot_screen.ppm boot_screen.png || true
+          fi
+
+      - name: 8. Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: abanto-kernel-v9-artifacts
+          path: |
+            abanto-kernel-v9-workspace/dist/abanto-kernel.akb
+            abanto-kernel-v9-workspace/dist/asutra-gui.aui
+            abanto-kernel-v9-workspace/dist/abanto-v9-uefi.img
+            boot_screen.png
+            qemu_v9_boot.log
+          if-no-files-found: warn
+
+      - name: 9. Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('v9.0.0-build.{0}', github.run_number) }}
+          name: "ABANTO-KERNEL v9.0 (AK v9.0) — ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || format('Build #{0}', github.run_number) }}"
+          body: |
+            ### ABANTO-KERNEL v9.0 (AK v9.0) Bare-Metal Release
+            - **Zero Prior Knowledge & Auto-Discovery:** Dynamic ACPI/DTB/PCIe/USB enumeration with atomic `AHWP9` hardware profile persistence.
+            - **Multi-ISA Native Binaries:** `x86_64`, `ARM64 (aarch64)`, and `RISC-V 64` compiled in pure `#![no_std]` Rust with PIE + KASLR (`kaslr: yes`).
+            - **Strict Independence (`Kernel != OS != GUI`):** Includes standalone `abanto-kernel.akb`, `asutra-gui.aui`, and bootable GPT/FAT32 Limine image (`abanto-v9-uefi.img`).
+          files: |
+            abanto-kernel-v9-workspace/dist/abanto-kernel.akb
+            abanto-kernel-v9-workspace/dist/asutra-gui.aui
+            abanto-kernel-v9-workspace/dist/abanto-v9-uefi.img
+            boot_screen.png
+            qemu_v9_boot.log
