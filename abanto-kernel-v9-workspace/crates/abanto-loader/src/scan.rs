@@ -2025,7 +2025,8 @@ fn compute_board_signature_raw(
     };
     let mut buf = [0u8; 128];
     buf[0..4].copy_from_slice(&(prof_isa as u32).to_le_bytes());
-    buf[4..6].copy_from_slice(&smp_cnt.to_le_bytes());
+    buf[4] = smp_cnt;
+    buf[5] = 0;
     buf[6] = seg_cnt;
     buf[7] = serial_as;
     buf[8..16].copy_from_slice(&ecam_base.to_le_bytes());
