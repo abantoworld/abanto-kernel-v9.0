@@ -10811,6 +10811,7 @@ pub fn populate_live_registry(
         let ud = &handoff.devices[i];
         let mut slot = UniversalDeviceSlot::empty();
         slot.bus_source = match ud.bus_type {
+            BusType::Unknown => DiscoveryBusSource::Unknown,
             BusType::PCIe => DiscoveryBusSource::Pcie,
             BusType::AcpiDevice => DiscoveryBusSource::AcpiAml,
             BusType::DTBPlatform => DiscoveryBusSource::DtbFdt,
