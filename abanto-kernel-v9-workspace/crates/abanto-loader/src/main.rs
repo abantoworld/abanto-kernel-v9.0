@@ -3345,12 +3345,22 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
     LIVE_REGISTRY_PTR.store(reg_ptr, Ordering::Release);
 
     let live_reg = unsafe { &mut *reg_ptr };
-    scan::populate_live_registry(live_reg, &ctx.handoff, &ctx.profile, boot_attempts, last_probed_slot);
+    scan::populate_live_registry_unsealed(
+        live_reg,
+        &ctx.handoff,
+        &ctx.profile,
+        boot_attempts,
+        last_probed_slot,
+    );
+    puts(st, b"[S4.0a] Entering HMAC seal\r\n");
+    scan::seal_live_registry(live_reg);
     if !scan::verify_live_registry_hmac(live_reg) {
         puts(st, b"[AK v9.0 ERROR] LiveDeviceRegistry HMAC verification failed\r\n");
         return 9;
     }
+    puts(st, b"[S4.0b] HMAC seal complete\r\n");
 
+    puts(st, b"[S4.0c] Loading abanto-kernel.akb\r\n");
     let Some((ir_ptr, ir_len)) = read_uefi_file(bs, root, KERNEL_PATH.as_ptr()) else {
         puts(st, b"[AK v9.0 ERROR] Missing \\system\\abanto-kernel.akb\r\n");
         return 6;

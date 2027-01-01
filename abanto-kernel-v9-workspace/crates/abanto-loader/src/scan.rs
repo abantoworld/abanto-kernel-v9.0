@@ -1932,9 +1932,9 @@ pub fn verify_live_registry_hmac(reg: &LiveDeviceRegistry) -> bool {
     ct_eq_32(&expected, &reg.hmac_signature)
 }
 
-/// Populates the HAL `LiveDeviceRegistry` ("LDR2" v2) with dynamic capability minting,
-/// resource whitelist validation, and 3-stage Boot Watchdog Auto-Recovery.
-pub fn populate_live_registry(
+/// Populates the HAL `LiveDeviceRegistry` ("LDR2" v2) in-place without sealing HMAC.
+/// Callers must invoke `seal_live_registry(reg)` afterwards before exposing the registry.
+pub fn populate_live_registry_unsealed(
     reg: &mut LiveDeviceRegistry,
     handoff: &BootHandoff,
     prof: &SavedHardwareProfile,
@@ -2059,6 +2059,18 @@ pub fn populate_live_registry(
     }
 
     reg.active_count = active;
+}
+
+/// Populates the HAL `LiveDeviceRegistry` ("LDR2" v2) with dynamic capability minting,
+/// resource whitelist validation, 3-stage Boot Watchdog Auto-Recovery, and HMAC-SHA256 seal.
+pub fn populate_live_registry(
+    reg: &mut LiveDeviceRegistry,
+    handoff: &BootHandoff,
+    prof: &SavedHardwareProfile,
+    boot_attempts: u32,
+    last_probed_slot: u32,
+) {
+    populate_live_registry_unsealed(reg, handoff, prof, boot_attempts, last_probed_slot);
     seal_live_registry(reg);
 }
 

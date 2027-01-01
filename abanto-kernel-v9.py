@@ -8709,12 +8709,22 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
     LIVE_REGISTRY_PTR.store(reg_ptr, Ordering::Release);
 
     let live_reg = unsafe { &mut *reg_ptr };
-    scan::populate_live_registry(live_reg, &ctx.handoff, &ctx.profile, boot_attempts, last_probed_slot);
+    scan::populate_live_registry_unsealed(
+        live_reg,
+        &ctx.handoff,
+        &ctx.profile,
+        boot_attempts,
+        last_probed_slot,
+    );
+    puts(st, b"[S4.0a] Entering HMAC seal\r\n");
+    scan::seal_live_registry(live_reg);
     if !scan::verify_live_registry_hmac(live_reg) {
         puts(st, b"[AK v9.0 ERROR] LiveDeviceRegistry HMAC verification failed\r\n");
         return 9;
     }
+    puts(st, b"[S4.0b] HMAC seal complete\r\n");
 
+    puts(st, b"[S4.0c] Loading abanto-kernel.akb\r\n");
     let Some((ir_ptr, ir_len)) = read_uefi_file(bs, root, KERNEL_PATH.as_ptr()) else {
         puts(st, b"[AK v9.0 ERROR] Missing \\system\\abanto-kernel.akb\r\n");
         return 6;
@@ -10962,9 +10972,9 @@ pub fn verify_live_registry_hmac(reg: &LiveDeviceRegistry) -> bool {
     ct_eq_32(&expected, &reg.hmac_signature)
 }
 
-/// Populates the HAL `LiveDeviceRegistry` ("LDR2" v2) with dynamic capability minting,
-/// resource whitelist validation, and 3-stage Boot Watchdog Auto-Recovery.
-pub fn populate_live_registry(
+/// Populates the HAL `LiveDeviceRegistry` ("LDR2" v2) in-place without sealing HMAC.
+/// Callers must invoke `seal_live_registry(reg)` afterwards before exposing the registry.
+pub fn populate_live_registry_unsealed(
     reg: &mut LiveDeviceRegistry,
     handoff: &BootHandoff,
     prof: &SavedHardwareProfile,
@@ -11089,6 +11099,18 @@ pub fn populate_live_registry(
     }
 
     reg.active_count = active;
+}
+
+/// Populates the HAL `LiveDeviceRegistry` ("LDR2" v2) with dynamic capability minting,
+/// resource whitelist validation, 3-stage Boot Watchdog Auto-Recovery, and HMAC-SHA256 seal.
+pub fn populate_live_registry(
+    reg: &mut LiveDeviceRegistry,
+    handoff: &BootHandoff,
+    prof: &SavedHardwareProfile,
+    boot_attempts: u32,
+    last_probed_slot: u32,
+) {
+    populate_live_registry_unsealed(reg, handoff, prof, boot_attempts, last_probed_slot);
     seal_live_registry(reg);
 }
 
