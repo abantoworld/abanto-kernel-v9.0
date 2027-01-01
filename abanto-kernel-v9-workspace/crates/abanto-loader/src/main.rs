@@ -3366,6 +3366,43 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
 
     puts(st, b"[S4.0a1] Registry valid, populating\r\n");
     let live_reg = unsafe { &mut *reg_ptr };
+    {
+        let mut msg = [0u8; 64];
+        let mut pos = 0usize;
+        let append_str = |buf: &mut [u8], p: &mut usize, s: &[u8]| {
+            let mut k = 0usize;
+            while k < s.len() && *p < buf.len() {
+                buf[*p] = s[k];
+                *p += 1;
+                k += 1;
+            }
+        };
+        let append_num = |buf: &mut [u8], p: &mut usize, mut v: usize| {
+            let mut d = [0u8; 20];
+            let mut dl = 0usize;
+            if v == 0 {
+                d[0] = b'0';
+                dl = 1;
+            } else {
+                while v > 0 && dl < d.len() {
+                    d[dl] = b'0' + (v % 10) as u8;
+                    v /= 10;
+                    dl += 1;
+                }
+            }
+            while dl > 0 && *p < buf.len() {
+                dl -= 1;
+                buf[*p] = d[dl];
+                *p += 1;
+            }
+        };
+        append_str(&mut msg, &mut pos, b"[S4.0a2] Populating cap=");
+        append_num(&mut msg, &mut pos, live_reg.capacity as usize);
+        append_str(&mut msg, &mut pos, b" total_bytes=");
+        append_num(&mut msg, &mut pos, live_reg.total_bytes as usize);
+        append_str(&mut msg, &mut pos, b"\r\n");
+        puts(st, &msg[..pos]);
+    }
     scan::populate_live_registry_unsealed_logged(
         live_reg,
         &ctx.handoff,
@@ -3374,8 +3411,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
         last_probed_slot,
         |msg| puts(st, msg),
     );
-    puts(st, b"[S4.0a4] Sealing & verifying HMAC\r\n");
-    scan::seal_live_registry(live_reg);
+    scan::seal_live_registry_logged(live_reg, |msg| puts(st, msg));
     if !scan::verify_live_registry_hmac(live_reg) {
         puts(st, b"[AK v9.0 ERROR] LiveDeviceRegistry HMAC verification failed\r\n");
         return 9;

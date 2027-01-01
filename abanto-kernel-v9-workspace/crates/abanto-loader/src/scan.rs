@@ -1910,18 +1910,18 @@ fn validate_resource_whitelist_raw(bar: &DeviceResource, handoff: &BootHandoff) 
     true
 }
 
-/// Formats `[S4.0a3] Populated N devices\r\n` into a caller-supplied stack buffer without heap allocation.
-fn format_populated_msg(buf: &mut [u8; 40], count: u32) -> &[u8] {
-    let prefix = b"[S4.0a3] Populated ";
-    let suffix = b" devices\r\n";
-    let mut pos = 0usize;
-    while pos < prefix.len() && pos < buf.len() {
-        buf[pos] = prefix[pos];
-        pos += 1;
+fn push_ascii(buf: &mut [u8], pos: &mut usize, s: &[u8]) {
+    let mut i = 0usize;
+    while i < s.len() && *pos < buf.len() {
+        buf[*pos] = s[i];
+        *pos += 1;
+        i += 1;
     }
-    let mut digits = [0u8; 10];
+}
+
+fn push_usize(buf: &mut [u8], pos: &mut usize, mut n: usize) {
+    let mut digits = [0u8; 20];
     let mut dlen = 0usize;
-    let mut n = count;
     if n == 0 {
         digits[0] = b'0';
         dlen = 1;
@@ -1932,17 +1932,30 @@ fn format_populated_msg(buf: &mut [u8; 40], count: u32) -> &[u8] {
             dlen += 1;
         }
     }
-    while dlen > 0 && pos < buf.len() {
+    while dlen > 0 && *pos < buf.len() {
         dlen -= 1;
-        buf[pos] = digits[dlen];
-        pos += 1;
+        buf[*pos] = digits[dlen];
+        *pos += 1;
     }
-    let mut s = 0usize;
-    while s < suffix.len() && pos < buf.len() {
-        buf[pos] = suffix[s];
-        pos += 1;
-        s += 1;
-    }
+}
+
+/// Formats `[S4.0a4] Populated N devices\r\n` into a caller-supplied stack buffer without heap allocation.
+fn format_populated_msg(buf: &mut [u8; 48], count: u32) -> &[u8] {
+    let mut pos = 0usize;
+    push_ascii(buf, &mut pos, b"[S4.0a4] Populated ");
+    push_usize(buf, &mut pos, count as usize);
+    push_ascii(buf, &mut pos, b" devices\r\n");
+    &buf[..pos]
+}
+
+/// Formats `[S4.0a5] HMAC slice start=.. end=..\r\n` into a caller-supplied stack buffer.
+fn format_hmac_slice_msg(buf: &mut [u8; 64], start_off: usize, end_off: usize) -> &[u8] {
+    let mut pos = 0usize;
+    push_ascii(buf, &mut pos, b"[S4.0a5] HMAC slice start=");
+    push_usize(buf, &mut pos, start_off);
+    push_ascii(buf, &mut pos, b" end=");
+    push_usize(buf, &mut pos, end_off);
+    push_ascii(buf, &mut pos, b"\r\n");
     &buf[..pos]
 }
 
@@ -1985,7 +1998,34 @@ pub fn count_discovered_devices(handoff: &BootHandoff) -> usize {
 }
 
 /// Computes the HMAC-SHA256 integrity tag over the dynamic `LiveDeviceRegistry` payload (`total_bytes`).
-fn compute_registry_hmac(reg: &LiveDeviceRegistry) -> [u8; 32] {
+fn compute_registry_hmac_logged<F: FnMut(&[u8])>(
+    reg: &LiveDeviceRegistry,
+    mut log: F,
+) -> [u8; 32] {
+    let base = (reg as *const LiveDeviceRegistry).cast::<u8>();
+    if base.is_null()
+        || (base as usize) < 0x1000
+        || (base as usize) % core::mem::align_of::<LiveDeviceRegistry>() != 0
+    {
+        return [0u8; 32];
+    }
+    let total = reg.total_bytes as usize;
+    let hdr_sz = core::mem::size_of::<LiveDeviceRegistry>();
+    if total < 96 || total < hdr_sz {
+        return [0u8; 32];
+    }
+    let Some(min_total) = LiveDeviceRegistry::total_bytes_for_capacity(reg.capacity as usize) else {
+        return [0u8; 32];
+    };
+    if total < min_total {
+        return [0u8; 32];
+    }
+    let start = (&reg.cpu_topology as *const CpuTopologySummary).cast::<u8>();
+    let hdr_off = (start as usize).saturating_sub(base as usize);
+    if hdr_off < 96 || hdr_off >= total {
+        return [0u8; 32];
+    }
+    let len = total - hdr_off;
     let mut key = [0u8; 62];
     key[..32].copy_from_slice(&reg.board_signature);
     key[32..46].copy_from_slice(b"ABANTO-LDR2-V2");
@@ -1993,34 +2033,48 @@ fn compute_registry_hmac(reg: &LiveDeviceRegistry) -> [u8; 32] {
     key[50..54].copy_from_slice(&reg.total_bytes.to_le_bytes());
     key[54..58].copy_from_slice(&reg.active_count.to_le_bytes());
     key[58..62].copy_from_slice(&reg.recovery_level.to_le_bytes());
-    let start = (&reg.cpu_topology as *const CpuTopologySummary).cast::<u8>();
-    let base = (reg as *const LiveDeviceRegistry).cast::<u8>();
-    let hdr_off = (start as usize).saturating_sub(base as usize);
-    let total = reg.total_bytes as usize;
-    let Some(min_total) = LiveDeviceRegistry::total_bytes_for_capacity(reg.capacity as usize) else {
-        return [0u8; 32];
-    };
-    if total < min_total || hdr_off >= total {
-        return [0u8; 32];
-    }
-    let len = total - hdr_off;
+    let mut msg_buf = [0u8; 64];
+    log(format_hmac_slice_msg(&mut msg_buf, hdr_off, total));
     // SAFETY: Caller allocated `total_bytes >= size_of::<LiveDeviceRegistry>() + capacity * size_of::<UniversalDeviceSlot>()`
-    // as contiguous memory starting at `reg`; `hdr_off..total` covers `cpu_topology` through all dynamic slots.
+    // as contiguous aligned memory starting at `reg`; `hdr_off..total` (`>= 96`) covers `cpu_topology` through all dynamic slots.
     let body = unsafe { core::slice::from_raw_parts(start, len) };
     hmac_sha256(&key, body)
 }
 
-pub fn seal_live_registry(reg: &mut LiveDeviceRegistry) {
+pub fn seal_live_registry_logged<F: FnMut(&[u8])>(reg: &mut LiveDeviceRegistry, mut log: F) {
+    let base = (reg as *const LiveDeviceRegistry).cast::<u8>();
+    if base.is_null()
+        || (base as usize) < 0x1000
+        || (base as usize) % core::mem::align_of::<LiveDeviceRegistry>() != 0
+    {
+        return;
+    }
+    let total = reg.total_bytes as usize;
+    if total < 96 || total < core::mem::size_of::<LiveDeviceRegistry>() {
+        reg.hmac_signature = [0u8; 32];
+        return;
+    }
     reg.magic = LIVE_REGISTRY_MAGIC;
     reg.version = LIVE_REGISTRY_VERSION;
-    reg.hmac_signature = compute_registry_hmac(reg);
+    reg.hmac_signature = compute_registry_hmac_logged(reg, &mut log);
+}
+
+pub fn seal_live_registry(reg: &mut LiveDeviceRegistry) {
+    seal_live_registry_logged(reg, |_| {});
 }
 
 pub fn verify_live_registry_hmac(reg: &LiveDeviceRegistry) -> bool {
-    if !reg.is_valid_header() {
+    let base = (reg as *const LiveDeviceRegistry).cast::<u8>();
+    if base.is_null()
+        || (base as usize) < 0x1000
+        || (base as usize) % core::mem::align_of::<LiveDeviceRegistry>() != 0
+    {
         return false;
     }
-    let expected = compute_registry_hmac(reg);
+    if (reg.total_bytes as usize) < 96 || !reg.is_valid_header() {
+        return false;
+    }
+    let expected = compute_registry_hmac_logged(reg, |_| {});
     ct_eq_32(&expected, &reg.hmac_signature)
 }
 
@@ -2035,22 +2089,27 @@ pub fn populate_live_registry_unsealed_logged<F: FnMut(&[u8])>(
     last_probed_slot: u32,
     mut log: F,
 ) {
+    let reg_raw = (reg as *mut LiveDeviceRegistry).cast::<u8>();
+    if reg_raw.is_null()
+        || (reg_raw as usize) < 0x1000
+        || (reg_raw as usize) % core::mem::align_of::<LiveDeviceRegistry>() != 0
+    {
+        return;
+    }
     let cap = reg.capacity;
     let total_bytes = reg.total_bytes;
     let Some(min_total) = LiveDeviceRegistry::total_bytes_for_capacity(cap as usize) else {
         return;
     };
-    if (total_bytes as usize) < min_total {
+    if (total_bytes as usize) < core::mem::size_of::<LiveDeviceRegistry>()
+        || (total_bytes as usize) < min_total
+    {
         return;
     }
     let prev_gen = reg.generation_seq.load(Ordering::Acquire);
     // Zero full dynamic registry (header + all `capacity` contiguous slots) in-place.
     unsafe {
-        write_bytes(
-            (reg as *mut LiveDeviceRegistry).cast::<u8>(),
-            0,
-            total_bytes as usize,
-        );
+        write_bytes(reg_raw, 0, total_bytes as usize);
     }
 
     let recovery_level = match boot_attempts {
@@ -2059,6 +2118,7 @@ pub fn populate_live_registry_unsealed_logged<F: FnMut(&[u8])>(
         2 => 2, // Stage 2: quarantine last_probed_slot
         _ => 3, // Stage 3: safe-mode minimal boot
     };
+    // Initialize required header fields BEFORE invoking `slots_mut_slice()` or `seal_live_registry()`.
     reg.magic = LIVE_REGISTRY_MAGIC;
     reg.version = LIVE_REGISTRY_VERSION;
     reg.capacity = cap;
@@ -2084,15 +2144,16 @@ pub fn populate_live_registry_unsealed_logged<F: FnMut(&[u8])>(
     let dev_cnt = count_discovered_devices(handoff).min(cap as usize);
     let devices = &handoff.devices[..dev_cnt];
 
-    log(b"[S4.0a2] Copying devices\r\n");
+    log(b"[S4.0a3] Starting device copy loop\r\n");
 
     let mut active = 0u32;
+    let reg_cap = reg.capacity as usize;
     let slots = reg.slots_mut_slice();
-    let copy_cnt = devices.len().min(slots.len());
-    let mut i = 0usize;
-    while i < copy_cnt {
-        let ud = &devices[i];
-        let slot = &mut slots[i];
+    let copy_cnt = devices.len().min(slots.len()).min(reg_cap);
+    let mut idx = 0usize;
+    while idx < copy_cnt && idx < reg_cap {
+        let ud = &devices[idx];
+        let slot = &mut slots[idx];
         slot.bus_source = match ud.bus_type {
             BusType::Unknown => DiscoveryBusSource::Unknown,
             BusType::PCIe => DiscoveryBusSource::Pcie,
@@ -2154,7 +2215,7 @@ pub fn populate_live_registry_unsealed_logged<F: FnMut(&[u8])>(
             || ud.class_code == 0x07
             || ud.class_code == 0x01
             || (ud.class_code == 0x09 && ud.bus_type == BusType::LegacyIsa);
-        let quarantined = (recovery_level == 2 && (i as u32) == last_probed_slot)
+        let quarantined = (recovery_level == 2 && (idx as u32) == last_probed_slot)
             || (recovery_level >= 3 && !is_essential);
 
         if quarantined {
@@ -2163,19 +2224,19 @@ pub fn populate_live_registry_unsealed_logged<F: FnMut(&[u8])>(
         } else {
             slot.lifecycle = DeviceLifecycleState::Discovered;
             slot.slot_generation = gen_seq as u32;
-            slot.nonce = prof.crc32 ^ ((i as u32).wrapping_mul(0x9E37_79B9) ^ 0xA920_2701);
+            slot.nonce = prof.crc32 ^ ((idx as u32).wrapping_mul(0x9E37_79B9) ^ 0xA920_2701);
             // Mint non-zero unique capability token bound to generation, slot index, class, and nonce.
             slot.capability_token = ((gen_seq & 0xFFFF) << 48)
                 | (((ud.class_code as u64) & 0xFF) << 40)
-                | (((i as u64) & 0xFF) << 32)
+                | (((idx as u64) & 0xFF) << 32)
                 | (slot.nonce as u64);
             active = active.saturating_add(1);
         }
-        i += 1;
+        idx += 1;
     }
 
     reg.active_count = active;
-    let mut msg_buf = [0u8; 40];
+    let mut msg_buf = [0u8; 48];
     log(format_populated_msg(&mut msg_buf, active));
 }
 
