@@ -45,7 +45,8 @@ use abanto_abi::{
     KernelTelemetryView, PowerAction, PowerState, SpscRing, ABI_OP_ATTACH_APP_SURFACE,
     ABI_OP_POWER_STATE, APP_IPC_OP_NAV_URL, APP_IPC_OP_THEME_CYCLE, APP_IPC_OP_VFS_SYNC,
     HID_OP_HEARTBEAT, HID_OP_HOTPLUG, HID_OP_KEY, HID_OP_MOUSE, HID_OP_SCROLL, HID_OP_TOUCHPAD,
-    INVALID_DRIVER_ID, MAX_DRIVER_SLOTS, MAX_TELEMETRY_NODES,
+    INVALID_DRIVER_ID, KEY_EXT_BACKSPACE, KEY_EXT_DOWN, KEY_EXT_ENTER, KEY_EXT_ESC, KEY_EXT_UP,
+    KEY_MOD_ALT, KEY_MOD_CTRL, MAX_DRIVER_SLOTS, MAX_TELEMETRY_NODES,
 };
 pub use abanto_abi::GUI_IPC_OP_POWER_EVENT;
 use core::cell::UnsafeCell;
@@ -1151,10 +1152,11 @@ pub fn process_hid_ring(ring: &SpscRing<IpcMessage, 64>) -> bool {
             if st.launcher.open && st.launcher.tab == LauncherTab::Applications {
                 let mut matched = [0usize; LAUNCHER_APP_COUNT];
                 let cnt = st.launcher.matching_apps(&mut matched);
-                let delta = (msg.arg0 as i64) as i32;
-                if delta < 0 {
+                let _dx = (msg.arg0 as i64) as i32;
+                let dy = (msg.arg1 as i64) as i32;
+                if dy < 0 {
                     st.launcher.scroll_row = st.launcher.scroll_row.saturating_sub(1);
-                } else if (st.launcher.scroll_row + 1) * LAUNCHER_COLS < cnt {
+                } else if dy > 0 && (st.launcher.scroll_row + 1) * LAUNCHER_COLS < cnt {
                     st.launcher.scroll_row = st.launcher.scroll_row.saturating_add(1);
                 }
             }
@@ -1197,10 +1199,11 @@ pub fn process_hid_ring(ring: &SpscRing<IpcMessage, 64>) -> bool {
             st.wm.damage.mark_full();
             dirty = true;
         } else if msg.opcode == HID_OP_KEY {
-            let ch = (msg.arg0 & 0x7F) as u8;
+            let ch = (msg.arg0 & 0xFF) as u8;
+            let ext_kc = ((msg.arg0 >> 16) & 0xFFFF) as u16;
             let mods = (msg.arg1 & 0xFF) as u8;
-            let ctrl = (mods & 1) != 0;
-            let alt = (mods & 2) != 0;
+            let ctrl = (mods & KEY_MOD_CTRL) != 0;
+            let alt = (mods & KEY_MOD_ALT) != 0;
 
             if ctrl && (ch == b'k' || ch == b'K') {
                 st.launcher.open = false;
@@ -1216,15 +1219,23 @@ pub fn process_hid_ring(ring: &SpscRing<IpcMessage, 64>) -> bool {
             } else if alt && (b'1'..=b'4').contains(&ch) {
                 st.wm.overview_open = false;
                 st.wm.switch_workspace((ch - b'1') as usize, st.personalize.shell);
-            } else if ch == 0x1B {
+            } else if ch == 0x1B || ext_kc == KEY_EXT_ESC {
                 st.wm.palette.open = false;
                 st.wm.overview_open = false;
                 st.launcher.open = false;
                 st.wm.damage.mark_full();
             } else if st.wm.palette.open {
-                if ch == 0x08 || ch == 0x7F {
+                if ch == 0x08 || ch == 0x7F || ext_kc == KEY_EXT_BACKSPACE {
                     st.wm.palette.pop_char();
-                } else if ch == b'\r' || ch == b'\n' {
+                } else if ext_kc == KEY_EXT_UP {
+                    st.wm.palette.selected = st.wm.palette.selected.saturating_sub(1);
+                } else if ext_kc == KEY_EXT_DOWN {
+                    let mut matched = [0usize; COMMAND_COUNT];
+                    let cnt = st.wm.palette.matches(&mut matched);
+                    if st.wm.palette.selected + 1 < cnt {
+                        st.wm.palette.selected += 1;
+                    }
+                } else if ch == b'\r' || ch == b'\n' || ext_kc == KEY_EXT_ENTER {
                     let mut matched = [0usize; COMMAND_COUNT];
                     let cnt = st.wm.palette.matches(&mut matched);
                     if cnt > 0 {
@@ -1233,14 +1244,22 @@ pub fn process_hid_ring(ring: &SpscRing<IpcMessage, 64>) -> bool {
                         st.wm.palette.open = false;
                         execute_palette_action(st, act);
                     }
-                } else {
+                } else if (0x20..=0x7E).contains(&ch) {
                     st.wm.palette.push_char(ch);
                 }
                 st.wm.damage.mark_full();
             } else if st.launcher.open {
-                if ch == 0x08 || ch == 0x7F {
+                if ch == 0x08 || ch == 0x7F || ext_kc == KEY_EXT_BACKSPACE {
                     st.launcher.pop_char();
-                } else if ch == b'\r' || ch == b'\n' {
+                } else if ext_kc == KEY_EXT_UP {
+                    st.launcher.scroll_row = st.launcher.scroll_row.saturating_sub(1);
+                } else if ext_kc == KEY_EXT_DOWN {
+                    let mut matched = [0usize; LAUNCHER_APP_COUNT];
+                    let cnt = st.launcher.matching_apps(&mut matched);
+                    if (st.launcher.scroll_row + 1) * LAUNCHER_COLS < cnt {
+                        st.launcher.scroll_row = st.launcher.scroll_row.saturating_add(1);
+                    }
+                } else if ch == b'\r' || ch == b'\n' || ext_kc == KEY_EXT_ENTER {
                     if st.launcher.tab == LauncherTab::Applications {
                         let mut matched = [0usize; LAUNCHER_APP_COUNT];
                         let cnt = st.launcher.matching_apps(&mut matched);
@@ -1256,11 +1275,11 @@ pub fn process_hid_ring(ring: &SpscRing<IpcMessage, 64>) -> bool {
                             execute_launch_target(st, LAUNCHER_PLACES[matched[0]].target);
                         }
                     }
-                } else {
+                } else if (0x20..=0x7E).contains(&ch) {
                     st.launcher.push_char(ch);
                 }
                 st.wm.damage.mark_full();
-            } else if ch == 0x08 || ch == 0x7F {
+            } else if ch == 0x08 || ch == 0x7F || ext_kc == KEY_EXT_BACKSPACE {
                 if st.typed_len > 0 {
                     st.typed_len -= 1;
                 }

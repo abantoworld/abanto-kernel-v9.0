@@ -10,7 +10,8 @@ mod canvas;
 use abanto_abi::{
     AbiStatus, Aep8Header, AppAbiOp, AppAbiRequest, AppSurfaceGrant, CapPerm, DriverHandle,
     IpcMessage, IsaKind, KernelTelemetryView, ABANTO_ABI_VERSION, AEP8_MAGIC, APP_IPC_OP_NAV_URL,
-    INVALID_DRIVER_ID, MAX_DRIVER_SLOTS,
+    INVALID_DRIVER_ID, KEY_EXT_LEFT, KEY_EXT_RIGHT, KEY_NUMPAD_1, KEY_NUMPAD_2, KEY_NUMPAD_3,
+    MAX_DRIVER_SLOTS,
 };
 use canvas::{draw_text, fill_rect, stroke_rect, valid_surface, FmtLine};
 use core::cell::UnsafeCell;
@@ -233,8 +234,8 @@ pub extern "C" fn abanto_app_firefox_entry(req_ptr: *mut AppAbiRequest) -> i32 {
         set_url(st, b"abanto://system/hardware.profile");
     }
 
-    if req.op == AppAbiOp::InputPointer as u32 && (req.pointer_buttons & 1) != 0 {
-        if req.pointer_y >= 0 && req.pointer_y <= 24 {
+    if req.op == AppAbiOp::InputPointer as u32 {
+        if (req.pointer_buttons & 1) != 0 && req.pointer_y >= 0 && req.pointer_y <= 24 {
             let new_tab = ((req.pointer_x - 6) / 82).clamp(0, 2) as u8;
             st.active_tab = new_tab;
             st.nav_count = st.nav_count.saturating_add(1);
@@ -253,17 +254,33 @@ pub extern "C" fn abanto_app_firefox_entry(req_ptr: *mut AppAbiRequest) -> i32 {
                 msg.arg0 = new_tab as u64;
                 let _ = ring.push(msg);
             }
+        } else if req.scroll_dy != 0 {
+            st.nav_count = st.nav_count.saturating_add(1);
         }
     } else if req.op == AppAbiOp::InputKey as u32 {
-        if req.key_char == b'1' {
+        if req.key_char == b'1' || req.ext_keycode == KEY_NUMPAD_1 {
             st.active_tab = 0;
             set_url(st, b"abanto://system/hardware.profile");
-        } else if req.key_char == b'2' {
+        } else if req.key_char == b'2' || req.ext_keycode == KEY_NUMPAD_2 {
             st.active_tab = 1;
             set_url(st, b"abanto://driver/hid-modules");
-        } else if req.key_char == b'3' {
+        } else if req.key_char == b'3' || req.ext_keycode == KEY_NUMPAD_3 {
             st.active_tab = 2;
             set_url(st, b"abanto://app/sandbox-audit");
+        } else if req.ext_keycode == KEY_EXT_LEFT {
+            st.active_tab = st.active_tab.saturating_sub(1);
+            match st.active_tab {
+                0 => set_url(st, b"abanto://system/hardware.profile"),
+                1 => set_url(st, b"abanto://driver/hid-modules"),
+                _ => set_url(st, b"abanto://app/sandbox-audit"),
+            }
+        } else if req.ext_keycode == KEY_EXT_RIGHT {
+            st.active_tab = (st.active_tab + 1).min(2);
+            match st.active_tab {
+                0 => set_url(st, b"abanto://system/hardware.profile"),
+                1 => set_url(st, b"abanto://driver/hid-modules"),
+                _ => set_url(st, b"abanto://app/sandbox-audit"),
+            }
         }
     } else if req.op == AppAbiOp::DeviceHotPlug as u32 {
         let driver_id = req.theme_id;

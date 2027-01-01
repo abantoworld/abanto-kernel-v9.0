@@ -11,7 +11,8 @@ mod canvas;
 use abanto_abi::{
     AbiStatus, Aep8Header, AppAbiOp, AppAbiRequest, AppSurfaceGrant, CapPerm, DriverHandle,
     IpcMessage, IsaKind, KernelTelemetryView, VfsDirSnapshot, ABANTO_ABI_VERSION, AEP8_MAGIC,
-    AFS9_SNAP_MAGIC, APP_IPC_OP_THEME_CYCLE, INVALID_DRIVER_ID, MAX_DRIVER_SLOTS, MAX_VFS_ENTRIES,
+    AFS9_SNAP_MAGIC, APP_IPC_OP_THEME_CYCLE, INVALID_DRIVER_ID, KEY_EXT_BACKSPACE, KEY_EXT_DELETE,
+    KEY_EXT_ENTER, KEY_MOD_CTRL, MAX_DRIVER_SLOTS, MAX_VFS_ENTRIES,
 };
 use canvas::{draw_text, fill_rect, stroke_rect, valid_surface, FmtLine};
 use core::cell::UnsafeCell;
@@ -367,18 +368,23 @@ pub extern "C" fn abanto_app_terminal_entry(req_ptr: *mut AppAbiRequest) -> i32 
 
     if req.op == AppAbiOp::InputKey as u32 {
         let ch = req.key_char;
-        let ctrl = (req.key_mods & 1) != 0;
+        let ext = req.ext_keycode;
+        let ctrl = (req.key_mods & KEY_MOD_CTRL) != 0;
         if ctrl && (ch == b'l' || ch == b'L') {
             st.line_count = 0;
-        } else if ch == 0x08 || ch == 0x7F {
+        } else if ch == 0x08 || ch == 0x7F || ext == KEY_EXT_BACKSPACE || ext == KEY_EXT_DELETE {
             if st.input_len > 0 {
                 st.input_len -= 1;
             }
-        } else if ch == b'\r' || ch == b'\n' {
+        } else if ch == b'\r' || ch == b'\n' || ext == KEY_EXT_ENTER {
             exec_command(st, req, tel, vfs);
         } else if (0x20..=0x7E).contains(&ch) && st.input_len < st.input.len() {
             st.input[st.input_len] = ch;
             st.input_len += 1;
+        }
+    } else if req.op == AppAbiOp::InputPointer as u32 {
+        if req.scroll_dy != 0 {
+            st.cursor_tick = st.cursor_tick.wrapping_add(1);
         }
     } else if req.op == AppAbiOp::TickAndRender as u32 {
         st.cursor_tick = st.cursor_tick.wrapping_add(1);

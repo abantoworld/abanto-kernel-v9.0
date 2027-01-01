@@ -7,6 +7,7 @@ members = [
     "crates/abanto-os",
     "crates/abanto-drivers",
     "crates/asutra-gui",
+    "driver/hybrid_input",
     "driver/usb_xhci_hid",
     "driver/ps2_i8042",
     "driver/i2c_touchpad",

@@ -43,6 +43,7 @@ if command -v cargo >/dev/null 2>&1; then
       -Z build-std-features=compiler-builtins-mem \
       --target "${spec}" \
       -p abanto-os -p abanto-drivers -p asutra-gui \
+      -p abanto-drv-hybrid-input \
       -p abanto-drv-usb-xhci-hid -p abanto-drv-ps2-i8042 -p abanto-drv-i2c-touchpad \
       -p abanto-drv-storage-nvme-ahci -p abanto-drv-net-eth-wifi \
       -p abanto-drv-audio-hda -p abanto-drv-gpu-display \
@@ -72,6 +73,14 @@ if command -v cargo >/dev/null 2>&1; then
       -e asutra_gui_abi_entry -u asutra_gui_abi_entry \
       "target/${arch}-abanto/release/libasutra_gui.a" \
       -o "build/slices/asutra-gui-${arch}.elf"
+
+    "${RUST_LLD}" -flavor gnu \
+      -T "${mod_ld}" \
+      -z max-page-size=0x1000 \
+      --pie --no-dynamic-linker --gc-sections \
+      -e abanto_drv_hybrid_input_entry -u abanto_drv_hybrid_input_entry -u adm_module_init -u adm_device_detach \
+      "target/${arch}-abanto/release/libabanto_drv_hybrid_input.a" \
+      -o "build/slices/hybrid-input-${arch}.elf"
 
     "${RUST_LLD}" -flavor gnu \
       -T "${mod_ld}" \

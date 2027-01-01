@@ -6,12 +6,15 @@
 //! 4. Adjacent same-kind memory map sorting & merging (`MAX_MEM_REGIONS = 128`).
 
 use abanto_abi::{
-    AcpiTableSummary, BootHandoff, BusType, DeviceCategory, DeviceClass, DeviceResource,
-    HardwareNode, IsaKind, MmioBar, PciSegmentDesc, ResFlags, SavedHardwareProfile,
-    UniversalDevice, MAX_ACPI_TABLES, MAX_HARDWARE_NODES, MAX_MMIO_BARS, MAX_PCIE_SEGMENTS,
-    MAX_UNIVERSAL_DEVICES,
+    ct_eq_32, hmac_sha256, sha256_digest, AcpiTableSummary, BootHandoff, BusType,
+    CpuTopologySummary, DeviceBarResource, DeviceCategory, DeviceClass, DeviceLifecycleState,
+    DeviceResource, DiscoveryBusSource, HardwareNode, IsaKind, LiveDeviceRegistry, MmioBar,
+    PciSegmentDesc, ResFlags, SavedHardwareProfile, UniversalDevice, UniversalDeviceSlot,
+    LIVE_REGISTRY_MAGIC, LIVE_REGISTRY_VERSION, MAX_ACPI_TABLES, MAX_HARDWARE_NODES,
+    MAX_LIVE_SLOTS, MAX_MMIO_BARS, MAX_PCIE_SEGMENTS, MAX_UNIVERSAL_DEVICES,
 };
 use core::ptr::{read_unaligned, read_volatile, write_volatile};
+use core::sync::atomic::Ordering;
 
 #[repr(C, packed)]
 struct RsdpV1 {
@@ -107,7 +110,7 @@ fn mirror_to_profile(prof: &mut SavedHardwareProfile, udev: &UniversalDevice, lo
     let mut b = 0usize;
     while b < bcnt {
         let r = udev.bars[b];
-        if r.active != 0 && r.is_io == 0 {
+        if r.active != 0 {
             let slot = node.bar_count as usize;
             if slot < MAX_MMIO_BARS {
                 node.bars[slot] = MmioBar {
@@ -116,7 +119,7 @@ fn mirror_to_profile(prof: &mut SavedHardwareProfile, udev: &UniversalDevice, lo
                     is_prefetchable: r.is_prefetchable,
                     is_64bit: r.is_64bit,
                     active: 1,
-                    _pad: 0,
+                    _pad: r.is_io,
                 };
                 node.bar_count += 1;
             }
@@ -137,6 +140,7 @@ fn classify_pci(class_code: u8, subclass: u8, prog_if: u8) -> DeviceClass {
         (0x01, 0x09, _) => DeviceClass::StorageUfs,
         (0x0C, 0x03, 0x30) => DeviceClass::UsbXhci,
         (0x0C, 0x03, _) => DeviceClass::UsbHid,
+        (0x09, _, _) => DeviceClass::UsbHid,
         (0x02, 0x00, _) => DeviceClass::NetworkEth,
         (0x02, 0x80, _) => DeviceClass::NetworkWifi,
         (0x03, _, _) => DeviceClass::DisplayGpu,
@@ -164,6 +168,11 @@ fn classify_compat_slice(compat: &[u8]) -> DeviceClass {
         DeviceClass::PcieBridge
     } else if slice_contains_any(compat, &[b"xhci", b"usb-ehci", b"usb-ohci"]) {
         DeviceClass::UsbXhci
+    } else if slice_contains_any(
+        compat,
+        &[b"hid-over-i2c", b"i2c-hid-of", b"i8042", b"virtio-input", b"virtio,input"],
+    ) {
+        DeviceClass::UsbHid
     } else if slice_contains_any(compat, &[b"nvme"]) {
         DeviceClass::StorageNvme
     } else if slice_contains_any(compat, &[b"ahci", b"sata"]) {
@@ -174,7 +183,7 @@ fn classify_compat_slice(compat: &[u8]) -> DeviceClass {
         DeviceClass::NetworkEth
     } else if slice_contains_any(compat, &[b"simple-framebuffer", b"drm", b"gpu", b"display"]) {
         DeviceClass::DisplayGpu
-    } else if slice_contains_any(compat, &[b"i2c"]) {
+    } else if slice_contains_any(compat, &[b"snps,designware-i2c", b"i2c"]) {
         DeviceClass::I2cBus
     } else if slice_contains_any(compat, &[b"hda", b"audio", b"i2s"]) {
         DeviceClass::Audio
@@ -294,24 +303,55 @@ fn decode_eisa_id(compressed_le: u32, out: &mut [u8; 64]) -> usize {
     7
 }
 
-fn classify_acpi_hid(hid: &[u8]) -> DeviceClass {
+fn classify_acpi_hid_triplet(hid: &[u8]) -> (DeviceClass, u8, u8, u8) {
+    // Serial UART (16550 compatible) — NOT I2C!
     if hid.starts_with(b"PNP05") {
-        DeviceClass::I2cBus
+        (DeviceClass::Unknown, 0x07, 0x00, 0x02)
+    // PS/2 Keyboard & Mouse
+    } else if hid.starts_with(b"PNP0303") || hid.starts_with(b"PNP03") {
+        (DeviceClass::UsbHid, 0x09, 0x00, 0x00)
+    } else if hid.starts_with(b"PNP0F03")
+        || hid.starts_with(b"PNP0F13")
+        || hid.starts_with(b"PNP0F12")
+        || hid.starts_with(b"PNP0F")
+    {
+        (DeviceClass::UsbHid, 0x09, 0x02, 0x00)
+    // DesignWare I2C host controllers
+    } else if hid.starts_with(b"INT33C2")
+        || hid.starts_with(b"INT33C3")
+        || hid.starts_with(b"INT3446")
+        || hid.starts_with(b"INT3447")
+        || hid.starts_with(b"AMDI0010")
+    {
+        (DeviceClass::I2cBus, 0x0C, 0x80, 0x00)
+    // HID-over-I2C touchpads / touchscreens
+    } else if hid.starts_with(b"PNP0C50")
+        || hid.starts_with(b"SYNA")
+        || hid.starts_with(b"ELAN")
+        || hid.starts_with(b"MSFT0001")
+        || hid.starts_with(b"GXTP")
+    {
+        (DeviceClass::UsbHid, 0x09, 0x04, 0x01)
     } else if hid.starts_with(b"PNP0A0") {
-        DeviceClass::PcieBridge
+        (DeviceClass::PcieBridge, 0x06, 0x00, 0x00)
     } else if hid.starts_with(b"PNP010") || hid.starts_with(b"ACPI000E") {
-        DeviceClass::Timer
+        (DeviceClass::Timer, 0x08, 0x02, 0x00)
     } else if hid.starts_with(b"PNP000") || hid.starts_with(b"ACPI0007") {
-        DeviceClass::InterruptCtrl
+        (DeviceClass::InterruptCtrl, 0x08, 0x00, 0x00)
     } else if hid.starts_with(b"PNP0D1") || hid.starts_with(b"QEMU0002") {
-        DeviceClass::UsbXhci
+        (DeviceClass::UsbXhci, 0x0C, 0x03, 0x30)
     } else {
-        DeviceClass::Unknown
+        (DeviceClass::Unknown, 0xFF, 0x00, 0x00)
     }
 }
 
+fn classify_acpi_hid(hid: &[u8]) -> DeviceClass {
+    classify_acpi_hid_triplet(hid).0
+}
+
 /// Scans DSDT/SSDT AML bytecode (zero-heap, read-only) for `_HID`/`_CID` device identifiers
-/// and nearby CRS MMIO/IO port resource templates (`Memory32Fixed`, `DWordMemory`, `IOPort`).
+/// and nearby CRS resource templates (`Memory32Fixed` 0x86, `IOPort` 0x47,
+/// `I2cSerialBusV2`/`GenericSerialBus` 0x8E, and `Interrupt`/`IRQ` 0x89/0x22/0x23).
 fn scan_aml_for_hid_devices(aml_ptr: *const u8, aml_len: usize, handoff: &mut BootHandoff) {
     if aml_ptr.is_null() || aml_len < 40 {
         return;
@@ -341,7 +381,6 @@ fn scan_aml_for_hid_devices(aml_ptr: *const u8, aml_len: usize, handoff: &mut Bo
         let mut ident = [0u8; 64];
         let mut ilen = 0usize;
         if val_tag == 0x0D {
-            // AML StringPrefix (0x0D) + ASCII + NUL
             let mut k = 0usize;
             while i + 6 + k < aml_len && k < 63 {
                 let ch = unsafe { *aml_ptr.add(i + 6 + k) };
@@ -355,22 +394,23 @@ fn scan_aml_for_hid_devices(aml_ptr: *const u8, aml_len: usize, handoff: &mut Bo
                 k += 1;
             }
         } else if val_tag == 0x0C && i + 10 <= aml_len {
-            // AML DWordPrefix (0x0C) + EISA ID
             let raw_eisa = unsafe { read_unaligned(aml_ptr.add(i + 6).cast::<u32>()) };
             ilen = decode_eisa_id(raw_eisa, &mut ident);
         }
 
         if ilen >= 4 && !has_device_identifier(handoff, BusType::AcpiDevice, &ident[..ilen]) {
-            let cls = classify_acpi_hid(&ident[..ilen]);
+            let (cls, cc, sc, pif) = classify_acpi_hid_triplet(&ident[..ilen]);
             let mut bars = [DeviceResource::empty(); MAX_MMIO_BARS];
             let mut bcnt = 0u8;
-            // Search bounded window after `_HID` for `_CRS` small/large resource descriptors
-            let win_end = (i + 256).min(aml_len);
+            let mut irq_line = 0u32;
+            let mut i2c_slave_addr = 0u16;
+            let mut is_hid_i2c = false;
+            let win_end = (i + 320).min(aml_len);
             let mut j = i + 8;
-            while j + 10 <= win_end && (bcnt as usize) < MAX_MMIO_BARS {
+            while j + 3 <= win_end {
                 let tag = unsafe { *aml_ptr.add(j) };
-                if tag == 0x86 && j + 12 <= win_end {
-                    // Large Memory32Fixed descriptor: tag(1), len_lo(1)=9, len_hi(1)=0, rw(1), base(4), len(4)
+                if tag == 0x86 && j + 12 <= win_end && (bcnt as usize) < MAX_MMIO_BARS {
+                    // Large Memory32Fixed descriptor
                     let dlen = unsafe { read_unaligned(aml_ptr.add(j + 1).cast::<u16>()) };
                     if dlen == 9 {
                         let base = unsafe { read_unaligned(aml_ptr.add(j + 4).cast::<u32>()) } as u64;
@@ -390,8 +430,8 @@ fn scan_aml_for_hid_devices(aml_ptr: *const u8, aml_len: usize, handoff: &mut Bo
                             continue;
                         }
                     }
-                } else if tag == 0x47 && j + 8 <= win_end {
-                    // Small IO Port descriptor: tag(1)=0x47, dec16(1), min_lo/hi(2), max_lo/hi(2), align(1), len(1)
+                } else if tag == 0x47 && j + 8 <= win_end && (bcnt as usize) < MAX_MMIO_BARS {
+                    // Small IO Port descriptor
                     let min_port = unsafe { read_unaligned(aml_ptr.add(j + 2).cast::<u16>()) } as u64;
                     let plen = unsafe { *aml_ptr.add(j + 7) } as u64;
                     if min_port != 0 && plen != 0 {
@@ -408,18 +448,70 @@ fn scan_aml_for_hid_devices(aml_ptr: *const u8, aml_len: usize, handoff: &mut Bo
                         j += 8;
                         continue;
                     }
+                } else if tag == 0x8E && j + 18 <= win_end {
+                    // Large GenericSerialBus / I2cSerialBusV2 descriptor (ACPI Table 6-226/6-228)
+                    let dlen = unsafe { read_unaligned(aml_ptr.add(j + 1).cast::<u16>()) } as usize;
+                    let bus_type = unsafe { *aml_ptr.add(j + 5) };
+                    let type_flags = unsafe { read_unaligned(aml_ptr.add(j + 7).cast::<u16>()) };
+                    let type_data_len = unsafe { read_unaligned(aml_ptr.add(j + 10).cast::<u16>()) } as usize;
+                    if bus_type == 0x01 && dlen >= 15 && type_data_len >= 6 && j + 18 <= win_end {
+                        let raw_addr = unsafe { read_unaligned(aml_ptr.add(j + 16).cast::<u16>()) };
+                        let addr = if (type_flags & 0x01) != 0 {
+                            raw_addr & 0x03FF
+                        } else {
+                            raw_addr & 0x007F
+                        };
+                        if addr != 0 {
+                            i2c_slave_addr = addr;
+                            is_hid_i2c = true;
+                        }
+                        let step = dlen.saturating_add(3);
+                        if j + step <= win_end {
+                            j += step;
+                            continue;
+                        }
+                    }
+                } else if tag == 0x89 && j + 9 <= win_end {
+                    // Large Extended Interrupt descriptor: tag(1), len(2), flags(1), count(1), gsi[0](4)
+                    let dlen = unsafe { read_unaligned(aml_ptr.add(j + 1).cast::<u16>()) } as usize;
+                    let icnt = unsafe { *aml_ptr.add(j + 4) };
+                    if dlen >= 6 && icnt >= 1 {
+                        let gsi = unsafe { read_unaligned(aml_ptr.add(j + 5).cast::<u32>()) };
+                        if gsi != 0 && irq_line == 0 {
+                            irq_line = gsi;
+                        }
+                        let step = dlen.saturating_add(3);
+                        if j + step <= win_end {
+                            j += step;
+                            continue;
+                        }
+                    }
+                } else if (tag == 0x22 || tag == 0x23) && j + 3 <= win_end {
+                    // Small IRQ descriptor (2 or 3 bytes payload)
+                    let mask = unsafe { read_unaligned(aml_ptr.add(j + 1).cast::<u16>()) };
+                    if mask != 0 && irq_line == 0 {
+                        irq_line = mask.trailing_zeros();
+                    }
+                    j += if tag == 0x23 { 4 } else { 3 };
+                    continue;
                 }
                 j += 1;
             }
 
+            // Zero-filter rule: insert both known and unknown ACPI devices
             if let Some(udev) = alloc_universal_device(handoff) {
                 udev.bus_type = BusType::AcpiDevice;
-                udev.category = if cls == DeviceClass::Unknown {
+                udev.category = if cls == DeviceClass::Unknown && cc == 0xFF {
                     DeviceCategory::UnknownOrCustom
                 } else {
                     DeviceCategory::KnownClass(cls)
                 };
+                udev.class_code = cc;
+                udev.subclass = if is_hid_i2c && cc == 0x09 { 0x04 } else { sc };
+                udev.prog_if = if is_hid_i2c && cc == 0x09 { 0x01 } else { pif };
                 udev.present = 1;
+                udev.irq_line = irq_line;
+                udev.subsystem_id = i2c_slave_addr;
                 udev.bar_count = bcnt;
                 udev.raw_identifier = ident;
                 udev.bars = bars;
@@ -650,6 +742,9 @@ struct DtbNodeScope {
     irq_line: u32,
     bus_start: u8,
     bus_end: u8,
+    is_i2c_child: bool,
+    i2c_slave_addr: u16,
+    hid_descr_addr: u16,
 }
 
 impl DtbNodeScope {
@@ -679,6 +774,9 @@ impl DtbNodeScope {
             irq_line: 0,
             bus_start: 0,
             bus_end: 255,
+            is_i2c_child: false,
+            i2c_slave_addr: 0,
+            hid_descr_addr: 0,
         }
     }
 }
@@ -899,6 +997,11 @@ fn parse_dtb_full(dtb_phys: u64, handoff: &mut BootHandoff, prof: &mut SavedHard
                     sc.is_chosen = name_slice == b"chosen";
                     sc.is_aliases = name_slice == b"aliases";
                     sc.is_pcie = name_slice.starts_with(b"pcie@") || name_slice.starts_with(b"pci@");
+                    sc.is_i2c_child = depth > 0
+                        && slice_contains_any(
+                            &scopes[depth - 1].compat[..scopes[depth - 1].compat_len],
+                            &[b"i2c"],
+                        );
                     scopes[depth] = sc;
                     depth += 1;
                 }
@@ -947,8 +1050,8 @@ fn parse_dtb_full(dtb_phys: u64, handoff: &mut BootHandoff, prof: &mut SavedHard
                         serial_cnt += 1;
                     }
 
-                    // Zero-Filter Rule: capture EVERY non-memory/non-cpu DTB node with `reg` resources
-                    if !sc.is_cpu && !sc.is_memory && !sc.is_reserved_mem && sc.reg_count > 0 {
+                    // Zero-Filter Rule: capture EVERY non-memory/non-cpu DTB node with `reg` or child I2C addr
+                    if !sc.is_cpu && !sc.is_memory && !sc.is_reserved_mem && (sc.reg_count > 0 || sc.i2c_slave_addr != 0) {
                         let cls = classify_compat_slice(&sc.compat[..sc.compat_len]);
                         if let Some(udev) = alloc_universal_device(handoff) {
                             udev.bus_type = BusType::DTBPlatform;
@@ -961,6 +1064,16 @@ fn parse_dtb_full(dtb_phys: u64, handoff: &mut BootHandoff, prof: &mut SavedHard
                             udev.irq_line = sc.irq_line;
                             udev.bar_count = sc.reg_count;
                             udev.bars = sc.regs;
+                            udev.subsystem_id = sc.i2c_slave_addr;
+                            udev.subsystem_vendor_id = sc.hid_descr_addr;
+                            if sc.i2c_slave_addr != 0 || sc.hid_descr_addr != 0 {
+                                udev.class_code = 0x09;
+                                udev.subclass = 0x04;
+                                udev.prog_if = 0x01;
+                            } else if cls == DeviceClass::I2cBus {
+                                udev.class_code = 0x0C;
+                                udev.subclass = 0x80;
+                            }
                             if sc.compat_len > 0 {
                                 udev.raw_identifier = sc.compat;
                             } else {
@@ -1026,30 +1139,40 @@ fn parse_dtb_full(dtb_phys: u64, handoff: &mut BootHandoff, prof: &mut SavedHard
                         if slice_contains_any(sl, &[b"arm,pl011", b"ns16550a", b"ns16550", b"snps,dw-apb-uart"]) {
                             top.is_serial = true;
                         }
+                        if slice_contains_any(sl, &[b"hid-over-i2c", b"i2c-hid-of"]) {
+                            top.is_i2c_child = true;
+                        }
+                    } else if cstr_eq_bounded(str_ptr, str_avail, b"hid-descr-addr") && plen == 4 {
+                        top.hid_descr_addr = (u32::from_be(unsafe { read_unaligned(val_ptr.cast::<u32>()) }) & 0xFFFF) as u16;
                     } else if cstr_eq_bounded(str_ptr, str_avail, b"reg") {
-                        let tuple_bytes = ((top.addr_cells + top.size_cells) as usize) * 4;
-                        if tuple_bytes > 0 {
-                            let mut off = 0usize;
-                            let mut rcnt = 0usize;
-                            while off + tuple_bytes <= plen && rcnt < MAX_MMIO_BARS {
-                                let base = read_be_cells(val_ptr, off, top.addr_cells);
-                                let sz = read_be_cells(val_ptr, off + (top.addr_cells as usize) * 4, top.size_cells);
-                                let is64 = top.addr_cells >= 2 || base > (u32::MAX as u64);
-                                top.regs[rcnt] = DeviceResource {
-                                    phys_addr: base,
-                                    size: sz,
-                                    flags: ResFlags::MMIO
-                                        | ResFlags::ACTIVE
-                                        | if is64 { ResFlags::BIT64 } else { 0 },
-                                    active: 1,
-                                    is_io: 0,
-                                    is_64bit: is64 as u8,
-                                    is_prefetchable: 0,
-                                };
-                                rcnt += 1;
-                                off += tuple_bytes;
+                        if top.is_i2c_child && plen == 4 {
+                            let slave = u32::from_be(unsafe { read_unaligned(val_ptr.cast::<u32>()) });
+                            top.i2c_slave_addr = (slave & 0x03FF) as u16;
+                        } else {
+                            let tuple_bytes = ((top.addr_cells + top.size_cells) as usize) * 4;
+                            if tuple_bytes > 0 {
+                                let mut off = 0usize;
+                                let mut rcnt = 0usize;
+                                while off + tuple_bytes <= plen && rcnt < MAX_MMIO_BARS {
+                                    let base = read_be_cells(val_ptr, off, top.addr_cells);
+                                    let sz = read_be_cells(val_ptr, off + (top.addr_cells as usize) * 4, top.size_cells);
+                                    let is64 = top.addr_cells >= 2 || base > (u32::MAX as u64);
+                                    top.regs[rcnt] = DeviceResource {
+                                        phys_addr: base,
+                                        size: sz,
+                                        flags: ResFlags::MMIO
+                                            | ResFlags::ACTIVE
+                                            | if is64 { ResFlags::BIT64 } else { 0 },
+                                        active: 1,
+                                        is_io: 0,
+                                        is_64bit: is64 as u8,
+                                        is_prefetchable: 0,
+                                    };
+                                    rcnt += 1;
+                                    off += tuple_bytes;
+                                }
+                                top.reg_count = rcnt as u8;
                             }
-                            top.reg_count = rcnt as u8;
                         }
                     } else if cstr_eq_bounded(str_ptr, str_avail, b"interrupts") && plen >= 4 {
                         top.irq_line = u32::from_be(unsafe { read_unaligned(val_ptr.cast::<u32>()) });
@@ -1549,8 +1672,286 @@ pub fn perform_full_scan(handoff: &mut BootHandoff, isa: IsaKind) -> SavedHardwa
         }
     }
 
+    // Direct boot-time PS/2 i8042 probe (x86_64) so legacy keyboard/mouse work even without ACPI _HID.
+    probe_direct_ps2_i8042(handoff);
+
     prof.seal();
     prof
+}
+
+/// Safely probes the x86_64 i8042 PS/2 controller ports (`0x64` status / `0x60` data).
+/// Never writes destructive commands at scan time; registers a `DirectPort` device entry
+/// when the controller responds cleanly (status != `0xFF`).
+pub fn probe_direct_ps2_i8042(handoff: &mut BootHandoff) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_device_identifier(handoff, BusType::LegacyIsa, b"DIRECT\\PS2_I8042") {
+            return;
+        }
+        let status: u8;
+        // SAFETY: Reading i8042 status port (0x64) is non-destructive on x86_64.
+        unsafe {
+            core::arch::asm!(
+                "in al, dx",
+                in("dx") 0x64u16,
+                out("al") status,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+        if status == 0xFF {
+            return;
+        }
+        if let Some(udev) = alloc_universal_device(handoff) {
+            udev.bus_type = BusType::LegacyIsa;
+            udev.category = DeviceCategory::KnownClass(DeviceClass::UsbHid);
+            udev.class_code = 0x09;
+            udev.subclass = 0x00;
+            udev.prog_if = 0x00;
+            udev.present = 1;
+            udev.irq_line = 1;
+            udev.bar_count = 2;
+            udev.bars[0] = DeviceResource {
+                phys_addr: 0x60,
+                size: 1,
+                flags: ResFlags::IO_PORT | ResFlags::ACTIVE,
+                active: 1,
+                is_io: 1,
+                is_64bit: 0,
+                is_prefetchable: 0,
+            };
+            udev.bars[1] = DeviceResource {
+                phys_addr: 0x64,
+                size: 1,
+                flags: ResFlags::IO_PORT | ResFlags::ACTIVE,
+                active: 1,
+                is_io: 1,
+                is_64bit: 0,
+                is_prefetchable: 0,
+            };
+            let _ = copy_trunc(&mut udev.raw_identifier, b"DIRECT\\PS2_I8042");
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = handoff;
+    }
+}
+
+/// Validates discovered MMIO and IO port resources against the firmware whitelist
+/// before sealing the `LiveDeviceRegistry` read-only.
+fn validate_resource_whitelist(bar: &DeviceBarResource, handoff: &BootHandoff) -> bool {
+    if bar.active == 0 || bar.size == 0 {
+        return false;
+    }
+    if bar.is_io != 0 {
+        return bar.phys_addr >= 1 && bar.phys_addr.saturating_add(bar.size) <= 0x1_0000;
+    }
+    let end = match bar.phys_addr.checked_add(bar.size) {
+        Some(e) if bar.phys_addr != 0 => e,
+        _ => return false,
+    };
+    let fb = handoff.fb;
+    if fb.phys_addr != 0 && fb.size_bytes != 0 {
+        let fb_end = fb.phys_addr.saturating_add(fb.size_bytes);
+        if bar.phys_addr >= fb.phys_addr && end <= fb_end {
+            return true;
+        }
+    }
+    // Reject MMIO windows sitting squarely inside conventional usable RAM (kind == 1).
+    let mut i = 0usize;
+    let cnt = handoff.region_count.min(handoff.regions.len());
+    while i < cnt {
+        let r = handoff.regions[i];
+        if r.kind == 1 && r.length != 0 {
+            let rend = r.base.saturating_add(r.length);
+            if bar.phys_addr >= r.base && end <= rend {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Computes a deterministic SHA-256 board signature binding the saved profile to this machine.
+pub fn compute_board_signature(handoff: &BootHandoff, prof: &SavedHardwareProfile) -> [u8; 32] {
+    let mut buf = [0u8; 128];
+    buf[0..4].copy_from_slice(&(prof.isa as u32).to_le_bytes());
+    buf[4..6].copy_from_slice(&prof.smp_cpu_count.to_le_bytes());
+    buf[6] = prof.segment_count;
+    buf[7] = handoff.serial_addr_space;
+    buf[8..16].copy_from_slice(&prof.ecam_base.to_le_bytes());
+    buf[16..24].copy_from_slice(&prof.intc_base.to_le_bytes());
+    buf[24..32].copy_from_slice(&prof.timer_base.to_le_bytes());
+    buf[32..40].copy_from_slice(&handoff.rsdp_phys.to_le_bytes());
+    buf[40..48].copy_from_slice(&handoff.dtb_phys.to_le_bytes());
+    buf[48..56].copy_from_slice(&handoff.fb.phys_addr.to_le_bytes());
+    buf[56..60].copy_from_slice(&handoff.fb.width.to_le_bytes());
+    buf[60..64].copy_from_slice(&handoff.fb.height.to_le_bytes());
+    let mut off = 64usize;
+    let tcnt = (handoff.acpi_table_count as usize).min(4);
+    let mut t = 0usize;
+    while t < tcnt && off + 16 <= buf.len() {
+        buf[off..off + 4].copy_from_slice(&handoff.acpi_tables[t].signature);
+        buf[off + 4..off + 10].copy_from_slice(&handoff.acpi_tables[t].oem_id);
+        buf[off + 10..off + 14].copy_from_slice(&handoff.acpi_tables[t].length.to_le_bytes());
+        off += 16;
+        t += 1;
+    }
+    sha256_digest(&buf)
+}
+
+/// Computes the HMAC-SHA256 integrity tag over the `LiveDeviceRegistry` payload.
+fn compute_registry_hmac(reg: &LiveDeviceRegistry) -> [u8; 32] {
+    let mut key = [0u8; 46];
+    key[..32].copy_from_slice(&reg.board_signature);
+    key[32..46].copy_from_slice(b"ABANTO-LDR2-V2");
+    // Hash immutable metadata + slots region (offset 96..67728)
+    let start = (&reg.cpu_topology as *const CpuTopologySummary).cast::<u8>();
+    let len = core::mem::size_of::<CpuTopologySummary>()
+        + core::mem::size_of::<[UniversalDeviceSlot; MAX_LIVE_SLOTS]>();
+    // SAFETY: `cpu_topology` and `slots` are contiguous inside `#[repr(C)] LiveDeviceRegistry`.
+    let body = unsafe { core::slice::from_raw_parts(start, len) };
+    hmac_sha256(&key, body)
+}
+
+pub fn seal_live_registry(reg: &mut LiveDeviceRegistry) {
+    reg.magic = LIVE_REGISTRY_MAGIC;
+    reg.version = LIVE_REGISTRY_VERSION;
+    reg.hmac_signature = compute_registry_hmac(reg);
+}
+
+pub fn verify_live_registry_hmac(reg: &LiveDeviceRegistry) -> bool {
+    if !reg.is_valid_header() {
+        return false;
+    }
+    let expected = compute_registry_hmac(reg);
+    ct_eq_32(&expected, &reg.hmac_signature)
+}
+
+/// Populates the HAL `LiveDeviceRegistry` ("LDR2" v2) with dynamic capability minting,
+/// resource whitelist validation, and 3-stage Boot Watchdog Auto-Recovery.
+pub fn populate_live_registry(
+    reg: &mut LiveDeviceRegistry,
+    handoff: &BootHandoff,
+    prof: &SavedHardwareProfile,
+    boot_attempts: u32,
+    last_probed_slot: u32,
+) {
+    reg.magic = LIVE_REGISTRY_MAGIC;
+    reg.version = LIVE_REGISTRY_VERSION;
+    reg.boot_attempts = boot_attempts;
+    reg.last_probed_slot = last_probed_slot;
+    reg.recovery_level = match boot_attempts {
+        0 => 0, // Stage 0: normal fast-boot verified profile
+        1 => 1, // Stage 1: full dual-source rescan
+        2 => 2, // Stage 2: quarantine last_probed_slot
+        _ => 3, // Stage 3: safe-mode minimal boot
+    };
+    reg.board_signature = compute_board_signature(handoff, prof);
+    reg.cpu_topology = CpuTopologySummary {
+        isa_id: prof.isa as u32,
+        logical_cores: prof.smp_cpu_count.max(1),
+        package_count: 1,
+        timer_freq_hz: 0,
+        intc_base: prof.intc_base,
+        timer_base: prof.timer_base,
+        ecam_base: prof.ecam_base,
+        features: 0,
+    };
+
+    let dev_cnt = (handoff.device_count as usize).min(MAX_LIVE_SLOTS).min(MAX_UNIVERSAL_DEVICES);
+    let gen_seq = reg.generation_seq.load(Ordering::Acquire).wrapping_add(1).max(1);
+    reg.generation_seq.store(gen_seq, Ordering::Release);
+
+    let mut active = 0u32;
+    let mut i = 0usize;
+    while i < MAX_LIVE_SLOTS {
+        if i >= dev_cnt {
+            reg.slots[i] = UniversalDeviceSlot::empty();
+            i += 1;
+            continue;
+        }
+        let ud = &handoff.devices[i];
+        let mut slot = UniversalDeviceSlot::empty();
+        slot.bus_source = match ud.bus_type {
+            BusType::PCIe => DiscoveryBusSource::Pcie,
+            BusType::AcpiDevice => DiscoveryBusSource::AcpiAml,
+            BusType::DTBPlatform => DiscoveryBusSource::DtbFdt,
+            BusType::LegacyIsa => DiscoveryBusSource::DirectPort,
+            BusType::CustomMmio => DiscoveryBusSource::CustomMmio,
+        };
+        slot.class_code = ud.class_code;
+        slot.subclass = ud.subclass;
+        slot.prog_if = ud.prog_if;
+        slot.vendor_id = ud.vendor_id;
+        slot.device_id = ud.device_id;
+        slot.irq_line = ud.irq_line;
+        slot.gsi = ud.irq_line;
+        slot.segment_group = ud.segment_group;
+        slot.bus = ud.bus;
+        slot.device = ud.device;
+        slot.function = ud.function;
+        slot.raw_identifier = ud.raw_identifier;
+        if ud.bus_type == BusType::AcpiDevice || ud.bus_type == BusType::DTBPlatform {
+            slot.i2c_slave_addr = ud.subsystem_id;
+            if ud.bus_type == BusType::DTBPlatform {
+                slot.hid_descr_addr = ud.subsystem_vendor_id;
+            }
+        }
+        if ud.class_code == 0x09 && ud.subclass == 0x04 {
+            slot.hid_protocol = ud.prog_if;
+        }
+
+        let mut b_out = 0u8;
+        let b_in = (ud.bar_count as usize).min(6).min(MAX_MMIO_BARS);
+        let mut b = 0usize;
+        while b < b_in {
+            let src_b = ud.bars[b];
+            let cand = DeviceBarResource {
+                phys_addr: src_b.phys_addr,
+                size: src_b.size,
+                flags: src_b.flags,
+                is_io: src_b.is_io,
+                is_64bit: src_b.is_64bit,
+                is_prefetchable: src_b.is_prefetchable,
+                active: src_b.active,
+            };
+            if validate_resource_whitelist(&cand, handoff) {
+                slot.bars[b_out as usize] = cand;
+                b_out += 1;
+            }
+            b += 1;
+        }
+        slot.bar_count = b_out;
+
+        let is_essential = ud.class_code == 0x03
+            || ud.class_code == 0x07
+            || ud.class_code == 0x01
+            || (ud.class_code == 0x09 && ud.bus_type == BusType::LegacyIsa);
+        let quarantined = (reg.recovery_level == 2 && (i as u32) == last_probed_slot)
+            || (reg.recovery_level >= 3 && !is_essential);
+
+        if quarantined {
+            slot.lifecycle = DeviceLifecycleState::Quarantined;
+            slot.capability_token = 0;
+        } else {
+            slot.lifecycle = DeviceLifecycleState::Discovered;
+            slot.slot_generation = gen_seq as u32;
+            slot.nonce = prof.crc32 ^ ((i as u32).wrapping_mul(0x9E37_79B9) ^ 0xA920_2701);
+            // Mint non-zero unique capability token bound to generation, slot index, class, and nonce.
+            slot.capability_token = ((gen_seq & 0xFFFF) << 48)
+                | (((ud.class_code as u64) & 0xFF) << 40)
+                | (((i as u64) & 0xFF) << 32)
+                | (slot.nonce as u64);
+            active = active.saturating_add(1);
+        }
+        reg.slots[i] = slot;
+        i += 1;
+    }
+
+    reg.active_count = active;
+    seal_live_registry(reg);
 }
 
 /// Emits a zero-hardcoded-address message to dynamically discovered ACPI SPCR / DTB UART.

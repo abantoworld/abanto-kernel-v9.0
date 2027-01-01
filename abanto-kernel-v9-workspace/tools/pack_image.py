@@ -12,6 +12,7 @@ GPT + FAT32 UEFI disk image containing:
   /system/abanto-drivers.adm
   /system/asutra-gui.aui
   /system/hardware.profile (optional, when present)
+  /driver/hybrid_input.adm
   /driver/usb_xhci_hid.adm
   /driver/ps2_i8042.adm
   /driver/i2c_touchpad.adm
@@ -647,6 +648,7 @@ def pack_image(root: Path, slices_dir: Path, out_path: Path) -> None:
     adm_bytes = build_universal(b"ADM9", "abanto-drivers", ".elf", b"ADM9-PRELINK", require_elf=True)
     aui_bytes = build_universal(b"AUI9", "asutra-gui", ".elf", b"AUI9-PRELINK", require_elf=True)
 
+    drv_hybrid_bytes = build_universal(b"ADM9", "hybrid-input", ".elf", b"ADM9-HYBRID-HID", require_elf=True)
     drv_usb_bytes = build_universal(b"ADM9", "usb-xhci-hid", ".elf", b"ADM9-USB-XHCI", require_elf=True)
     drv_ps2_bytes = build_universal(b"ADM9", "ps2-i8042", ".elf", b"ADM9-PS2-I8042", require_elf=True)
     drv_i2c_bytes = build_universal(b"ADM9", "i2c-touchpad", ".elf", b"ADM9-I2C-TPAD", require_elf=True)
@@ -663,6 +665,7 @@ def pack_image(root: Path, slices_dir: Path, out_path: Path) -> None:
     (dist / "abanto-os.aos").write_bytes(aos_bytes)
     (dist / "abanto-drivers.adm").write_bytes(adm_bytes)
     (dist / "asutra-gui.aui").write_bytes(aui_bytes)
+    (dist / "driver" / "hybrid_input.adm").write_bytes(drv_hybrid_bytes)
     (dist / "driver" / "usb_xhci_hid.adm").write_bytes(drv_usb_bytes)
     (dist / "driver" / "ps2_i8042.adm").write_bytes(drv_ps2_bytes)
     (dist / "driver" / "i2c_touchpad.adm").write_bytes(drv_i2c_bytes)
@@ -679,6 +682,7 @@ def pack_image(root: Path, slices_dir: Path, out_path: Path) -> None:
         ("system", "abanto-os.aos", aos_bytes),
         ("system", "abanto-drivers.adm", adm_bytes),
         ("system", "asutra-gui.aui", aui_bytes),
+        ("driver", "hybrid_input.adm", drv_hybrid_bytes),
         ("driver", "usb_xhci_hid.adm", drv_usb_bytes),
         ("driver", "ps2_i8042.adm", drv_ps2_bytes),
         ("driver", "i2c_touchpad.adm", drv_i2c_bytes),

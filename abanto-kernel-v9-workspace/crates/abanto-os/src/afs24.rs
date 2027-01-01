@@ -234,7 +234,7 @@ pub fn populate_vfs_snapshot(snap: &mut VfsDirSnapshot) {
     let prof_crc = vol.superblock.profile_crc32;
     let cache_crc = vol.native_cache.header_crc32;
 
-    let items: [VfsDirEntry; 12] = [
+    let items: [VfsDirEntry; 13] = [
         // /system
         make_vfs_entry(VfsDirKind::System, b"abanto-kernel.akb", b"AKB9-IR", 512, 0),
         make_vfs_entry(VfsDirKind::System, b"abanto-os.aos", b"AOS9", 32768, 0),
@@ -243,6 +243,7 @@ pub fn populate_vfs_snapshot(snap: &mut VfsDirSnapshot) {
         make_vfs_entry(VfsDirKind::System, b"hardware.profile", b"AHWP9", prof_size, prof_crc),
         make_vfs_entry(VfsDirKind::System, b"native.cache", b"AKNC9", cache_size, cache_crc),
         // /driver
+        make_vfs_entry(VfsDirKind::Driver, b"hybrid_input.adm", b"ADM9-HID", 24576, 0),
         make_vfs_entry(VfsDirKind::Driver, b"usb_xhci_hid.adm", b"ADM9-USB", 20480, 0),
         make_vfs_entry(VfsDirKind::Driver, b"ps2_i8042.adm", b"ADM9-PS2", 16384, 0),
         make_vfs_entry(VfsDirKind::Driver, b"i2c_touchpad.adm", b"ADM9-I2C", 18432, 0),

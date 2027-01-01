@@ -1010,12 +1010,490 @@ impl TelemetryNodeSummary {
 }
 
 /// HID & HotPlug opcodes carried inside `SpscRing<IpcMessage, 64>`.
+///
+/// Canonical Input ABI Contract:
+/// - `HID_OP_KEY`: `msg.arg0` = ASCII char (0 when extended-only) | `(ext_keycode << 16)`,
+///   `msg.arg1` = canonical modifier bitmask (`KEY_MOD_CTRL=1`, `KEY_MOD_ALT=2`,
+///   `KEY_MOD_SHIFT=4`, `KEY_MOD_SUPER=8`, `KEY_MOD_NUMLOCK=16`).
+/// - `HID_OP_SCROLL`: `msg.arg0` = horizontal delta (`i32 as i64 as u64`),
+///   `msg.arg1` = vertical delta (`i32 as i64 as u64`).
+/// - `HID_OP_MOUSE` / `HID_OP_TOUCHPAD`: `msg.payload[0]` packs
+///   `dx: i16` (0..16), `dy: i16` (16..32), `buttons: u8` (32..40), `is_relative` (bit 40).
 pub const HID_OP_KEY: u32 = 0x484B_0001;
 pub const HID_OP_MOUSE: u32 = 0x484D_0002;
 pub const HID_OP_HOTPLUG: u32 = 0x4850_0003;
 pub const HID_OP_HEARTBEAT: u32 = 0x4842_0004;
 pub const HID_OP_TOUCHPAD: u32 = 0x4854_0005;
 pub const HID_OP_SCROLL: u32 = 0x4853_0006;
+
+/// Canonical keyboard modifier bits carried in `msg.arg1` (`HID_OP_KEY`) and `AppAbiRequest::key_mods`.
+pub const KEY_MOD_CTRL: u8 = 1 << 0;
+pub const KEY_MOD_ALT: u8 = 1 << 1;
+pub const KEY_MOD_SHIFT: u8 = 1 << 2;
+pub const KEY_MOD_SUPER: u8 = 1 << 3;
+pub const KEY_MOD_NUMLOCK: u8 = 1 << 4;
+
+/// Canonical extended & numpad keycodes (`KEY_EXT_BASE + code`).
+pub const KEY_EXT_BASE: u16 = 0xE000;
+pub const KEY_EXT_UP: u16 = KEY_EXT_BASE + 0x01;
+pub const KEY_EXT_DOWN: u16 = KEY_EXT_BASE + 0x02;
+pub const KEY_EXT_LEFT: u16 = KEY_EXT_BASE + 0x03;
+pub const KEY_EXT_RIGHT: u16 = KEY_EXT_BASE + 0x04;
+pub const KEY_EXT_HOME: u16 = KEY_EXT_BASE + 0x05;
+pub const KEY_EXT_END: u16 = KEY_EXT_BASE + 0x06;
+pub const KEY_EXT_PGUP: u16 = KEY_EXT_BASE + 0x07;
+pub const KEY_EXT_PGDN: u16 = KEY_EXT_BASE + 0x08;
+pub const KEY_EXT_INSERT: u16 = KEY_EXT_BASE + 0x09;
+pub const KEY_EXT_DELETE: u16 = KEY_EXT_BASE + 0x0A;
+pub const KEY_EXT_ESC: u16 = KEY_EXT_BASE + 0x0B;
+pub const KEY_EXT_TAB: u16 = KEY_EXT_BASE + 0x0C;
+pub const KEY_EXT_ENTER: u16 = KEY_EXT_BASE + 0x0D;
+pub const KEY_EXT_BACKSPACE: u16 = KEY_EXT_BASE + 0x0E;
+pub const KEY_EXT_RCTRL: u16 = KEY_EXT_BASE + 0x10;
+pub const KEY_EXT_RALT: u16 = KEY_EXT_BASE + 0x11;
+pub const KEY_EXT_SUPER: u16 = KEY_EXT_BASE + 0x12;
+pub const KEY_NUMPAD_MUL: u16 = KEY_EXT_BASE + 0x20;
+pub const KEY_NUMPAD_DIV: u16 = KEY_EXT_BASE + 0x21;
+pub const KEY_NUMPAD_SUB: u16 = KEY_EXT_BASE + 0x22;
+pub const KEY_NUMPAD_ADD: u16 = KEY_EXT_BASE + 0x23;
+pub const KEY_NUMPAD_DOT: u16 = KEY_EXT_BASE + 0x24;
+pub const KEY_NUMPAD_0: u16 = KEY_EXT_BASE + 0x30;
+pub const KEY_NUMPAD_1: u16 = KEY_EXT_BASE + 0x31;
+pub const KEY_NUMPAD_2: u16 = KEY_EXT_BASE + 0x32;
+pub const KEY_NUMPAD_3: u16 = KEY_EXT_BASE + 0x33;
+pub const KEY_NUMPAD_4: u16 = KEY_EXT_BASE + 0x34;
+pub const KEY_NUMPAD_5: u16 = KEY_EXT_BASE + 0x35;
+pub const KEY_NUMPAD_6: u16 = KEY_EXT_BASE + 0x36;
+pub const KEY_NUMPAD_7: u16 = KEY_EXT_BASE + 0x37;
+pub const KEY_NUMPAD_8: u16 = KEY_EXT_BASE + 0x38;
+pub const KEY_NUMPAD_9: u16 = KEY_EXT_BASE + 0x39;
+
+/// HAL Live Device Registry ("LDR2" v2) constants.
+pub const LIVE_REGISTRY_MAGIC: u32 = 0x4C44_5232; // "LDR2"
+pub const LIVE_REGISTRY_VERSION: u32 = 2;
+pub const MAX_LIVE_SLOTS: usize = 256;
+
+/// Lifecycle state tracked per slot inside `LiveDeviceRegistry`.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceLifecycleState {
+    Empty = 0,
+    Discovered = 1,
+    Probing = 2,
+    Bound = 3,
+    Active = 4,
+    Detached = 5,
+    Quarantined = 6,
+    Error = 7,
+}
+
+/// Discovery bus source recorded per slot inside `LiveDeviceRegistry`.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiscoveryBusSource {
+    Unknown = 0,
+    Pcie = 1,
+    AcpiAml = 2,
+    DtbFdt = 3,
+    DirectPort = 4,
+    UsbRoot = 5,
+    I2cChild = 6,
+    CustomMmio = 7,
+}
+
+/// Fixed-size resource BAR/IO descriptor stored in `UniversalDeviceSlot`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceBarResource {
+    pub phys_addr: u64,
+    pub size: u64,
+    pub flags: u32,
+    pub is_io: u8,
+    pub is_64bit: u8,
+    pub is_prefetchable: u8,
+    pub active: u8,
+}
+
+impl DeviceBarResource {
+    pub const fn empty() -> Self {
+        Self {
+            phys_addr: 0,
+            size: 0,
+            flags: 0,
+            is_io: 0,
+            is_64bit: 0,
+            is_prefetchable: 0,
+            active: 0,
+        }
+    }
+}
+
+/// CPU/ISA topology summary frozen inside `LiveDeviceRegistry`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CpuTopologySummary {
+    pub isa_id: u32,
+    pub logical_cores: u16,
+    pub package_count: u16,
+    pub timer_freq_hz: u64,
+    pub intc_base: u64,
+    pub timer_base: u64,
+    pub ecam_base: u64,
+    pub features: u64,
+}
+
+impl CpuTopologySummary {
+    pub const fn empty() -> Self {
+        Self {
+            isa_id: 0,
+            logical_cores: 1,
+            package_count: 1,
+            timer_freq_hz: 0,
+            intc_base: 0,
+            timer_base: 0,
+            ecam_base: 0,
+            features: 0,
+        }
+    }
+}
+
+/// Single zero-filter live device slot in the HAL registry (`LiveDeviceRegistry`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct UniversalDeviceSlot {
+    pub capability_token: u64,
+    pub nonce: u32,
+    pub slot_generation: u32,
+    pub lifecycle: DeviceLifecycleState,
+    pub bus_source: DiscoveryBusSource,
+    pub class_code: u8,
+    pub subclass: u8,
+    pub prog_if: u8,
+    pub bar_count: u8,
+    pub usb_port_num: u8,
+    pub usb_slot_id: u8,
+    pub hid_protocol: u8,
+    pub _pad0: u8,
+    pub vendor_id: u16,
+    pub device_id: u16,
+    pub i2c_slave_addr: u16,
+    pub hid_descr_addr: u16,
+    pub _pad1: u16,
+    pub irq_line: u32,
+    pub gsi: u32,
+    pub segment_group: u16,
+    pub bus: u8,
+    pub device: u8,
+    pub function: u8,
+    pub _pad2: [u8; 7],
+    pub bars: [DeviceBarResource; 6],
+    pub raw_identifier: [u8; 64],
+}
+
+impl UniversalDeviceSlot {
+    pub const fn empty() -> Self {
+        Self {
+            capability_token: 0,
+            nonce: 0,
+            slot_generation: 0,
+            lifecycle: DeviceLifecycleState::Empty,
+            bus_source: DiscoveryBusSource::Unknown,
+            class_code: 0,
+            subclass: 0,
+            prog_if: 0,
+            bar_count: 0,
+            usb_port_num: 0,
+            usb_slot_id: 0,
+            hid_protocol: 0,
+            _pad0: 0,
+            vendor_id: 0,
+            device_id: 0,
+            i2c_slave_addr: 0,
+            hid_descr_addr: 0,
+            _pad1: 0,
+            irq_line: 0,
+            gsi: 0,
+            segment_group: 0,
+            bus: 0,
+            device: 0,
+            function: 0,
+            _pad2: [0; 7],
+            bars: [DeviceBarResource::empty(); 6],
+            raw_identifier: [0; 64],
+        }
+    }
+}
+
+/// Zero-heap HAL Live Device Registry ("LDR2" v2) shared read-only with drivers via `DriverAbiRequest`.
+#[repr(C, align(64))]
+pub struct LiveDeviceRegistry {
+    pub magic: u32,
+    pub version: u32,
+    pub active_count: u32,
+    pub boot_attempts: u32,
+    pub generation_seq: core::sync::atomic::AtomicU64,
+    pub last_probed_slot: u32,
+    pub recovery_level: u32,
+    pub board_signature: [u8; 32],
+    pub hmac_signature: [u8; 32],
+    pub cpu_topology: CpuTopologySummary,
+    pub slots: [UniversalDeviceSlot; MAX_LIVE_SLOTS],
+    pub _tail_pad: [u8; 48],
+}
+
+impl LiveDeviceRegistry {
+    pub const fn empty() -> Self {
+        Self {
+            magic: LIVE_REGISTRY_MAGIC,
+            version: LIVE_REGISTRY_VERSION,
+            active_count: 0,
+            boot_attempts: 0,
+            generation_seq: core::sync::atomic::AtomicU64::new(0),
+            last_probed_slot: 0,
+            recovery_level: 0,
+            board_signature: [0; 32],
+            hmac_signature: [0; 32],
+            cpu_topology: CpuTopologySummary::empty(),
+            slots: [UniversalDeviceSlot::empty(); MAX_LIVE_SLOTS],
+            _tail_pad: [0; 48],
+        }
+    }
+
+    #[inline]
+    pub fn is_valid_header(&self) -> bool {
+        self.magic == LIVE_REGISTRY_MAGIC && self.version == LIVE_REGISTRY_VERSION
+    }
+}
+
+/// Pure `#![no_std]`, zero-heap SHA-256 implementation (FIPS 180-4).
+pub fn sha256_digest(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+
+    let process_block = |state: &mut [u32; 8], blk: &[u8; 64]| {
+        let mut w = [0u32; 64];
+        let mut i = 0usize;
+        while i < 16 {
+            w[i] = u32::from_be_bytes([blk[i * 4], blk[i * 4 + 1], blk[i * 4 + 2], blk[i * 4 + 3]]);
+            i += 1;
+        }
+        while i < 64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+            i += 1;
+        }
+        let mut a = state[0];
+        let mut b = state[1];
+        let mut c = state[2];
+        let mut d = state[3];
+        let mut e = state[4];
+        let mut f = state[5];
+        let mut g = state[6];
+        let mut hh = state[7];
+        i = 0;
+        while i < 64 {
+            let big_s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh.wrapping_add(big_s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let big_s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = big_s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+            i += 1;
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(hh);
+    };
+
+    let mut off = 0usize;
+    let mut blk = [0u8; 64];
+    while off + 64 <= data.len() {
+        blk.copy_from_slice(&data[off..off + 64]);
+        process_block(&mut h, &blk);
+        off += 64;
+    }
+
+    let rem = data.len() - off;
+    blk = [0u8; 64];
+    let mut r = 0usize;
+    while r < rem {
+        blk[r] = data[off + r];
+        r += 1;
+    }
+    blk[rem] = 0x80;
+    if rem >= 56 {
+        process_block(&mut h, &blk);
+        blk = [0u8; 64];
+    }
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    blk[56..64].copy_from_slice(&bit_len.to_be_bytes());
+    process_block(&mut h, &blk);
+
+    let mut out = [0u8; 32];
+    let mut j = 0usize;
+    while j < 8 {
+        out[j * 4..j * 4 + 4].copy_from_slice(&h[j].to_be_bytes());
+        j += 1;
+    }
+    out
+}
+
+/// Pure `#![no_std]`, zero-heap HMAC-SHA256 (RFC 2104) with fixed stack buffers.
+pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    let mut k_block = [0u8; 64];
+    if key.len() > 64 {
+        let kh = sha256_digest(key);
+        k_block[..32].copy_from_slice(&kh);
+    } else {
+        let mut i = 0usize;
+        while i < key.len() {
+            k_block[i] = key[i];
+            i += 1;
+        }
+    }
+    let mut ipad = [0u8; 64];
+    let mut opad = [0u8; 64];
+    let mut i = 0usize;
+    while i < 64 {
+        ipad[i] = k_block[i] ^ 0x36;
+        opad[i] = k_block[i] ^ 0x5C;
+        i += 1;
+    }
+
+    // Streaming inner hash using two-step fixed-size SHA-256 wrapper
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let compress = |state: &mut [u32; 8], blk: &[u8; 64]| {
+        let mut w = [0u32; 64];
+        let mut t = 0usize;
+        while t < 16 {
+            w[t] = u32::from_be_bytes([blk[t * 4], blk[t * 4 + 1], blk[t * 4 + 2], blk[t * 4 + 3]]);
+            t += 1;
+        }
+        while t < 64 {
+            let s0 = w[t - 15].rotate_right(7) ^ w[t - 15].rotate_right(18) ^ (w[t - 15] >> 3);
+            let s1 = w[t - 2].rotate_right(17) ^ w[t - 2].rotate_right(19) ^ (w[t - 2] >> 10);
+            w[t] = w[t - 16].wrapping_add(s0).wrapping_add(w[t - 7]).wrapping_add(s1);
+            t += 1;
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) = (
+            state[0], state[1], state[2], state[3], state[4], state[5], state[6], state[7],
+        );
+        t = 0;
+        while t < 64 {
+            let big_s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh.wrapping_add(big_s1).wrapping_add(ch).wrapping_add(K[t]).wrapping_add(w[t]);
+            let big_s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = big_s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+            t += 1;
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(hh);
+    };
+
+    let mut ih: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    compress(&mut ih, &ipad);
+    let mut off = 0usize;
+    let mut blk = [0u8; 64];
+    while off + 64 <= msg.len() {
+        blk.copy_from_slice(&msg[off..off + 64]);
+        compress(&mut ih, &blk);
+        off += 64;
+    }
+    let rem = msg.len() - off;
+    blk = [0u8; 64];
+    let mut r = 0usize;
+    while r < rem {
+        blk[r] = msg[off + r];
+        r += 1;
+    }
+    blk[rem] = 0x80;
+    if rem >= 56 {
+        compress(&mut ih, &blk);
+        blk = [0u8; 64];
+    }
+    let inner_bits = (64u64.wrapping_add(msg.len() as u64)).wrapping_mul(8);
+    blk[56..64].copy_from_slice(&inner_bits.to_be_bytes());
+    compress(&mut ih, &blk);
+
+    let mut inner = [0u8; 32];
+    let mut j = 0usize;
+    while j < 8 {
+        inner[j * 4..j * 4 + 4].copy_from_slice(&ih[j].to_be_bytes());
+        j += 1;
+    }
+
+    let mut outer_buf = [0u8; 96];
+    outer_buf[..64].copy_from_slice(&opad);
+    outer_buf[64..96].copy_from_slice(&inner);
+    sha256_digest(&outer_buf)
+}
+
+/// Constant-time 32-byte digest comparison.
+#[inline]
+pub fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    let mut i = 0usize;
+    while i < 32 {
+        diff |= a[i] ^ b[i];
+        i += 1;
+    }
+    diff == 0
+}
+
 
 /// Out-of-band GUI & Ring-3 App coordination opcodes carried over `SpscRing<IpcMessage, 64>`.
 pub const ABI_OP_ATTACH_APP_SURFACE: u32 = 0x4145_5001;
@@ -1202,6 +1680,8 @@ pub struct DriverAbiRequest {
     pub buf_ptr: *const u8,
     pub struct_size: u32,
     pub _reserved: u32,
+    /// Appended after frozen fields `0..144`: pointer to the HAL `LiveDeviceRegistry` (LDR2 v2).
+    pub live_registry_ptr: *const LiveDeviceRegistry,
 }
 
 impl DriverAbiRequest {
@@ -1226,6 +1706,7 @@ impl DriverAbiRequest {
             buf_ptr: core::ptr::null(),
             struct_size: core::mem::size_of::<Self>() as u32,
             _reserved: 0,
+            live_registry_ptr: core::ptr::null(),
         }
     }
 
@@ -1599,6 +2080,9 @@ pub struct AppAbiRequest {
     pub vfs: *const VfsDirSnapshot,
     pub struct_size: u32,
     pub _reserved: u32,
+    /// Appended after frozen fields `0..136`: canonical extended/numpad keycode (`KEY_EXT_BASE + code`).
+    pub ext_keycode: u16,
+    pub _ext_pad: [u8; 6],
 }
 
 impl AppAbiRequest {
@@ -1622,6 +2106,8 @@ impl AppAbiRequest {
             vfs: core::ptr::null(),
             struct_size: core::mem::size_of::<Self>() as u32,
             _reserved: 0,
+            ext_keycode: 0,
+            _ext_pad: [0; 6],
         }
     }
 
@@ -3059,7 +3545,7 @@ const _: () = {
     assert!(offset_of!(GuiAbiHandshake, surface) == 8);
     assert!(offset_of!(GuiAbiHandshake, telemetry) == 88);
 
-    assert!(size_of::<DriverAbiRequest>() == 152 && align_of::<DriverAbiRequest>() == 8);
+    assert!(size_of::<DriverAbiRequest>() == 160 && align_of::<DriverAbiRequest>() == 8);
     assert!(offset_of!(DriverAbiRequest, abi_version) == 0);
     assert!(offset_of!(DriverAbiRequest, op) == 4);
     assert!(offset_of!(DriverAbiRequest, token) == 32);
@@ -3069,6 +3555,20 @@ const _: () = {
     assert!(offset_of!(DriverAbiRequest, buf_ptr) == 136);
     assert!(offset_of!(DriverAbiRequest, struct_size) == 144);
     assert!(offset_of!(DriverAbiRequest, _reserved) == 148);
+    assert!(offset_of!(DriverAbiRequest, live_registry_ptr) == 152);
+
+    assert!(size_of::<DeviceBarResource>() == 24 && align_of::<DeviceBarResource>() == 8);
+    assert!(size_of::<CpuTopologySummary>() == 48 && align_of::<CpuTopologySummary>() == 8);
+    assert!(size_of::<UniversalDeviceSlot>() == 264 && align_of::<UniversalDeviceSlot>() == 8);
+    assert!(offset_of!(UniversalDeviceSlot, capability_token) == 0);
+    assert!(offset_of!(UniversalDeviceSlot, bars) == 56);
+    assert!(offset_of!(UniversalDeviceSlot, raw_identifier) == 200);
+    assert!(size_of::<LiveDeviceRegistry>() == 67776 && align_of::<LiveDeviceRegistry>() == 64);
+    assert!(offset_of!(LiveDeviceRegistry, generation_seq) == 16);
+    assert!(offset_of!(LiveDeviceRegistry, board_signature) == 32);
+    assert!(offset_of!(LiveDeviceRegistry, hmac_signature) == 64);
+    assert!(offset_of!(LiveDeviceRegistry, cpu_topology) == 96);
+    assert!(offset_of!(LiveDeviceRegistry, slots) == 144);
 
     assert!(size_of::<OsAbiRequest>() == 96 && align_of::<OsAbiRequest>() == 8);
     assert!(offset_of!(OsAbiRequest, abi_version) == 0);
@@ -3082,13 +3582,14 @@ const _: () = {
     assert!(size_of::<VfsDirSnapshot>() == 1168 && align_of::<VfsDirSnapshot>() == 4);
     assert!(size_of::<AppSurfaceGrant>() == 80 && align_of::<AppSurfaceGrant>() == 8);
 
-    assert!(size_of::<AppAbiRequest>() == 144 && align_of::<AppAbiRequest>() == 8);
+    assert!(size_of::<AppAbiRequest>() == 152 && align_of::<AppAbiRequest>() == 8);
     assert!(offset_of!(AppAbiRequest, abi_version) == 0);
     assert!(offset_of!(AppAbiRequest, surface) == 40);
     assert!(offset_of!(AppAbiRequest, telemetry) == 120);
     assert!(offset_of!(AppAbiRequest, vfs) == 128);
     assert!(offset_of!(AppAbiRequest, struct_size) == 136);
     assert!(offset_of!(AppAbiRequest, _reserved) == 140);
+    assert!(offset_of!(AppAbiRequest, ext_keycode) == 144);
 
     assert!(size_of::<AbantoAbiVTable>() == 88 && align_of::<AbantoAbiVTable>() == 8);
     assert!(offset_of!(AbantoAbiVTable, abi_version) == 0);

@@ -13,15 +13,17 @@ use abanto_abi::{
     driver_base::{DriverSlotInfo, DriverSlotTable},
     ieee_crc32, AbiStatus, Akb9FatHeader, Akb9IrHeader, AppAbiOp, AppAbiRequest, AppSurfaceGrant,
     AudioDeviceOps, BlockDeviceOps, BootHandoff, CapPerm, CapabilityToken, DevIoctlRequest,
-    DeviceClass, DeviceEvent, DisplayDeviceOps, DriverAbiOp, DriverAbiRequest, DriverHandle,
-    FbInfo, GuiAbiHandshake, GuiSurfaceGrant, HidInputOps, HotPlugEvent, HotPlugKind, IpcMessage,
-    IrqHandlerFn, IsaKind, KernelServiceVTable, KernelTelemetryView, MemRegion, NativeCacheHeader,
-    NetDeviceOps, OsAbiOp, OsAbiRequest, PciClass, PowerAction, PowerDeviceOps, SavedHardwareProfile,
-    SpscRing, SubsystemKind, TelemetryNodeSummary, UsbHostOps, VfsDirKind, VfsDirSnapshot,
+    DeviceClass, DeviceEvent, DeviceLifecycleState, DisplayDeviceOps, DriverAbiOp,
+    DriverAbiRequest, DriverHandle, FbInfo, GuiAbiHandshake, GuiSurfaceGrant, HidInputOps,
+    HotPlugEvent, HotPlugKind, IpcMessage, IrqHandlerFn, IsaKind, KernelServiceVTable,
+    KernelTelemetryView, LiveDeviceRegistry, MemRegion, NativeCacheHeader, NetDeviceOps, OsAbiOp,
+    OsAbiRequest, PciClass, PowerAction, PowerDeviceOps, SavedHardwareProfile, SpscRing,
+    SubsystemKind, TelemetryNodeSummary, UsbHostOps, VfsDirKind, VfsDirSnapshot,
     ABANTO_ABI_VERSION, ABI_OP_ATTACH_APP_SURFACE, ABI_OP_POWER_STATE, ADM9_MAGIC, AEP9_MAGIC,
     AOS9_MAGIC, APP_IPC_OP_VFS_SYNC, AUI9_MAGIC, CACHE_STATUS_HIT, CACHE_STATUS_READY,
     DEV_IOCTL_POWER, GUI_ABI_VERSION, GUI_IPC_OP_POWER_EVENT, HID_OP_HOTPLUG, HID_OP_KEY,
-    HID_OP_SCROLL, INVALID_DRIVER_ID, MAX_DRIVER_SLOTS, MAX_HARDWARE_NODES, MAX_TELEMETRY_NODES,
+    HID_OP_MOUSE, HID_OP_SCROLL, HID_OP_TOUCHPAD, INVALID_DRIVER_ID, KEY_EXT_TAB, KEY_MOD_ALT,
+    MAX_DRIVER_SLOTS, MAX_HARDWARE_NODES, MAX_LIVE_SLOTS, MAX_TELEMETRY_NODES,
 };
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
@@ -582,6 +584,7 @@ const APP_SURF_W: u32 = 460;
 const APP_SURF_H: u32 = 240;
 const APP_SURF_PIXELS: usize = (APP_SURF_W as usize) * (APP_SURF_H as usize);
 
+static DRV_HYBRID_INPUT_MOD: StaticCell<LoadedModule> = StaticCell(UnsafeCell::new(LoadedModule::empty()));
 static DRV_USB_MOD: StaticCell<LoadedModule> = StaticCell(UnsafeCell::new(LoadedModule::empty()));
 static DRV_PS2_MOD: StaticCell<LoadedModule> = StaticCell(UnsafeCell::new(LoadedModule::empty()));
 static DRV_I2C_MOD: StaticCell<LoadedModule> = StaticCell(UnsafeCell::new(LoadedModule::empty()));
@@ -593,13 +596,70 @@ static APP_TERM_MOD: StaticCell<LoadedModule> = StaticCell(UnsafeCell::new(Loade
 static APP_FF_MOD: StaticCell<LoadedModule> = StaticCell(UnsafeCell::new(LoadedModule::empty()));
 static APP_FM_MOD: StaticCell<LoadedModule> = StaticCell(UnsafeCell::new(LoadedModule::empty()));
 
+static DRV_RING_HYBRID: SpscRing<IpcMessage, 64> = SpscRing::new();
 static DRV_RING_XHCI: SpscRing<IpcMessage, 64> = SpscRing::new();
 static DRV_RING_PS2: SpscRing<IpcMessage, 64> = SpscRing::new();
 static DRV_RING_I2C: SpscRing<IpcMessage, 64> = SpscRing::new();
 static APP_TX_RING: SpscRing<IpcMessage, 64> = SpscRing::new();
+static HID_REPORT_BUF: StaticCell<[u8; 16]> = StaticCell(UnsafeCell::new([0u8; 16]));
+static LIVE_REGISTRY: StaticCell<LiveDeviceRegistry> = StaticCell(UnsafeCell::new(LiveDeviceRegistry::empty()));
+static FOCUSED_APP_PID: AtomicU32 = AtomicU32::new(5);
+static PROFILE_SYNC_REQUESTED: AtomicBool = AtomicBool::new(false);
 static VFS_SNAPSHOT: StaticCell<VfsDirSnapshot> = StaticCell(UnsafeCell::new(VfsDirSnapshot::empty()));
 static LAST_TELEMETRY: StaticCell<KernelTelemetryView> = StaticCell(UnsafeCell::new(KernelTelemetryView::empty()));
 static APP_SURFACES_SENT: StaticCell<u8> = StaticCell(UnsafeCell::new(0));
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BootWatchdogState {
+    magic: [u8; 4],
+    boot_attempts: u32,
+    last_probed_slot: u32,
+    crc32: u32,
+}
+
+impl BootWatchdogState {
+    const MAGIC: [u8; 4] = *b"AKWD";
+
+    const fn empty() -> Self {
+        Self {
+            magic: Self::MAGIC,
+            boot_attempts: 0,
+            last_probed_slot: 0xFFFF_FFFF,
+            crc32: 0,
+        }
+    }
+
+    fn compute_crc(&self) -> u32 {
+        let mut buf = [0u8; 12];
+        buf[0..4].copy_from_slice(&self.magic);
+        buf[4..8].copy_from_slice(&self.boot_attempts.to_le_bytes());
+        buf[8..12].copy_from_slice(&self.last_probed_slot.to_le_bytes());
+        ieee_crc32(&buf)
+    }
+
+    fn seal(&mut self) {
+        self.magic = Self::MAGIC;
+        self.crc32 = self.compute_crc();
+    }
+
+    fn verify(&self) -> bool {
+        self.magic == Self::MAGIC && self.crc32 == self.compute_crc()
+    }
+}
+
+static WATCHDOG_STATE: StaticCell<BootWatchdogState> =
+    StaticCell(UnsafeCell::new(BootWatchdogState::empty()));
+
+#[inline]
+fn live_registry_ptr() -> *const LiveDeviceRegistry {
+    LIVE_REGISTRY.0.get() as *const LiveDeviceRegistry
+}
+
+#[inline]
+fn hid_report_buf_ptr() -> *mut u8 {
+    HID_REPORT_BUF.0.get().cast::<u8>()
+}
 
 static APP_SURF_TERM: StaticCell<[u32; APP_SURF_PIXELS]> = StaticCell(UnsafeCell::new([0u32; APP_SURF_PIXELS]));
 static APP_SURF_FF: StaticCell<[u32; APP_SURF_PIXELS]> = StaticCell(UnsafeCell::new([0u32; APP_SURF_PIXELS]));
@@ -1115,6 +1175,7 @@ fn block_write_bridge_impl(tok: *const CapabilityToken, lba: u64, buf: *const u8
         buf_ptr: buf,
         struct_size: core::mem::size_of::<DriverAbiRequest>() as u32,
         _reserved: 0,
+        live_registry_ptr: live_registry_ptr(),
     };
     let entry: ModDrvEntryFn = unsafe { core::mem::transmute(ctx.drv_entry_addr) };
     entry(&mut req)
@@ -1550,6 +1611,7 @@ fn bind_extra_driver(mod_entry: u64, prof: &SavedHardwareProfile, ring: &SpscRin
         buf_ptr: svc_ptr.cast::<u8>(),
         struct_size: core::mem::size_of::<DriverAbiRequest>() as u32,
         _reserved: 0,
+        live_registry_ptr: live_registry_ptr(),
     };
     let entry: ModDrvEntryFn = unsafe { core::mem::transmute(mod_entry) };
     let rc = entry(&mut init_req);
@@ -1558,8 +1620,8 @@ fn bind_extra_driver(mod_entry: u64, prof: &SavedHardwareProfile, ring: &SpscRin
     }
     let mut req = init_req;
     req.op = DriverAbiOp::BindAll as u32;
-    req.buf_len = 0;
-    req.buf_ptr = core::ptr::null();
+    req.buf_len = 16;
+    req.buf_ptr = hid_report_buf_ptr() as *const u8;
     let _ = entry(&mut req);
     req.bound_count
 }
@@ -1571,7 +1633,9 @@ fn dispatch_app_op(
     surf_ptr: *mut u32,
     op: AppAbiOp,
     key_char: u8,
+    ext_keycode: u16,
     key_mods: u8,
+    scroll_dx: i16,
     scroll_dy: i16,
     generation: u32,
 ) {
@@ -1606,7 +1670,7 @@ fn dispatch_app_op(
         _pad0: 0,
         pointer_x: 0,
         pointer_y: 0,
-        scroll_dx: 0,
+        scroll_dx,
         scroll_dy,
         theme_id: 0,
         surface: AppSurfaceGrant {
@@ -1625,6 +1689,8 @@ fn dispatch_app_op(
         vfs: VFS_SNAPSHOT.0.get() as *const VfsDirSnapshot,
         struct_size: core::mem::size_of::<AppAbiRequest>() as u32,
         _reserved: 0,
+        ext_keycode,
+        _ext_pad: [0; 6],
     };
     let entry: ModAppEntryFn = unsafe { core::mem::transmute(mod_info.entry) };
     let _ = entry(&mut req);
@@ -1715,6 +1781,8 @@ fn dispatch_app_hotplug_op(
         vfs: VFS_SNAPSHOT.0.get() as *const VfsDirSnapshot,
         struct_size: core::mem::size_of::<AppAbiRequest>() as u32,
         _reserved: 0,
+        ext_keycode: 0,
+        _ext_pad: [0; 6],
     };
     let entry: ModAppEntryFn = unsafe { core::mem::transmute(mod_info.entry) };
     let rc = entry(&mut req);
@@ -1824,7 +1892,7 @@ fn hotplug_attach_device(
             result: 0,
             bound_count: handle.raw(),
             lba: 0,
-            buf_len: 0,
+            buf_len: 16,
             token,
             hotplug: HotPlugEvent {
                 kind,
@@ -1834,10 +1902,11 @@ fn hotplug_attach_device(
                 token,
             },
             profile_ptr,
-            hid_ring: &GUI_EVENT_RING,
-            buf_ptr: core::ptr::null(),
+            hid_ring: &DRV_RING_HYBRID,
+            buf_ptr: hid_report_buf_ptr() as *const u8,
             struct_size: core::mem::size_of::<DriverAbiRequest>() as u32,
             _reserved: 0,
+            live_registry_ptr: live_registry_ptr(),
         };
         let entry: ModDrvEntryFn = unsafe { core::mem::transmute(mod_entry) };
         let rc = entry(&mut req);
@@ -1876,7 +1945,7 @@ fn hotplug_detach_device(
             result: 0,
             bound_count: driver_id,
             lba: 0,
-            buf_len: 0,
+            buf_len: 16,
             token: info.token,
             hotplug: HotPlugEvent {
                 kind: HotPlugKind::DeviceRemoved,
@@ -1886,10 +1955,11 @@ fn hotplug_detach_device(
                 token: info.token,
             },
             profile_ptr,
-            hid_ring: &GUI_EVENT_RING,
-            buf_ptr: core::ptr::null(),
+            hid_ring: &DRV_RING_HYBRID,
+            buf_ptr: hid_report_buf_ptr() as *const u8,
             struct_size: core::mem::size_of::<DriverAbiRequest>() as u32,
             _reserved: 0,
+            live_registry_ptr: live_registry_ptr(),
         };
         let entry: ModDrvEntryFn = unsafe { core::mem::transmute(info.mod_entry) };
         let _ = entry(&mut req);
@@ -1918,7 +1988,7 @@ fn poll_extra_driver_ring(
             result: 0,
             bound_count: 0,
             lba: 0,
-            buf_len: 0,
+            buf_len: 16,
             token: tok,
             hotplug: HotPlugEvent {
                 kind: HotPlugKind::XhciPortChange,
@@ -1929,9 +1999,10 @@ fn poll_extra_driver_ring(
             },
             profile_ptr: prof,
             hid_ring: ring,
-            buf_ptr: core::ptr::null(),
+            buf_ptr: hid_report_buf_ptr() as *const u8,
             struct_size: core::mem::size_of::<DriverAbiRequest>() as u32,
             _reserved: 0,
+            live_registry_ptr: live_registry_ptr(),
         };
         let entry: ModDrvEntryFn = unsafe { core::mem::transmute(mod_entry) };
         let _ = entry(&mut req);
@@ -1949,17 +2020,115 @@ fn poll_extra_driver_ring(
 
     while let Some(msg) = ring.pop() {
         if msg.opcode == HID_OP_KEY {
-            let ch = (msg.arg0 & 0x7F) as u8;
+            let ch = (msg.arg0 & 0xFF) as u8;
+            let ext_kc = ((msg.arg0 >> 16) & 0xFFFF) as u16;
             let mods = (msg.arg1 & 0xFF) as u8;
-            dispatch_app_op(term_mod, 5, VfsDirKind::System as u8, term_surf, AppAbiOp::InputKey, ch, mods, 0, generation);
-            dispatch_app_op(ff_mod, 4, VfsDirKind::System as u8, ff_surf, AppAbiOp::InputKey, ch, mods, 0, generation);
-            dispatch_app_op(fm_mod, 6, VfsDirKind::System as u8, fm_surf, AppAbiOp::InputKey, ch, mods, 0, generation);
+            if (mods & KEY_MOD_ALT) != 0 && (ext_kc == KEY_EXT_TAB || ch == b'\t') {
+                let cur = FOCUSED_APP_PID.load(Ordering::Acquire);
+                let next = match cur {
+                    5 => 4,
+                    4 => 6,
+                    _ => 5,
+                };
+                FOCUSED_APP_PID.store(next, Ordering::Release);
+            } else {
+                match FOCUSED_APP_PID.load(Ordering::Acquire) {
+                    4 => dispatch_app_op(
+                        ff_mod,
+                        4,
+                        VfsDirKind::System as u8,
+                        ff_surf,
+                        AppAbiOp::InputKey,
+                        ch,
+                        ext_kc,
+                        mods,
+                        0,
+                        0,
+                        generation,
+                    ),
+                    6 => dispatch_app_op(
+                        fm_mod,
+                        6,
+                        VfsDirKind::System as u8,
+                        fm_surf,
+                        AppAbiOp::InputKey,
+                        ch,
+                        ext_kc,
+                        mods,
+                        0,
+                        0,
+                        generation,
+                    ),
+                    _ => dispatch_app_op(
+                        term_mod,
+                        5,
+                        VfsDirKind::System as u8,
+                        term_surf,
+                        AppAbiOp::InputKey,
+                        ch,
+                        ext_kc,
+                        mods,
+                        0,
+                        0,
+                        generation,
+                    ),
+                }
+            }
         } else if msg.opcode == HID_OP_SCROLL {
+            let dx = (msg.arg0 as i64) as i16;
             let dy = (msg.arg1 as i64) as i16;
-            dispatch_app_op(fm_mod, 6, VfsDirKind::System as u8, fm_surf, AppAbiOp::InputPointer, 0, 0, dy, generation);
+            match FOCUSED_APP_PID.load(Ordering::Acquire) {
+                4 => dispatch_app_op(
+                    ff_mod,
+                    4,
+                    VfsDirKind::System as u8,
+                    ff_surf,
+                    AppAbiOp::InputPointer,
+                    0,
+                    0,
+                    0,
+                    dx,
+                    dy,
+                    generation,
+                ),
+                5 => dispatch_app_op(
+                    term_mod,
+                    5,
+                    VfsDirKind::System as u8,
+                    term_surf,
+                    AppAbiOp::InputPointer,
+                    0,
+                    0,
+                    0,
+                    dx,
+                    dy,
+                    generation,
+                ),
+                _ => dispatch_app_op(
+                    fm_mod,
+                    6,
+                    VfsDirKind::System as u8,
+                    fm_surf,
+                    AppAbiOp::InputPointer,
+                    0,
+                    0,
+                    0,
+                    dx,
+                    dy,
+                    generation,
+                ),
+            }
+        } else if msg.opcode == HID_OP_MOUSE || msg.opcode == HID_OP_TOUCHPAD {
+            let buttons = ((msg.payload[0] >> 32) & 0xFF) as u8;
+            if (buttons & 1) != 0 {
+                // Keep pointer events routed strictly through OS->GUI IPC ring.
+            }
         } else if msg.opcode == HID_OP_HOTPLUG {
             hp_changed |= msg.payload[0] as u32;
             hp_conn = (msg.arg1 & 0xFFFF_FFFF) as u32;
+            if msg.payload[1] != 0 {
+                PROFILE_SYNC_REQUESTED.store(true, Ordering::Release);
+            }
             if msg.token.active != 0 {
                 hp_tok = msg.token;
             }
@@ -1968,6 +2137,49 @@ fn poll_extra_driver_ring(
         forwarded = forwarded.saturating_add(1);
     }
     (forwarded, hp_changed, hp_conn, hp_tok)
+}
+
+fn find_live_hid_capability(handoff: &BootHandoff, prof: &SavedHardwareProfile) -> CapabilityToken {
+    let reg = unsafe { &*LIVE_REGISTRY.0.get() };
+    let mut i = 0usize;
+    while i < MAX_LIVE_SLOTS {
+        let s = &reg.slots[i];
+        if s.lifecycle != DeviceLifecycleState::Empty
+            && s.lifecycle != DeviceLifecycleState::Quarantined
+            && s.capability_token != 0
+            && (s.class_code == 0x09 || s.class_code == 0x0C)
+        {
+            let b0 = s.bars[0];
+            return CapabilityToken {
+                slot_id: i as u32,
+                generation: s.slot_generation.max(prof.generation.max(1)),
+                perms: CapPerm::MMIO_READ | CapPerm::MMIO_WRITE | CapPerm::IPC_SEND,
+                node_index: i as u8,
+                class: s.class_code,
+                active: 1,
+                mmio_base: b0.phys_addr,
+                mmio_size: b0.size,
+                irq_vector: s.irq_line,
+                nonce: s.nonce,
+            };
+        }
+        i += 1;
+    }
+    let ncnt = (prof.node_count as usize).min(MAX_HARDWARE_NODES);
+    let mut j = 0usize;
+    while j < ncnt {
+        let cls = prof.nodes[j].logical_class;
+        let cand = prof.nodes[j].cap;
+        let mapped = cand.mmio_base == 0 || is_addr_in_handoff_map(cand.mmio_base, handoff);
+        if (cls == DeviceClass::UsbXhci || cls == DeviceClass::UsbHid || cls == DeviceClass::I2cBus)
+            && cand.active != 0
+            && mapped
+        {
+            return cand;
+        }
+        j += 1;
+    }
+    CapabilityToken::empty()
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1984,6 +2196,7 @@ fn op_bind_drivers_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
     let fb_base = unsafe { *DIAG_FB_BASE.0.get() }.max(ctx.handoff.fb.phys_addr);
     let fb_stride = unsafe { *DIAG_FB_STRIDE.0.get() }.max(ctx.handoff.fb.stride_pixels);
     unsafe { diag_segment(fb_base, fb_stride, 5, 1, 6, DIAG_AMBER) };
+    let hybrid_entry = unsafe { (*DRV_HYBRID_INPUT_MOD.0.get()).entry };
     let usb_entry = unsafe { (*DRV_USB_MOD.0.get()).entry };
     let ps2_entry = unsafe { (*DRV_PS2_MOD.0.get()).entry };
     let i2c_entry = unsafe { (*DRV_I2C_MOD.0.get()).entry };
@@ -1996,9 +2209,13 @@ fn op_bind_drivers_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
     extra_bound = extra_bound.saturating_add(bind_extra_driver(net_entry, &ctx.profile, &GUI_EVENT_RING));
     extra_bound = extra_bound.saturating_add(bind_extra_driver(audio_entry, &ctx.profile, &GUI_EVENT_RING));
     extra_bound = extra_bound.saturating_add(bind_extra_driver(gpu_entry, &ctx.profile, &GUI_EVENT_RING));
-    extra_bound = extra_bound.saturating_add(bind_extra_driver(usb_entry, &ctx.profile, &DRV_RING_XHCI));
-    extra_bound = extra_bound.saturating_add(bind_extra_driver(ps2_entry, &ctx.profile, &DRV_RING_PS2));
-    extra_bound = extra_bound.saturating_add(bind_extra_driver(i2c_entry, &ctx.profile, &DRV_RING_I2C));
+    if hybrid_entry != 0 {
+        extra_bound = extra_bound.saturating_add(bind_extra_driver(hybrid_entry, &ctx.profile, &DRV_RING_HYBRID));
+    } else {
+        extra_bound = extra_bound.saturating_add(bind_extra_driver(usb_entry, &ctx.profile, &DRV_RING_XHCI));
+        extra_bound = extra_bound.saturating_add(bind_extra_driver(ps2_entry, &ctx.profile, &DRV_RING_PS2));
+        extra_bound = extra_bound.saturating_add(bind_extra_driver(i2c_entry, &ctx.profile, &DRV_RING_I2C));
+    }
 
     let mut drv_rc = 0i32;
     let mut base_bound = ctx.profile.node_count;
@@ -2020,10 +2237,11 @@ fn op_bind_drivers_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
                 token: CapabilityToken::empty(),
             },
             profile_ptr: &ctx.profile,
-            hid_ring: &GUI_EVENT_RING,
+            hid_ring: &DRV_RING_HYBRID,
             buf_ptr: svc_ptr.cast::<u8>(),
             struct_size: core::mem::size_of::<DriverAbiRequest>() as u32,
             _reserved: 0,
+            live_registry_ptr: live_registry_ptr(),
         };
         let entry: ModDrvEntryFn = unsafe { core::mem::transmute(ctx.drv_entry_addr) };
         let init_rc = entry(&mut svc_req);
@@ -2033,8 +2251,8 @@ fn op_bind_drivers_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
         } else {
             let mut req = svc_req;
             req.op = DriverAbiOp::BindAll as u32;
-            req.buf_len = 0;
-            req.buf_ptr = core::ptr::null();
+            req.buf_len = 16;
+            req.buf_ptr = hid_report_buf_ptr() as *const u8;
             drv_rc = entry(&mut req);
             base_bound = req.bound_count;
         }
@@ -2107,82 +2325,25 @@ fn op_hotplug_daemon_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
     if ctx.gui_frame_seq == 0 {
         unsafe { diag_segment(fb_base, fb_stride, 5, 2, 6, DIAG_TEAL) };
     }
-    let mut xhci_tok = CapabilityToken::empty();
-    let mut i2c_tok = CapabilityToken::empty();
-    let ncnt = (ctx.profile.node_count as usize).min(MAX_HARDWARE_NODES);
-    let mut i = 0usize;
-    while i < ncnt {
-        let cls = ctx.profile.nodes[i].logical_class;
-        let cand = ctx.profile.nodes[i].cap;
-        let mapped = cand.mmio_base == 0 || is_addr_in_handoff_map(cand.mmio_base, &ctx.handoff);
-        if (cls == DeviceClass::UsbXhci || cls == DeviceClass::UsbHid) && mapped && xhci_tok.active == 0 {
-            xhci_tok = cand;
-        } else if cls == DeviceClass::I2cBus && mapped && i2c_tok.active == 0 {
-            i2c_tok = cand;
-        }
-        i += 1;
-    }
 
-    let mut total_events = 0u32;
-    if ctx.drv_entry_addr != 0 {
-        let mut req = DriverAbiRequest {
-            abi_version: GUI_ABI_VERSION,
-            op: DriverAbiOp::PollHid as u32,
-            result: 0,
-            bound_count: 0,
-            lba: 0,
-            buf_len: 0,
-            token: xhci_tok,
-            hotplug: HotPlugEvent {
-                kind: HotPlugKind::XhciPortChange,
-                attached: 1,
-                port_id: 1,
-                generation: ctx.profile.generation,
-                token: xhci_tok,
-            },
-            profile_ptr: &ctx.profile,
-            hid_ring: &GUI_EVENT_RING,
-            buf_ptr: core::ptr::null(),
-            struct_size: core::mem::size_of::<DriverAbiRequest>() as u32,
-            _reserved: 0,
-        };
-        let entry: ModDrvEntryFn = unsafe { core::mem::transmute(ctx.drv_entry_addr) };
-        let _ = entry(&mut req);
-        total_events = total_events.saturating_add(req.bound_count);
-    }
-
-    let ps2_tok = CapabilityToken {
-        slot_id: 99,
-        generation: ctx.profile.generation,
-        perms: CapPerm::MMIO_READ | CapPerm::IPC_SEND,
-        node_index: 0,
-        class: DeviceClass::UsbHid as u8,
-        active: 1,
-        mmio_base: 0,
-        mmio_size: 0,
-        irq_vector: 1,
-        nonce: ctx.profile.crc32 ^ 0x8042,
-    };
-    let usb_entry = unsafe { (*DRV_USB_MOD.0.get()).entry };
-    let ps2_entry = unsafe { (*DRV_PS2_MOD.0.get()).entry };
-    let i2c_entry = unsafe { (*DRV_I2C_MOD.0.get()).entry };
+    let hybrid_tok = find_live_hid_capability(&ctx.handoff, &ctx.profile);
+    let hybrid_entry = unsafe { (*DRV_HYBRID_INPUT_MOD.0.get()).entry };
     let os_entry = ctx.os_entry_addr;
     let fallback_drv = ctx.drv_entry_addr;
     let gen = ctx.profile.generation.max(1);
     let profile_ptr: *const SavedHardwareProfile = &ctx.profile;
 
-    let (usb_fwd, hp_changed, hp_conn, hp_tok) = poll_extra_driver_ring(
-        usb_entry,
-        xhci_tok,
+    let active_input_entry = if hybrid_entry != 0 { hybrid_entry } else { fallback_drv };
+    let (mut total_events, hp_changed, hp_conn, hp_tok) = poll_extra_driver_ring(
+        active_input_entry,
+        hybrid_tok,
         &ctx.profile,
-        &DRV_RING_XHCI,
+        &DRV_RING_HYBRID,
         gen,
     );
-    total_events = total_events.saturating_add(usb_fwd);
 
     if hp_changed != 0 {
-        let usb_drv = if usb_entry != 0 { usb_entry } else { fallback_drv };
-        let use_tok = if hp_tok.active != 0 { hp_tok } else { xhci_tok };
+        let use_tok = if hp_tok.active != 0 { hp_tok } else { hybrid_tok };
         let mut p = 0u32;
         while p < 32 {
             let bit = 1u32 << p;
@@ -2198,7 +2359,7 @@ fn op_hotplug_daemon_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
                             0,
                             port_id,
                             HotPlugKind::XhciPortChange,
-                            usb_drv,
+                            active_input_entry,
                             use_tok,
                             gen,
                         ) {
@@ -2216,21 +2377,13 @@ fn op_hotplug_daemon_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
         }
     }
 
-    let (ps2_fwd, _, _, _) = poll_extra_driver_ring(
-        ps2_entry,
-        ps2_tok,
-        &ctx.profile,
-        &DRV_RING_PS2,
-        gen,
-    );
-    let (i2c_fwd, _, _, _) = poll_extra_driver_ring(
-        i2c_entry,
-        i2c_tok,
-        &ctx.profile,
-        &DRV_RING_I2C,
-        gen,
-    );
-    total_events = total_events.saturating_add(ps2_fwd).saturating_add(i2c_fwd);
+    if PROFILE_SYNC_REQUESTED.swap(false, Ordering::AcqRel) {
+        let reg = unsafe { &mut *LIVE_REGISTRY.0.get() };
+        let prev_attempts = reg.boot_attempts;
+        let prev_slot = reg.last_probed_slot;
+        scan::populate_live_registry(reg, &ctx.handoff, &ctx.profile, prev_attempts, prev_slot);
+        total_events = total_events.saturating_add(1);
+    }
 
     while let Some(app_msg) = APP_TX_RING.pop() {
         if app_msg.opcode == GUI_IPC_OP_POWER_EVENT || app_msg.opcode == ABI_OP_POWER_STATE {
@@ -2273,6 +2426,8 @@ fn op_hotplug_daemon_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
                 app_msg.arg0 as u8,
                 fm_surf,
                 AppAbiOp::VfsSync,
+                0,
+                0,
                 0,
                 0,
                 0,
@@ -2487,9 +2642,9 @@ fn op_handoff_gui_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
         let ff_surf = unsafe { (*APP_SURF_FF.0.get()).as_mut_ptr() };
         let fm_surf = unsafe { (*APP_SURF_FM.0.get()).as_mut_ptr() };
 
-        dispatch_app_op(term_mod, 5, VfsDirKind::System as u8, term_surf, AppAbiOp::Init, 0, 0, 0, ctx.profile.generation);
-        dispatch_app_op(ff_mod, 4, VfsDirKind::System as u8, ff_surf, AppAbiOp::Init, 0, 0, 0, ctx.profile.generation);
-        dispatch_app_op(fm_mod, 6, VfsDirKind::System as u8, fm_surf, AppAbiOp::Init, 0, 0, 0, ctx.profile.generation);
+        dispatch_app_op(term_mod, 5, VfsDirKind::System as u8, term_surf, AppAbiOp::Init, 0, 0, 0, 0, 0, ctx.profile.generation);
+        dispatch_app_op(ff_mod, 4, VfsDirKind::System as u8, ff_surf, AppAbiOp::Init, 0, 0, 0, 0, 0, ctx.profile.generation);
+        dispatch_app_op(fm_mod, 6, VfsDirKind::System as u8, fm_surf, AppAbiOp::Init, 0, 0, 0, 0, 0, ctx.profile.generation);
 
         let mut s = 0usize;
         while s < MAX_HARDWARE_NODES {
@@ -2548,6 +2703,11 @@ fn op_handoff_gui_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
     let rc = entry(hs_ptr as *const GuiAbiHandshake);
     if rc < 0 {
         unsafe { diag_bar(fb_base, fb_stride, 4, DIAG_RED) };
+    } else if ctx.gui_frame_seq == 0 {
+        let reg = unsafe { &mut *LIVE_REGISTRY.0.get() };
+        reg.boot_attempts = 0;
+        reg.recovery_level = 0;
+        scan::seal_live_registry(reg);
     }
     ctx.gui_rc = rc;
     rc
@@ -2574,6 +2734,8 @@ fn op_enter_idle_tick_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
             VfsDirKind::System as u8,
             term_surf,
             AppAbiOp::TickAndRender,
+            0,
+            0,
             0,
             0,
             0,
@@ -3062,12 +3224,25 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
         return 9;
     }
 
-    // 6. Fast-boot check against persisted `/system/hardware.profile` (AHWP9) + `/system/native.cache` (AKNC9).
+    // 6. Boot Watchdog + A/B profile verification (`/system/hardware.profile` + `.lkg`).
     const PROFILE_PATH: [u16; 25] = [
         b'\\' as u16, b's' as u16, b'y' as u16, b's' as u16, b't' as u16, b'e' as u16, b'm' as u16,
         b'\\' as u16, b'h' as u16, b'a' as u16, b'r' as u16, b'd' as u16, b'w' as u16, b'a' as u16,
         b'r' as u16, b'e' as u16, b'.' as u16, b'p' as u16, b'r' as u16, b'o' as u16, b'f' as u16,
         b'i' as u16, b'l' as u16, b'e' as u16, 0,
+    ];
+    const PROFILE_LKG_PATH: [u16; 29] = [
+        b'\\' as u16, b's' as u16, b'y' as u16, b's' as u16, b't' as u16, b'e' as u16, b'm' as u16,
+        b'\\' as u16, b'h' as u16, b'a' as u16, b'r' as u16, b'd' as u16, b'w' as u16, b'a' as u16,
+        b'r' as u16, b'e' as u16, b'.' as u16, b'p' as u16, b'r' as u16, b'o' as u16, b'f' as u16,
+        b'i' as u16, b'l' as u16, b'e' as u16, b'.' as u16, b'l' as u16, b'k' as u16, b'g' as u16,
+        0,
+    ];
+    const WATCHDOG_PATH: [u16; 22] = [
+        b'\\' as u16, b's' as u16, b'y' as u16, b's' as u16, b't' as u16, b'e' as u16, b'm' as u16,
+        b'\\' as u16, b'b' as u16, b'o' as u16, b'o' as u16, b't' as u16, b'.' as u16, b'w' as u16,
+        b'a' as u16, b't' as u16, b'c' as u16, b'h' as u16, b'd' as u16, b'o' as u16, b'g' as u16,
+        0,
     ];
     const CACHE_PATH: [u16; 21] = [
         b'\\' as u16, b's' as u16, b'y' as u16, b's' as u16, b't' as u16, b'e' as u16, b'm' as u16,
@@ -3075,19 +3250,53 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
         b'.' as u16, b'c' as u16, b'a' as u16, b'c' as u16, b'h' as u16, b'e' as u16, 0,
     ];
 
-    let mut profile_hit = false;
-    if let Some((pptr, plen)) = read_uefi_file(bs, root, PROFILE_PATH.as_ptr()) {
-        if plen >= core::mem::size_of::<SavedHardwareProfile>() {
-            let disk_prof: SavedHardwareProfile = unsafe { read_unaligned(pptr.cast::<SavedHardwareProfile>()) };
-            if disk_prof.verify() && disk_prof.crc32 == ctx.profile.crc32 {
-                profile_hit = true;
+    let mut wd = BootWatchdogState::empty();
+    if let Some((wptr, wlen)) = read_uefi_file(bs, root, WATCHDOG_PATH.as_ptr()) {
+        if wlen >= core::mem::size_of::<BootWatchdogState>() {
+            let disk_wd: BootWatchdogState = unsafe { read_unaligned(wptr.cast::<BootWatchdogState>()) };
+            if disk_wd.verify() {
+                wd = disk_wd;
             }
         }
-        unsafe { let _ = ((*bs).free_pool)(pptr); }
+        unsafe { let _ = ((*bs).free_pool)(wptr); }
+    }
+    let boot_attempts = wd.boot_attempts.min(3);
+    let last_probed_slot = wd.last_probed_slot;
+    unsafe { *WATCHDOG_STATE.0.get() = wd };
+
+    let mut profile_hit = false;
+    if boot_attempts == 0 {
+        if let Some((pptr, plen)) = read_uefi_file(bs, root, PROFILE_PATH.as_ptr()) {
+            if plen >= core::mem::size_of::<SavedHardwareProfile>() {
+                let disk_prof: SavedHardwareProfile = unsafe { read_unaligned(pptr.cast::<SavedHardwareProfile>()) };
+                if disk_prof.verify() && disk_prof.crc32 == ctx.profile.crc32 {
+                    profile_hit = true;
+                }
+            }
+            unsafe { let _ = ((*bs).free_pool)(pptr); }
+        }
+    } else if boot_attempts >= 2 {
+        if let Some((lptr, llen)) = read_uefi_file(bs, root, PROFILE_LKG_PATH.as_ptr()) {
+            if llen >= core::mem::size_of::<SavedHardwareProfile>() {
+                let lkg_prof: SavedHardwareProfile = unsafe { read_unaligned(lptr.cast::<SavedHardwareProfile>()) };
+                if lkg_prof.verify() && lkg_prof.crc32 == ctx.profile.crc32 {
+                    profile_hit = true;
+                }
+            }
+            unsafe { let _ = ((*bs).free_pool)(lptr); }
+        }
+    }
+
+    // Populate HAL LiveDeviceRegistry ("LDR2" v2) with HMAC-SHA256 & 3-stage recovery policy.
+    let live_reg = unsafe { &mut *LIVE_REGISTRY.0.get() };
+    scan::populate_live_registry(live_reg, &ctx.handoff, &ctx.profile, boot_attempts, last_probed_slot);
+    if !scan::verify_live_registry_hmac(live_reg) {
+        puts(st, b"[AK v9.0 ERROR] LiveDeviceRegistry HMAC verification failed\r\n");
+        return 9;
     }
 
     let mut cache_hit = false;
-    if profile_hit {
+    if profile_hit && boot_attempts == 0 {
         if let Some((cptr, clen)) = read_uefi_file(bs, root, CACHE_PATH.as_ptr()) {
             if clen >= core::mem::size_of::<NativeCacheHeader>() {
                 let chdr: NativeCacheHeader = unsafe { read_unaligned(cptr.cast::<NativeCacheHeader>()) };
@@ -3139,7 +3348,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
     ctx.synthesized_bytes = synth_len as u32;
     ctx.cache_status = if cache_hit { CACHE_STATUS_HIT } else { CACHE_STATUS_READY };
 
-    // Seal AKNC9 header & atomically persist both AHWP9 + AKNC9 to disk on first boot / change.
+    // Seal AKNC9 header & atomically persist both AHWP9 (+ LKG backup) and AKNC9 on first boot / change.
     let cache_hdr = unsafe { &mut *NATIVE_CACHE_HDR.0.get() };
     *cache_hdr = NativeCacheHeader {
         magic: [0; 8],
@@ -3160,6 +3369,9 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
             )
         };
         try_write_uefi_file(root, PROFILE_PATH.as_ptr(), prof_bytes);
+        if boot_attempts == 0 {
+            try_write_uefi_file(root, PROFILE_LKG_PATH.as_ptr(), prof_bytes);
+        }
     }
     if !cache_hit {
         let cache_bytes = unsafe {
@@ -3170,6 +3382,16 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
         };
         try_write_uefi_file(root, CACHE_PATH.as_ptr(), cache_bytes);
     }
+    let mut next_wd = wd;
+    next_wd.boot_attempts = boot_attempts.saturating_add(1).min(3);
+    next_wd.seal();
+    let wd_bytes = unsafe {
+        core::slice::from_raw_parts(
+            (&next_wd as *const BootWatchdogState).cast::<u8>(),
+            core::mem::size_of::<BootWatchdogState>(),
+        )
+    };
+    try_write_uefi_file(root, WATCHDOG_PATH.as_ptr(), wd_bytes);
 
     // 8. Preload core ELF64 PIE modules plus modular `/driver/*.adm` & `/app/*.aep` containers.
     const OS_PATH: [u16; 22] = [
@@ -3188,6 +3410,12 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
         b'\\' as u16, b'a' as u16, b's' as u16, b'u' as u16, b't' as u16, b'r' as u16, b'a' as u16,
         b'-' as u16, b'g' as u16, b'u' as u16, b'i' as u16, b'.' as u16, b'a' as u16, b'u' as u16,
         b'i' as u16, 0,
+    ];
+    const DRV_HYBRID_PATH: [u16; 25] = [
+        b'\\' as u16, b'd' as u16, b'r' as u16, b'i' as u16, b'v' as u16, b'e' as u16, b'r' as u16,
+        b'\\' as u16, b'h' as u16, b'y' as u16, b'b' as u16, b'r' as u16, b'i' as u16, b'd' as u16,
+        b'_' as u16, b'i' as u16, b'n' as u16, b'p' as u16, b'u' as u16, b't' as u16, b'.' as u16,
+        b'a' as u16, b'd' as u16, b'm' as u16, 0,
     ];
     const DRV_USB_PATH: [u16; 25] = [
         b'\\' as u16, b'd' as u16, b'r' as u16, b'i' as u16, b'v' as u16, b'e' as u16, b'r' as u16,
@@ -3249,6 +3477,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
     let os_mod = preload_fat_module(bs, root, OS_PATH.as_ptr(), AOS9_MAGIC, isa_id);
     let drv_mod = preload_fat_module(bs, root, DRV_PATH.as_ptr(), ADM9_MAGIC, isa_id);
     let gui_mod = preload_fat_module(bs, root, GUI_PATH.as_ptr(), AUI9_MAGIC, isa_id);
+    let hybrid_mod = preload_fat_module(bs, root, DRV_HYBRID_PATH.as_ptr(), ADM9_MAGIC, isa_id);
     let usb_mod = preload_fat_module(bs, root, DRV_USB_PATH.as_ptr(), ADM9_MAGIC, isa_id);
     let ps2_mod = preload_fat_module(bs, root, DRV_PS2_PATH.as_ptr(), ADM9_MAGIC, isa_id);
     let i2c_mod = preload_fat_module(bs, root, DRV_I2C_PATH.as_ptr(), ADM9_MAGIC, isa_id);
@@ -3263,6 +3492,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
     record_critical_range(os_mod.base, os_mod.size);
     record_critical_range(drv_mod.base, drv_mod.size);
     record_critical_range(gui_mod.base, gui_mod.size);
+    record_critical_range(hybrid_mod.base, hybrid_mod.size);
     record_critical_range(usb_mod.base, usb_mod.size);
     record_critical_range(ps2_mod.base, ps2_mod.size);
     record_critical_range(i2c_mod.base, i2c_mod.size);
@@ -3275,6 +3505,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
     record_critical_range(fm_mod.base, fm_mod.size);
 
     unsafe {
+        *DRV_HYBRID_INPUT_MOD.0.get() = hybrid_mod;
         *DRV_USB_MOD.0.get() = usb_mod;
         *DRV_PS2_MOD.0.get() = ps2_mod;
         *DRV_I2C_MOD.0.get() = i2c_mod;

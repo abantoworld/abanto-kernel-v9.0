@@ -561,6 +561,7 @@ fn attach_hotplug_internal(req: &mut DriverAbiRequest) -> i32 {
             buf_ptr: req.buf_ptr,
             struct_size: core::mem::size_of::<DriverAbiRequest>() as u32,
             _reserved: 0,
+            live_registry_ptr: req.live_registry_ptr,
         };
         // SAFETY: Registered C-ABI `DriverAbiEntryFn` for the matching `.adm` module.
         let entry_fn: DriverAbiEntryFn = unsafe { core::mem::transmute(mod_entry as usize) };

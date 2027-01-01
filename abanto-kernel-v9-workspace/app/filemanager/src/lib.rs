@@ -11,7 +11,8 @@ mod canvas;
 use abanto_abi::{
     AbiStatus, Aep8Header, AppAbiOp, AppAbiRequest, AppSurfaceGrant, CapPerm, DriverHandle,
     IpcMessage, VfsDirKind, VfsDirSnapshot, ABANTO_ABI_VERSION, AEP8_MAGIC, AFS9_SNAP_MAGIC,
-    APP_IPC_OP_VFS_SYNC, INVALID_DRIVER_ID, MAX_DRIVER_SLOTS, MAX_VFS_ENTRIES,
+    APP_IPC_OP_VFS_SYNC, INVALID_DRIVER_ID, KEY_EXT_DOWN, KEY_EXT_END, KEY_EXT_ENTER, KEY_EXT_HOME,
+    KEY_EXT_PGDN, KEY_EXT_PGUP, KEY_EXT_UP, MAX_DRIVER_SLOTS, MAX_VFS_ENTRIES,
 };
 use canvas::{draw_text, fill_rect, stroke_rect, valid_surface, FmtLine};
 use core::cell::UnsafeCell;
@@ -238,12 +239,46 @@ pub extern "C" fn abanto_app_filemanager_entry(req_ptr: *mut AppAbiRequest) -> i
         if req.key_char == b'1' {
             st.active_dir = VfsDirKind::System as u8;
             st.selected_row = 0;
+            st.scroll_row = 0;
         } else if req.key_char == b'2' {
             st.active_dir = VfsDirKind::Driver as u8;
             st.selected_row = 0;
+            st.scroll_row = 0;
         } else if req.key_char == b'3' {
             st.active_dir = VfsDirKind::App as u8;
             st.selected_row = 0;
+            st.scroll_row = 0;
+        } else if req.ext_keycode == KEY_EXT_UP {
+            st.selected_row = st.selected_row.saturating_sub(1);
+            if st.selected_row < st.scroll_row {
+                st.scroll_row = st.selected_row;
+            }
+        } else if req.ext_keycode == KEY_EXT_DOWN {
+            st.selected_row = st.selected_row.saturating_add(1).min(MAX_VFS_ENTRIES.saturating_sub(1));
+            if st.selected_row >= st.scroll_row + 8 {
+                st.scroll_row = st.selected_row.saturating_sub(7);
+            }
+        } else if req.ext_keycode == KEY_EXT_PGUP {
+            st.scroll_row = st.scroll_row.saturating_sub(4);
+            st.selected_row = st.selected_row.saturating_sub(4);
+        } else if req.ext_keycode == KEY_EXT_PGDN {
+            st.scroll_row = st.scroll_row.saturating_add(4).min(8);
+            st.selected_row = st.selected_row.saturating_add(4).min(MAX_VFS_ENTRIES.saturating_sub(1));
+        } else if req.ext_keycode == KEY_EXT_HOME {
+            st.selected_row = 0;
+            st.scroll_row = 0;
+        } else if req.ext_keycode == KEY_EXT_END {
+            st.selected_row = MAX_VFS_ENTRIES.saturating_sub(1);
+            st.scroll_row = 8;
+        } else if req.ext_keycode == KEY_EXT_ENTER && !req.surface.tx_ring.is_null() {
+            // SAFETY: Host supplies valid `SpscRing<IpcMessage, 64>`.
+            let ring = unsafe { &*req.surface.tx_ring };
+            let mut msg = IpcMessage::empty();
+            msg.src_pid = req.surface.pid;
+            msg.dst_pid = 1;
+            msg.opcode = APP_IPC_OP_VFS_SYNC;
+            msg.arg0 = st.active_dir as u64;
+            let _ = ring.push(msg);
         }
     } else if req.op == AppAbiOp::DeviceHotPlug as u32 {
         let driver_id = req.theme_id;
