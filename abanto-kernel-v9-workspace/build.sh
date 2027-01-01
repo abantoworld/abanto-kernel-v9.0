@@ -163,7 +163,10 @@ if command -v cargo >/dev/null 2>&1; then
       -o "build/slices/filemanager-${arch}.elf"
 
     echo "[AK9] Building pure #![no_std] AKB9-IR Synthesizing UEFI Bootstrapper (${efi_name}) for ${uefi_target}..."
+    rm -f "efi/BOOT/${efi_name}"
+    touch crates/abanto-loader/src/main.rs crates/abanto-loader/src/scan.rs
     if [ "${arch}" = "riscv64" ]; then
+      rm -f "target/riscv64-abanto-loader/release/abanto-loader"
       cargo build --release \
         -Z json-target-spec \
         -Z build-std=core \
@@ -172,13 +175,16 @@ if command -v cargo >/dev/null 2>&1; then
         -p abanto-loader --bin abanto-loader
       python3 tools/elf2efi_rv64.py "target/riscv64-abanto-loader/release/abanto-loader" "efi/BOOT/${efi_name}"
     else
+      rm -f "target/${uefi_target}/release/abanto-loader.efi"
       cargo build --release \
         -Z build-std=core \
         -Z build-std-features=compiler-builtins-mem \
         --target "${uefi_target}" \
         -p abanto-loader --bin abanto-loader
-      cp "target/${uefi_target}/release/abanto-loader.efi" "efi/BOOT/${efi_name}"
+      cp -f "target/${uefi_target}/release/abanto-loader.efi" "efi/BOOT/${efi_name}"
     fi
+    test -s "efi/BOOT/${efi_name}"
+    sha256sum "efi/BOOT/${efi_name}"
   done
 else
   echo "[AK9] cargo not found; running static audit, AKB9-IR generation, and image packaging only."

@@ -827,7 +827,10 @@ if command -v cargo >/dev/null 2>&1; then
       -o "build/slices/filemanager-${arch}.elf"
 
     echo "[AK9] Building pure #![no_std] AKB9-IR Synthesizing UEFI Bootstrapper (${efi_name}) for ${uefi_target}..."
+    rm -f "efi/BOOT/${efi_name}"
+    touch crates/abanto-loader/src/main.rs crates/abanto-loader/src/scan.rs
     if [ "${arch}" = "riscv64" ]; then
+      rm -f "target/riscv64-abanto-loader/release/abanto-loader"
       cargo build --release \
         -Z json-target-spec \
         -Z build-std=core \
@@ -836,13 +839,16 @@ if command -v cargo >/dev/null 2>&1; then
         -p abanto-loader --bin abanto-loader
       python3 tools/elf2efi_rv64.py "target/riscv64-abanto-loader/release/abanto-loader" "efi/BOOT/${efi_name}"
     else
+      rm -f "target/${uefi_target}/release/abanto-loader.efi"
       cargo build --release \
         -Z build-std=core \
         -Z build-std-features=compiler-builtins-mem \
         --target "${uefi_target}" \
         -p abanto-loader --bin abanto-loader
-      cp "target/${uefi_target}/release/abanto-loader.efi" "efi/BOOT/${efi_name}"
+      cp -f "target/${uefi_target}/release/abanto-loader.efi" "efi/BOOT/${efi_name}"
     fi
+    test -s "efi/BOOT/${efi_name}"
+    sha256sum "efi/BOOT/${efi_name}"
   done
 else
   echo "[AK9] cargo not found; running static audit, AKB9-IR generation, and image packaging only."
@@ -8691,12 +8697,13 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
     // 7. [SCAN-4] Allocate & seal LiveDeviceRegistry ("LDR2" v2) in RW EFI_LOADER_DATA
     // (never marked Read-Only before all loader writes & handoff bindings complete).
     puts(st, b"[SCAN-4] Registry Seal & Hand-off to AKB9-IR\r\n");
+    puts(st, b"[S4.0a] Entering HMAC seal\r\n");
     let reg_size = core::mem::size_of::<LiveDeviceRegistry>();
     let reg_pages = (reg_size + 4095) / 4096;
     let mut reg_phys: u64 = 0;
     let reg_ptr: *mut LiveDeviceRegistry = if unsafe {
         ((*bs).allocate_pages)(EFI_ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, reg_pages, &mut reg_phys)
-    } == EFI_SUCCESS && reg_phys != 0 && (reg_phys & 63) == 0
+    } == EFI_SUCCESS && reg_phys >= 0x1000 && (reg_phys & 63) == 0
     {
         record_critical_range(reg_phys, (reg_pages * 4096) as u64);
         unsafe { write_bytes(reg_phys as *mut u8, 0, reg_pages * 4096) };
@@ -8706,8 +8713,13 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
         unsafe { write_bytes(bss_ptr, 0, reg_size) };
         bss_ptr.cast::<LiveDeviceRegistry>()
     };
+    if reg_ptr.is_null() || (reg_ptr as usize) < 0x1000 || ((reg_ptr as usize) & 63) != 0 {
+        puts(st, b"[AK v9.0 ERROR] Invalid LiveDeviceRegistry pointer\r\n");
+        return 9;
+    }
     LIVE_REGISTRY_PTR.store(reg_ptr, Ordering::Release);
 
+    puts(st, b"[S4.0a1] Registry valid, populating\r\n");
     let live_reg = unsafe { &mut *reg_ptr };
     scan::populate_live_registry_unsealed(
         live_reg,
@@ -8716,7 +8728,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
         boot_attempts,
         last_probed_slot,
     );
-    puts(st, b"[S4.0a] Entering HMAC seal\r\n");
+    puts(st, b"[S4.0a2] Sealing & verifying HMAC\r\n");
     scan::seal_live_registry(live_reg);
     if !scan::verify_live_registry_hmac(live_reg) {
         puts(st, b"[AK v9.0 ERROR] LiveDeviceRegistry HMAC verification failed\r\n");
