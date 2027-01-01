@@ -8,13 +8,16 @@
 use abanto_abi::{
     ct_eq_32, hmac_sha256, sha256_digest, AcpiTableSummary, BootHandoff, BusType,
     CpuTopologySummary, DeviceBarResource, DeviceCategory, DeviceClass, DeviceLifecycleState,
-    DeviceResource, DiscoveryBusSource, HardwareNode, IsaKind, LiveDeviceRegistry, MmioBar,
-    PciSegmentDesc, ResFlags, SavedHardwareProfile, UniversalDevice, UniversalDeviceSlot,
-    LIVE_REGISTRY_MAGIC, LIVE_REGISTRY_VERSION, MAX_ACPI_TABLES, MAX_HARDWARE_NODES,
-    MAX_MMIO_BARS, MAX_PCIE_SEGMENTS, MAX_UNIVERSAL_DEVICES, AHWP9_MAGIC,
+    DeviceResource, DiscoveryBusSource, HardwareNode, IsaKind, LiveDeviceRegistry, MemRegion,
+    MmioBar, PciSegmentDesc, ResFlags, SavedHardwareProfile, UniversalDevice,
+    UniversalDeviceSlot, AHWP9_MAGIC, LIVE_REGISTRY_MAGIC, LIVE_REGISTRY_VERSION,
+    MAX_ACPI_TABLES, MAX_HARDWARE_NODES, MAX_MEM_REGIONS, MAX_MMIO_BARS, MAX_PCIE_SEGMENTS,
+    MAX_UNIVERSAL_DEVICES,
 };
 use core::cell::UnsafeCell;
-use core::ptr::{copy_nonoverlapping, read_unaligned, read_volatile, write_bytes, write_volatile};
+use core::ptr::{
+    addr_of, copy_nonoverlapping, read_unaligned, read_volatile, write_bytes, write_volatile,
+};
 use core::sync::atomic::Ordering;
 
 struct ScanCell<T>(UnsafeCell<T>);
@@ -1876,8 +1879,8 @@ fn validate_resource_whitelist(bar: &DeviceBarResource, handoff: &BootHandoff) -
     true
 }
 
-/// Validates a raw `DeviceResource` from `BootHandoff` in-place (zero `DeviceBarResource` stack copy).
-fn validate_resource_whitelist_raw(bar: &DeviceResource, handoff: &BootHandoff) -> bool {
+/// Validates a `DeviceResource` against unaligned-safe `BootHandoff` memory regions (`addr_of!` + `read_unaligned`).
+fn validate_resource_whitelist_raw(bar: &DeviceResource, handoff_ptr: *const BootHandoff) -> bool {
     if bar.active == 0 || bar.size == 0 {
         return false;
     }
@@ -1888,17 +1891,20 @@ fn validate_resource_whitelist_raw(bar: &DeviceResource, handoff: &BootHandoff) 
         Some(e) if bar.phys_addr != 0 => e,
         _ => return false,
     };
-    let fb = handoff.fb;
+    // SAFETY: Caller verified `handoff_ptr` non-null and >= 0x1000; reads use `addr_of!` + `read_unaligned`.
+    let fb = unsafe { read_unaligned(addr_of!((*handoff_ptr).fb)) };
     if fb.phys_addr != 0 && fb.size_bytes != 0 {
         let fb_end = fb.phys_addr.saturating_add(fb.size_bytes);
         if bar.phys_addr >= fb.phys_addr && end <= fb_end {
             return true;
         }
     }
+    // SAFETY: Reading `region_count` and `regions` elements unaligned from validated `handoff_ptr`.
+    let cnt = unsafe { read_unaligned(addr_of!((*handoff_ptr).region_count)) }.min(MAX_MEM_REGIONS);
+    let regions_base = unsafe { addr_of!((*handoff_ptr).regions) }.cast::<MemRegion>();
     let mut i = 0usize;
-    let cnt = handoff.region_count.min(handoff.regions.len());
     while i < cnt {
-        let r = &handoff.regions[i];
+        let r = unsafe { read_unaligned(regions_base.add(i)) };
         if r.kind == 1 && r.length != 0 {
             let rend = r.base.saturating_add(r.length);
             if bar.phys_addr >= r.base && end <= rend {
@@ -1939,6 +1945,38 @@ fn push_usize(buf: &mut [u8], pos: &mut usize, mut n: usize) {
     }
 }
 
+fn push_hex(buf: &mut [u8], pos: &mut usize, mut n: usize) {
+    let mut digits = [0u8; 16];
+    let mut dlen = 0usize;
+    if n == 0 {
+        digits[0] = b'0';
+        dlen = 1;
+    } else {
+        while n > 0 && dlen < digits.len() {
+            let nib = (n & 0xF) as u8;
+            digits[dlen] = if nib < 10 { b'0' + nib } else { b'a' + (nib - 10) };
+            n >>= 4;
+            dlen += 1;
+        }
+    }
+    while dlen > 0 && *pos < buf.len() {
+        dlen -= 1;
+        buf[*pos] = digits[dlen];
+        *pos += 1;
+    }
+}
+
+/// Formats `[S4.0a3-loop] count=N handoff=0x...\r\n` into a stack buffer without heap allocation.
+fn format_loop_diag_msg(buf: &mut [u8; 80], count: usize, handoff_addr: usize) -> &[u8] {
+    let mut pos = 0usize;
+    push_ascii(buf, &mut pos, b"[S4.0a3-loop] count=");
+    push_usize(buf, &mut pos, count);
+    push_ascii(buf, &mut pos, b" handoff=0x");
+    push_hex(buf, &mut pos, handoff_addr);
+    push_ascii(buf, &mut pos, b"\r\n");
+    &buf[..pos]
+}
+
 /// Formats `[S4.0a4] Populated N devices\r\n` into a caller-supplied stack buffer without heap allocation.
 fn format_populated_msg(buf: &mut [u8; 48], count: u32) -> &[u8] {
     let mut pos = 0usize;
@@ -1959,33 +1997,64 @@ fn format_hmac_slice_msg(buf: &mut [u8; 64], start_off: usize, end_off: usize) -
     &buf[..pos]
 }
 
-/// Computes a deterministic SHA-256 board signature binding the saved profile to this machine.
+/// Computes a deterministic SHA-256 board signature using raw pointers and `read_unaligned`.
 #[inline(never)]
-pub fn compute_board_signature(handoff: &BootHandoff, prof: &SavedHardwareProfile) -> [u8; 32] {
+fn compute_board_signature_raw(
+    handoff_ptr: *const BootHandoff,
+    prof_ptr: *const SavedHardwareProfile,
+) -> [u8; 32] {
+    // SAFETY: Caller verified `handoff_ptr` and `prof_ptr` non-null and >= 0x1000.
+    let (prof_isa, smp_cnt, seg_cnt, ecam_base, intc_base, timer_base) = unsafe {
+        (
+            read_unaligned(addr_of!((*prof_ptr).isa)),
+            read_unaligned(addr_of!((*prof_ptr).smp_cpu_count)),
+            read_unaligned(addr_of!((*prof_ptr).segment_count)),
+            read_unaligned(addr_of!((*prof_ptr).ecam_base)),
+            read_unaligned(addr_of!((*prof_ptr).intc_base)),
+            read_unaligned(addr_of!((*prof_ptr).timer_base)),
+        )
+    };
+    let (serial_as, rsdp_phys, dtb_phys, fb, acpi_cnt) = unsafe {
+        (
+            read_unaligned(addr_of!((*handoff_ptr).serial_addr_space)),
+            read_unaligned(addr_of!((*handoff_ptr).rsdp_phys)),
+            read_unaligned(addr_of!((*handoff_ptr).dtb_phys)),
+            read_unaligned(addr_of!((*handoff_ptr).fb)),
+            read_unaligned(addr_of!((*handoff_ptr).acpi_table_count)),
+        )
+    };
     let mut buf = [0u8; 128];
-    buf[0..4].copy_from_slice(&(prof.isa as u32).to_le_bytes());
-    buf[4..6].copy_from_slice(&prof.smp_cpu_count.to_le_bytes());
-    buf[6] = prof.segment_count;
-    buf[7] = handoff.serial_addr_space;
-    buf[8..16].copy_from_slice(&prof.ecam_base.to_le_bytes());
-    buf[16..24].copy_from_slice(&prof.intc_base.to_le_bytes());
-    buf[24..32].copy_from_slice(&prof.timer_base.to_le_bytes());
-    buf[32..40].copy_from_slice(&handoff.rsdp_phys.to_le_bytes());
-    buf[40..48].copy_from_slice(&handoff.dtb_phys.to_le_bytes());
-    buf[48..56].copy_from_slice(&handoff.fb.phys_addr.to_le_bytes());
-    buf[56..60].copy_from_slice(&handoff.fb.width.to_le_bytes());
-    buf[60..64].copy_from_slice(&handoff.fb.height.to_le_bytes());
+    buf[0..4].copy_from_slice(&(prof_isa as u32).to_le_bytes());
+    buf[4..6].copy_from_slice(&smp_cnt.to_le_bytes());
+    buf[6] = seg_cnt;
+    buf[7] = serial_as;
+    buf[8..16].copy_from_slice(&ecam_base.to_le_bytes());
+    buf[16..24].copy_from_slice(&intc_base.to_le_bytes());
+    buf[24..32].copy_from_slice(&timer_base.to_le_bytes());
+    buf[32..40].copy_from_slice(&rsdp_phys.to_le_bytes());
+    buf[40..48].copy_from_slice(&dtb_phys.to_le_bytes());
+    buf[48..56].copy_from_slice(&fb.phys_addr.to_le_bytes());
+    buf[56..60].copy_from_slice(&fb.width.to_le_bytes());
+    buf[60..64].copy_from_slice(&fb.height.to_le_bytes());
     let mut off = 64usize;
-    let tcnt = (handoff.acpi_table_count as usize).min(4);
+    let tcnt = (acpi_cnt as usize).min(4).min(MAX_ACPI_TABLES);
+    let tbl_base = unsafe { addr_of!((*handoff_ptr).acpi_tables) }.cast::<AcpiTableSummary>();
     let mut t = 0usize;
     while t < tcnt && off + 16 <= buf.len() {
-        buf[off..off + 4].copy_from_slice(&handoff.acpi_tables[t].signature);
-        buf[off + 4..off + 10].copy_from_slice(&handoff.acpi_tables[t].oem_id);
-        buf[off + 10..off + 14].copy_from_slice(&handoff.acpi_tables[t].length.to_le_bytes());
+        let tbl = unsafe { read_unaligned(tbl_base.add(t)) };
+        buf[off..off + 4].copy_from_slice(&tbl.signature);
+        buf[off + 4..off + 10].copy_from_slice(&tbl.oem_id);
+        buf[off + 10..off + 14].copy_from_slice(&tbl.length.to_le_bytes());
         off += 16;
         t += 1;
     }
     sha256_digest(&buf)
+}
+
+/// Computes a deterministic SHA-256 board signature binding the saved profile to this machine.
+#[inline(never)]
+pub fn compute_board_signature(handoff: &BootHandoff, prof: &SavedHardwareProfile) -> [u8; 32] {
+    compute_board_signature_raw(handoff as *const BootHandoff, prof as *const SavedHardwareProfile)
 }
 
 /// Counts valid discovered devices in `handoff` after checking base pointer and alignment.
@@ -2100,15 +2169,13 @@ pub fn populate_live_registry_unsealed_logged<F: FnMut(&[u8])>(
         || (reg_raw as usize) % core::mem::align_of::<LiveDeviceRegistry>() != 0
         || handoff_raw.is_null()
         || (handoff_raw as usize) < 0x1000
-        || (handoff_raw as usize) % core::mem::align_of::<BootHandoff>() != 0
         || prof_raw.is_null()
         || (prof_raw as usize) < 0x1000
-        || (prof_raw as usize) % core::mem::align_of::<SavedHardwareProfile>() != 0
     {
         return;
     }
 
-    // SAFETY: Non-null, >= 0x1000, and type-aligned raw pointers verified above.
+    // SAFETY: `reg_ptr` is non-null, >= 0x1000, and aligned to `LiveDeviceRegistry`.
     let (cap, total_bytes, prev_gen) = unsafe {
         (
             (*reg_ptr).capacity,
@@ -2119,20 +2186,27 @@ pub fn populate_live_registry_unsealed_logged<F: FnMut(&[u8])>(
     let Some(min_total) = LiveDeviceRegistry::total_bytes_for_capacity(cap as usize) else {
         return;
     };
-    if (total_bytes as usize) < core::mem::size_of::<LiveDeviceRegistry>()
-        || (total_bytes as usize) < min_total
-    {
+    let hdr_sz = core::mem::size_of::<LiveDeviceRegistry>();
+    if (total_bytes as usize) < hdr_sz || (total_bytes as usize) < min_total {
         return;
     }
 
-    // Zero full dynamic registry (header + all `capacity` contiguous slots) in-place before borrowing `&mut`.
+    // Zero full dynamic registry (header + all `capacity` contiguous slots) in-place before writing fields.
     unsafe {
         write_bytes(reg_raw, 0, total_bytes as usize);
     }
 
-    let reg = unsafe { &mut *reg_ptr };
-    let handoff = unsafe { &*handoff_ptr };
-    let prof = unsafe { &*prof_ptr };
+    // Read SavedHardwareProfile fields strictly via `addr_of!` + `read_unaligned` (zero unaligned refs).
+    let (prof_isa, prof_smp, prof_intc, prof_timer, prof_ecam, prof_crc32) = unsafe {
+        (
+            read_unaligned(addr_of!((*prof_ptr).isa)),
+            read_unaligned(addr_of!((*prof_ptr).smp_cpu_count)),
+            read_unaligned(addr_of!((*prof_ptr).intc_base)),
+            read_unaligned(addr_of!((*prof_ptr).timer_base)),
+            read_unaligned(addr_of!((*prof_ptr).ecam_base)),
+            read_unaligned(addr_of!((*prof_ptr).crc32)),
+        )
+    };
 
     let recovery_level = match boot_attempts {
         0 => 0, // Stage 0: normal fast-boot verified profile
@@ -2140,7 +2214,11 @@ pub fn populate_live_registry_unsealed_logged<F: FnMut(&[u8])>(
         2 => 2, // Stage 2: quarantine last_probed_slot
         _ => 3, // Stage 3: safe-mode minimal boot
     };
-    // Initialize required header fields BEFORE invoking `slots_mut_slice()` or `seal_live_registry()`.
+    let board_sig = compute_board_signature_raw(handoff_ptr, prof_ptr);
+    let gen_seq = prev_gen.wrapping_add(1).max(1);
+
+    // SAFETY: `reg_ptr` is aligned, writable `EFI_LOADER_DATA`, exclusively owned by loader.
+    let reg = unsafe { &mut *reg_ptr };
     reg.magic = LIVE_REGISTRY_MAGIC;
     reg.version = LIVE_REGISTRY_VERSION;
     reg.capacity = cap;
@@ -2149,31 +2227,54 @@ pub fn populate_live_registry_unsealed_logged<F: FnMut(&[u8])>(
     reg.boot_attempts = boot_attempts;
     reg.last_probed_slot = last_probed_slot;
     reg.recovery_level = recovery_level;
-    reg.board_signature = compute_board_signature(handoff, prof);
-    reg.cpu_topology.isa_id = prof.isa as u32;
-    reg.cpu_topology.logical_cores = prof.smp_cpu_count.max(1) as u16;
+    reg.board_signature = board_sig;
+    reg.cpu_topology.isa_id = prof_isa as u32;
+    reg.cpu_topology.logical_cores = prof_smp.max(1) as u16;
     reg.cpu_topology.package_count = 1;
     reg.cpu_topology.timer_freq_hz = 0;
-    reg.cpu_topology.intc_base = prof.intc_base;
-    reg.cpu_topology.timer_base = prof.timer_base;
-    reg.cpu_topology.ecam_base = prof.ecam_base;
+    reg.cpu_topology.intc_base = prof_intc;
+    reg.cpu_topology.timer_base = prof_timer;
+    reg.cpu_topology.ecam_base = prof_ecam;
     reg.cpu_topology.features = 0;
-
-    let gen_seq = prev_gen.wrapping_add(1).max(1);
     reg.generation_seq.store(gen_seq, Ordering::Release);
 
-    // Validate `handoff.devices` base pointer, alignment, and dynamic capacity bounds before slicing.
-    let dev_cnt = count_discovered_devices(handoff).min(cap as usize);
-    let devices = &handoff.devices[..dev_cnt];
+    // Read `device_count` and device array pointer strictly via `addr_of!` + `read_unaligned`.
+    let raw_dev_cnt = unsafe { read_unaligned(addr_of!((*handoff_ptr).device_count)) } as usize;
+    let dev_base = unsafe { addr_of!((*handoff_ptr).devices) }.cast::<UniversalDevice>();
+    let copy_cnt = if dev_base.is_null() || (dev_base as usize) < 0x1000 {
+        0
+    } else {
+        raw_dev_cnt.min(MAX_UNIVERSAL_DEVICES).min(cap as usize)
+    };
+
+    // Compute slot base pointer directly rather than via `slots_mut_slice()`.
+    let slot_sz = core::mem::size_of::<UniversalDeviceSlot>();
+    let Some(slots_bytes) = copy_cnt.checked_mul(slot_sz) else {
+        return;
+    };
+    if hdr_sz.saturating_add(slots_bytes) > total_bytes as usize {
+        return;
+    }
+    let dst_slot_ptr = unsafe { reg_raw.add(hdr_sz) }.cast::<UniversalDeviceSlot>();
+    if dst_slot_ptr.is_null()
+        || (dst_slot_ptr as usize) < 0x1000
+        || (dst_slot_ptr as usize) % core::mem::align_of::<UniversalDeviceSlot>() != 0
+    {
+        return;
+    }
+
+    {
+        let mut diag_buf = [0u8; 80];
+        log(format_loop_diag_msg(&mut diag_buf, copy_cnt, handoff_raw as usize));
+    }
 
     let mut active = 0u32;
-    let reg_cap = reg.capacity as usize;
-    let slots = reg.slots_mut_slice();
-    let copy_cnt = devices.len().min(slots.len()).min(reg_cap);
     let mut idx = 0usize;
-    while idx < copy_cnt && idx < reg_cap {
-        let ud = &devices[idx];
-        let slot = &mut slots[idx];
+    while idx < copy_cnt {
+        // SAFETY: `idx < copy_cnt <= MAX_UNIVERSAL_DEVICES` and `read_unaligned` handles any `BootHandoff` alignment.
+        let ud: UniversalDevice = unsafe { read_unaligned(dev_base.add(idx)) };
+        // SAFETY: `dst_slot_ptr` is aligned and within `total_bytes`; `idx < copy_cnt <= cap`.
+        let slot = unsafe { &mut *dst_slot_ptr.add(idx) };
         slot.bus_source = match ud.bus_type {
             BusType::Unknown => DiscoveryBusSource::Unknown,
             BusType::PCIe => DiscoveryBusSource::Pcie,
@@ -2193,14 +2294,7 @@ pub fn populate_live_registry_unsealed_logged<F: FnMut(&[u8])>(
         slot.bus = ud.bus;
         slot.device = ud.device;
         slot.function = ud.function;
-        // SAFETY: `ud.raw_identifier` and `slot.raw_identifier` are distinct 64-byte arrays.
-        unsafe {
-            copy_nonoverlapping(
-                ud.raw_identifier.as_ptr(),
-                slot.raw_identifier.as_mut_ptr(),
-                slot.raw_identifier.len(),
-            );
-        }
+        slot.raw_identifier = ud.raw_identifier;
         if ud.bus_type == BusType::AcpiDevice || ud.bus_type == BusType::DTBPlatform {
             slot.i2c_slave_addr = ud.subsystem_id;
             if ud.bus_type == BusType::DTBPlatform {
@@ -2216,7 +2310,7 @@ pub fn populate_live_registry_unsealed_logged<F: FnMut(&[u8])>(
         let mut b = 0usize;
         while b < b_in {
             let src_b = &ud.bars[b];
-            if validate_resource_whitelist_raw(src_b, handoff) {
+            if validate_resource_whitelist_raw(src_b, handoff_ptr) {
                 let dst_b = &mut slot.bars[b_out as usize];
                 dst_b.phys_addr = src_b.phys_addr;
                 dst_b.size = src_b.size;
@@ -2244,7 +2338,7 @@ pub fn populate_live_registry_unsealed_logged<F: FnMut(&[u8])>(
         } else {
             slot.lifecycle = DeviceLifecycleState::Discovered;
             slot.slot_generation = gen_seq as u32;
-            slot.nonce = prof.crc32 ^ ((idx as u32).wrapping_mul(0x9E37_79B9) ^ 0xA920_2701);
+            slot.nonce = prof_crc32 ^ ((idx as u32).wrapping_mul(0x9E37_79B9) ^ 0xA920_2701);
             // Mint non-zero unique capability token bound to generation, slot index, class, and nonce.
             slot.capability_token = ((gen_seq & 0xFFFF) << 48)
                 | (((ud.class_code as u64) & 0xFF) << 40)
