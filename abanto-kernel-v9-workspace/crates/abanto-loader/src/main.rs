@@ -2927,10 +2927,20 @@ fn load_elf64_pie_exec(bs: *mut EfiBootServices, slice: &[u8]) -> Option<LoadedM
         return None;
     }
     let ehdr: Elf64Ehdr = unsafe { read_unaligned(slice.as_ptr().cast::<Elf64Ehdr>()) };
+    #[cfg(target_arch = "x86_64")]
+    const EXPECTED_E_MACHINE: u16 = 62;
+    #[cfg(target_arch = "aarch64")]
+    const EXPECTED_E_MACHINE: u16 = 183;
+    #[cfg(target_arch = "riscv64")]
+    const EXPECTED_E_MACHINE: u16 = 243;
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")))]
+    const EXPECTED_E_MACHINE: u16 = 0;
+
     if ehdr.e_ident[0..4] != ELF_MAGIC
         || ehdr.e_ident[4] != ELFCLASS64
         || ehdr.e_ident[5] != ELFDATA2LSB
         || ehdr.e_type != ET_DYN
+        || (EXPECTED_E_MACHINE != 0 && ehdr.e_machine != EXPECTED_E_MACHINE)
         || ehdr.e_phnum == 0
         || (ehdr.e_phentsize as usize) < core::mem::size_of::<Elf64Phdr>()
     {
@@ -3322,7 +3332,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
     let mut reg_phys: u64 = 0;
     let reg_ptr: *mut LiveDeviceRegistry = if unsafe {
         ((*bs).allocate_pages)(EFI_ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, reg_pages, &mut reg_phys)
-    } == EFI_SUCCESS && reg_phys != 0
+    } == EFI_SUCCESS && reg_phys != 0 && (reg_phys & 63) == 0
     {
         record_critical_range(reg_phys, (reg_pages * 4096) as u64);
         unsafe { write_bytes(reg_phys as *mut u8, 0, reg_pages * 4096) };
@@ -3375,6 +3385,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
     }
 
     // Non-blocking ESP persistence: stop further writes immediately on a read-only/failing volume.
+    puts(st, b"[S4.1] Saving hardware.profile & .lkg\r\n");
     let mut esp_writable = true;
     if !profile_hit {
         let prof_bytes = unsafe {
@@ -3389,6 +3400,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
             let _ = try_write_uefi_file(root, PROFILE_LKG_PATH.as_ptr(), prof_bytes);
         }
     }
+    puts(st, b"[S4.2] Updating boot.watchdog\r\n");
     if esp_writable {
         let mut next_wd = wd;
         next_wd.boot_attempts = boot_attempts.saturating_add(1).min(3);
@@ -3404,8 +3416,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
         }
     }
 
-    // 8. [BOOT-1] Preload modular `/driver/*.adm` (starting with `hybrid_input.adm`), core PIEs & `/app/*.aep`.
-    puts(st, b"[BOOT-1] Profile saved & preloading hybrid_input.adm\r\n");
+    // 8. Preload modular `/driver/*.adm` (starting with `hybrid_input.adm`), core PIEs & `/app/*.aep`.
     const OS_PATH: [u16; 22] = [
         b'\\' as u16, b's' as u16, b'y' as u16, b's' as u16, b't' as u16, b'e' as u16, b'm' as u16,
         b'\\' as u16, b'a' as u16, b'b' as u16, b'a' as u16, b'n' as u16, b't' as u16, b'o' as u16,
@@ -3486,6 +3497,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
         b'e' as u16, b'r' as u16, b'.' as u16, b'a' as u16, b'e' as u16, b'p' as u16, 0,
     ];
 
+    puts(st, b"[S4.3] Preloading \\driver\\hybrid_input.adm\r\n");
     let hybrid_mod = preload_fat_module(bs, root, DRV_HYBRID_PATH.as_ptr(), ADM9_MAGIC, isa_id);
     let os_mod = preload_fat_module(bs, root, OS_PATH.as_ptr(), AOS9_MAGIC, isa_id);
     let drv_mod = preload_fat_module(bs, root, DRV_PATH.as_ptr(), ADM9_MAGIC, isa_id);
@@ -3516,6 +3528,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
     record_critical_range(ff_mod.base, ff_mod.size);
     record_critical_range(fm_mod.base, fm_mod.size);
 
+    puts(st, b"[S4.4] Binding DRV_HYBRID_INPUT_MOD & modules\r\n");
     unsafe {
         *DRV_HYBRID_INPUT_MOD.0.get() = hybrid_mod;
         *DRV_USB_MOD.0.get() = usb_mod;
@@ -3538,6 +3551,9 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
     };
     let mods_ok = in_mod(os_mod) && in_mod(drv_mod) && in_mod(gui_mod);
     unsafe { *MODULES_VALIDATED.0.get() = if mods_ok { 1 } else { 0 } };
+
+    puts(st, b"[S4.5] Modules validated; entering BOOT-1\r\n");
+    puts(st, b"[BOOT-1] Profile saved & preloading hybrid_input.adm\r\n");
 
     // 9. [BOOT-2] Allocate executable RAM (`EfiLoaderCode`) & synthesize native machine code from AKB9-IR!
     puts(st, b"[BOOT-2] Synthesizing AKB9-IR native kernel\r\n");
