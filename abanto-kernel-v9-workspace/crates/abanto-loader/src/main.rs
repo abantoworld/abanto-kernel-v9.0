@@ -602,7 +602,12 @@ static DRV_RING_PS2: SpscRing<IpcMessage, 64> = SpscRing::new();
 static DRV_RING_I2C: SpscRing<IpcMessage, 64> = SpscRing::new();
 static APP_TX_RING: SpscRing<IpcMessage, 64> = SpscRing::new();
 static HID_REPORT_BUF: StaticCell<[u8; 16]> = StaticCell(UnsafeCell::new([0u8; 16]));
-static LIVE_REGISTRY: StaticCell<LiveDeviceRegistry> = StaticCell(UnsafeCell::new(LiveDeviceRegistry::empty()));
+#[repr(C, align(64))]
+struct LiveRegistryBss([u8; core::mem::size_of::<LiveDeviceRegistry>()]);
+
+static LIVE_REGISTRY_BSS: StaticCell<LiveRegistryBss> =
+    StaticCell(UnsafeCell::new(LiveRegistryBss([0u8; core::mem::size_of::<LiveDeviceRegistry>()])));
+static LIVE_REGISTRY_PTR: AtomicPtr<LiveDeviceRegistry> = AtomicPtr::new(null_mut());
 static FOCUSED_APP_PID: AtomicU32 = AtomicU32::new(5);
 static PROFILE_SYNC_REQUESTED: AtomicBool = AtomicBool::new(false);
 static VFS_SNAPSHOT: StaticCell<VfsDirSnapshot> = StaticCell(UnsafeCell::new(VfsDirSnapshot::empty()));
@@ -652,8 +657,18 @@ static WATCHDOG_STATE: StaticCell<BootWatchdogState> =
     StaticCell(UnsafeCell::new(BootWatchdogState::empty()));
 
 #[inline]
+fn live_registry_mut_ptr() -> *mut LiveDeviceRegistry {
+    let p = LIVE_REGISTRY_PTR.load(Ordering::Acquire);
+    if !p.is_null() {
+        p
+    } else {
+        unsafe { (*LIVE_REGISTRY_BSS.0.get()).0.as_mut_ptr().cast::<LiveDeviceRegistry>() }
+    }
+}
+
+#[inline]
 fn live_registry_ptr() -> *const LiveDeviceRegistry {
-    LIVE_REGISTRY.0.get() as *const LiveDeviceRegistry
+    live_registry_mut_ptr() as *const LiveDeviceRegistry
 }
 
 #[inline]
@@ -2140,7 +2155,7 @@ fn poll_extra_driver_ring(
 }
 
 fn find_live_hid_capability(handoff: &BootHandoff, prof: &SavedHardwareProfile) -> CapabilityToken {
-    let reg = unsafe { &*LIVE_REGISTRY.0.get() };
+    let reg = unsafe { &*live_registry_ptr() };
     let mut i = 0usize;
     while i < MAX_LIVE_SLOTS {
         let s = &reg.slots[i];
@@ -2378,7 +2393,7 @@ fn op_hotplug_daemon_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
     }
 
     if PROFILE_SYNC_REQUESTED.swap(false, Ordering::AcqRel) {
-        let reg = unsafe { &mut *LIVE_REGISTRY.0.get() };
+        let reg = unsafe { &mut *live_registry_mut_ptr() };
         let prev_attempts = reg.boot_attempts;
         let prev_slot = reg.last_probed_slot;
         scan::populate_live_registry(reg, &ctx.handoff, &ctx.profile, prev_attempts, prev_slot);
@@ -2704,7 +2719,7 @@ fn op_handoff_gui_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
     if rc < 0 {
         unsafe { diag_bar(fb_base, fb_stride, 4, DIAG_RED) };
     } else if ctx.gui_frame_seq == 0 {
-        let reg = unsafe { &mut *LIVE_REGISTRY.0.get() };
+        let reg = unsafe { &mut *live_registry_mut_ptr() };
         reg.boot_attempts = 0;
         reg.recovery_level = 0;
         scan::seal_live_registry(reg);
@@ -2820,7 +2835,7 @@ fn read_uefi_file(
             (&mut info_buf as *mut EfiFileInfo).cast::<u8>(),
         )
     };
-    if info_status != EFI_SUCCESS || info_buf.file_size == 0 {
+    if info_status != EFI_SUCCESS || info_buf.file_size == 0 || info_buf.file_size > 16 * 1024 * 1024 {
         unsafe { let _ = ((*file).close)(file); }
         return None;
     }
@@ -3169,11 +3184,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
         }
     }
 
-    // 3. Zero-Knowledge Firmware & Hardware Scan -> sealed AHWP9 profile.
-    puts(st, b"[AK v9.0] Scanning ACPI/DTB/MADT-SMP/PCIe ECAM hardware profile...\r\n");
-    ctx.profile = scan::perform_full_scan(&mut ctx.handoff, isa);
-
-    // 4. Open boot ESP volume via LoadedImage -> SimpleFileSystem.
+    // 3. Open boot ESP volume via LoadedImage -> SimpleFileSystem.
     let mut li_ptr: *mut c_void = null_mut();
     if unsafe { ((*bs).handle_protocol)(image_handle, &LOADED_IMAGE_GUID, &mut li_ptr) } != EFI_SUCCESS
         || li_ptr.is_null()
@@ -3197,34 +3208,14 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
         return 5;
     }
 
-    // 5. Read & verify architecture-neutral `/system/abanto-kernel.akb` (AKB9-IR).
+    // 4. [SCAN-1] Watchdog & A/B Cache check (missing files handled gracefully on first boot).
+    puts(st, b"[SCAN-1] Watchdog & A/B Cache check\r\n");
     const KERNEL_PATH: [u16; 26] = [
         b'\\' as u16, b's' as u16, b'y' as u16, b's' as u16, b't' as u16, b'e' as u16, b'm' as u16,
         b'\\' as u16, b'a' as u16, b'b' as u16, b'a' as u16, b'n' as u16, b't' as u16, b'o' as u16,
         b'-' as u16, b'k' as u16, b'e' as u16, b'r' as u16, b'n' as u16, b'e' as u16, b'l' as u16,
         b'.' as u16, b'a' as u16, b'k' as u16, b'b' as u16, 0,
     ];
-    let Some((ir_ptr, ir_len)) = read_uefi_file(bs, root, KERNEL_PATH.as_ptr()) else {
-        puts(st, b"[AK v9.0 ERROR] Missing \\system\\abanto-kernel.akb\r\n");
-        return 6;
-    };
-    if ir_len < core::mem::size_of::<Akb9IrHeader>() {
-        puts(st, b"[AK v9.0 ERROR] Truncated AKB9-IR header\r\n");
-        return 7;
-    }
-    let ir_bytes = unsafe { core::slice::from_raw_parts(ir_ptr, ir_len) };
-    if ir_bytes[0..4] == ELF_MAGIC {
-        puts(st, b"[AK v9.0 ERROR] Pre-compiled ELF rejected in AKB9-IR slot\r\n");
-        return 8;
-    }
-    let ir_hdr: Akb9IrHeader = unsafe { read_unaligned(ir_ptr.cast::<Akb9IrHeader>()) };
-    let ir_stream = &ir_bytes[64..];
-    if !ir_hdr.verify(ir_len, ir_stream) {
-        puts(st, b"[AK v9.0 ERROR] AKB9-IR header/CRC32 verification failed\r\n");
-        return 9;
-    }
-
-    // 6. Boot Watchdog + A/B profile verification (`/system/hardware.profile` + `.lkg`).
     const PROFILE_PATH: [u16; 25] = [
         b'\\' as u16, b's' as u16, b'y' as u16, b's' as u16, b't' as u16, b'e' as u16, b'm' as u16,
         b'\\' as u16, b'h' as u16, b'a' as u16, b'r' as u16, b'd' as u16, b'w' as u16, b'a' as u16,
@@ -3264,34 +3255,76 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
     let last_probed_slot = wd.last_probed_slot;
     unsafe { *WATCHDOG_STATE.0.get() = wd };
 
+    // 5. [SCAN-2] Zero-Knowledge ACPI/MADT/AML & DTB parse (in-place, zero stack temp).
+    puts(st, b"[SCAN-2] ACPI/MADT/AML & DTB parse\r\n");
+    scan::init_profile_in_place(&mut ctx.handoff, isa, &mut ctx.profile);
+    scan::scan_acpi_and_dtb(&mut ctx.handoff, &mut ctx.profile);
+
+    // 6. [SCAN-3] PCIe ECAM & Direct Bus probe -> sealed AHWP9 profile.
+    puts(st, b"[SCAN-3] PCIe ECAM & Direct Bus probe\r\n");
+    scan::scan_pcie_and_direct(&mut ctx.handoff, &mut ctx.profile);
+
+    // Verify cached A/B profile using static BSS scratch (zero 14 KiB stack copy).
     let mut profile_hit = false;
     if boot_attempts == 0 {
         if let Some((pptr, plen)) = read_uefi_file(bs, root, PROFILE_PATH.as_ptr()) {
-            if plen >= core::mem::size_of::<SavedHardwareProfile>() {
-                let disk_prof: SavedHardwareProfile = unsafe { read_unaligned(pptr.cast::<SavedHardwareProfile>()) };
-                if disk_prof.verify() && disk_prof.crc32 == ctx.profile.crc32 {
-                    profile_hit = true;
-                }
+            if scan::verify_saved_profile_bytes(pptr, plen, ctx.profile.crc32) {
+                profile_hit = true;
             }
             unsafe { let _ = ((*bs).free_pool)(pptr); }
         }
     } else if boot_attempts >= 2 {
         if let Some((lptr, llen)) = read_uefi_file(bs, root, PROFILE_LKG_PATH.as_ptr()) {
-            if llen >= core::mem::size_of::<SavedHardwareProfile>() {
-                let lkg_prof: SavedHardwareProfile = unsafe { read_unaligned(lptr.cast::<SavedHardwareProfile>()) };
-                if lkg_prof.verify() && lkg_prof.crc32 == ctx.profile.crc32 {
-                    profile_hit = true;
-                }
+            if scan::verify_saved_profile_bytes(lptr, llen, ctx.profile.crc32) {
+                profile_hit = true;
             }
             unsafe { let _ = ((*bs).free_pool)(lptr); }
         }
     }
 
-    // Populate HAL LiveDeviceRegistry ("LDR2" v2) with HMAC-SHA256 & 3-stage recovery policy.
-    let live_reg = unsafe { &mut *LIVE_REGISTRY.0.get() };
+    // 7. [SCAN-4] Allocate & seal LiveDeviceRegistry ("LDR2" v2), then load/verify AKB9-IR.
+    puts(st, b"[SCAN-4] Registry Seal & Hand-off to AKB9-IR\r\n");
+    let reg_size = core::mem::size_of::<LiveDeviceRegistry>();
+    let reg_pages = (reg_size + 4095) / 4096;
+    let mut reg_phys: u64 = 0;
+    let reg_ptr: *mut LiveDeviceRegistry = if unsafe {
+        ((*bs).allocate_pages)(EFI_ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, reg_pages, &mut reg_phys)
+    } == EFI_SUCCESS && reg_phys != 0
+    {
+        record_critical_range(reg_phys, (reg_pages * 4096) as u64);
+        unsafe { write_bytes(reg_phys as *mut u8, 0, reg_pages * 4096) };
+        reg_phys as *mut LiveDeviceRegistry
+    } else {
+        let bss_ptr = unsafe { (*LIVE_REGISTRY_BSS.0.get()).0.as_mut_ptr() };
+        unsafe { write_bytes(bss_ptr, 0, reg_size) };
+        bss_ptr.cast::<LiveDeviceRegistry>()
+    };
+    LIVE_REGISTRY_PTR.store(reg_ptr, Ordering::Release);
+
+    let live_reg = unsafe { &mut *reg_ptr };
     scan::populate_live_registry(live_reg, &ctx.handoff, &ctx.profile, boot_attempts, last_probed_slot);
     if !scan::verify_live_registry_hmac(live_reg) {
         puts(st, b"[AK v9.0 ERROR] LiveDeviceRegistry HMAC verification failed\r\n");
+        return 9;
+    }
+
+    let Some((ir_ptr, ir_len)) = read_uefi_file(bs, root, KERNEL_PATH.as_ptr()) else {
+        puts(st, b"[AK v9.0 ERROR] Missing \\system\\abanto-kernel.akb\r\n");
+        return 6;
+    };
+    if ir_len < core::mem::size_of::<Akb9IrHeader>() || ir_len < 64 {
+        puts(st, b"[AK v9.0 ERROR] Truncated AKB9-IR header\r\n");
+        return 7;
+    }
+    let ir_bytes = unsafe { core::slice::from_raw_parts(ir_ptr, ir_len) };
+    if ir_bytes[0..4] == ELF_MAGIC {
+        puts(st, b"[AK v9.0 ERROR] Pre-compiled ELF rejected in AKB9-IR slot\r\n");
+        return 8;
+    }
+    let ir_hdr: Akb9IrHeader = unsafe { read_unaligned(ir_ptr.cast::<Akb9IrHeader>()) };
+    let ir_stream = &ir_bytes[64..];
+    if !ir_hdr.verify(ir_len, ir_stream) {
+        puts(st, b"[AK v9.0 ERROR] AKB9-IR header/CRC32 verification failed\r\n");
         return 9;
     }
 

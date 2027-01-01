@@ -11,10 +11,34 @@ use abanto_abi::{
     DeviceResource, DiscoveryBusSource, HardwareNode, IsaKind, LiveDeviceRegistry, MmioBar,
     PciSegmentDesc, ResFlags, SavedHardwareProfile, UniversalDevice, UniversalDeviceSlot,
     LIVE_REGISTRY_MAGIC, LIVE_REGISTRY_VERSION, MAX_ACPI_TABLES, MAX_HARDWARE_NODES,
-    MAX_LIVE_SLOTS, MAX_MMIO_BARS, MAX_PCIE_SEGMENTS, MAX_UNIVERSAL_DEVICES,
+    MAX_LIVE_SLOTS, MAX_MMIO_BARS, MAX_PCIE_SEGMENTS, MAX_UNIVERSAL_DEVICES, AHWP9_MAGIC,
 };
-use core::ptr::{read_unaligned, read_volatile, write_volatile};
+use core::cell::UnsafeCell;
+use core::ptr::{copy_nonoverlapping, read_unaligned, read_volatile, write_bytes, write_volatile};
 use core::sync::atomic::Ordering;
+
+struct ScanCell<T>(UnsafeCell<T>);
+// SAFETY: Single-core bootstrap loader executes scan sequentially before SMP handoff.
+unsafe impl<T> Sync for ScanCell<T> {}
+
+#[repr(C, align(8))]
+struct DtbWorkArea {
+    scopes: [DtbNodeScope; 16],
+    aliases: [DtbAlias; 8],
+    serials: [DtbSerialCand; 8],
+}
+
+static DTB_WORK: ScanCell<DtbWorkArea> = ScanCell(UnsafeCell::new(DtbWorkArea {
+    scopes: [DtbNodeScope::empty(); 16],
+    aliases: [DtbAlias::empty(); 8],
+    serials: [DtbSerialCand::empty(); 8],
+}));
+
+#[repr(C, align(8))]
+struct ScratchProfileBss([u8; core::mem::size_of::<SavedHardwareProfile>()]);
+
+static SCRATCH_PROF_BSS: ScanCell<ScratchProfileBss> =
+    ScanCell(UnsafeCell::new(ScratchProfileBss([0u8; core::mem::size_of::<SavedHardwareProfile>()])));
 
 #[repr(C, packed)]
 struct RsdpV1 {
@@ -353,11 +377,15 @@ fn classify_acpi_hid(hid: &[u8]) -> DeviceClass {
 /// and nearby CRS resource templates (`Memory32Fixed` 0x86, `IOPort` 0x47,
 /// `I2cSerialBusV2`/`GenericSerialBus` 0x8E, and `Interrupt`/`IRQ` 0x89/0x22/0x23).
 fn scan_aml_for_hid_devices(aml_ptr: *const u8, aml_len: usize, handoff: &mut BootHandoff) {
+    let aml_len = aml_len.min(512 * 1024);
     if aml_ptr.is_null() || aml_len < 40 {
         return;
     }
     let mut i = 36usize; // skip AcpiSdtHeader
-    while i + 10 <= aml_len {
+    let mut outer_steps = 0usize;
+    while i + 10 <= aml_len && outer_steps < 524_288 {
+        outer_steps += 1;
+        let prev_i = i;
         if (handoff.device_count as usize) >= MAX_UNIVERSAL_DEVICES {
             break;
         }
@@ -373,7 +401,7 @@ fn scan_aml_for_hid_devices(aml_ptr: *const u8, aml_len: usize, handoff: &mut Bo
             && b3 == 0x49
             && b4 == 0x44;
         if !is_hid {
-            i += 1;
+            i = prev_i.saturating_add(1);
             continue;
         }
 
@@ -405,9 +433,12 @@ fn scan_aml_for_hid_devices(aml_ptr: *const u8, aml_len: usize, handoff: &mut Bo
             let mut irq_line = 0u32;
             let mut i2c_slave_addr = 0u16;
             let mut is_hid_i2c = false;
-            let win_end = (i + 320).min(aml_len);
-            let mut j = i + 8;
-            while j + 3 <= win_end {
+            let win_end = i.saturating_add(320).min(aml_len);
+            let mut j = i.saturating_add(8);
+            let mut inner_steps = 0usize;
+            while j + 3 <= win_end && inner_steps < 320 {
+                inner_steps += 1;
+                let prev_j = j;
                 let tag = unsafe { *aml_ptr.add(j) };
                 if tag == 0x86 && j + 12 <= win_end && (bcnt as usize) < MAX_MMIO_BARS {
                     // Large Memory32Fixed descriptor
@@ -495,7 +526,7 @@ fn scan_aml_for_hid_devices(aml_ptr: *const u8, aml_len: usize, handoff: &mut Bo
                     j += if tag == 0x23 { 4 } else { 3 };
                     continue;
                 }
-                j += 1;
+                j = if j > prev_j { j } else { prev_j.saturating_add(1) };
             }
 
             // Zero-filter rule: insert both known and unknown ACPI devices
@@ -517,7 +548,7 @@ fn scan_aml_for_hid_devices(aml_ptr: *const u8, aml_len: usize, handoff: &mut Bo
                 udev.bars = bars;
             }
         }
-        i += 6;
+        i = prev_i.saturating_add(6);
     }
 }
 
@@ -597,17 +628,22 @@ fn parse_acpi_tables(rsdp_phys: u64, handoff: &mut BootHandoff, prof: &mut Saved
     let hdr_size = core::mem::size_of::<AcpiSdtHeader>();
     let root_hdr: AcpiSdtHeader = unsafe { read_unaligned((root_phys as *const u8).cast::<AcpiSdtHeader>()) };
     let root_len = root_hdr.length as usize;
-    if root_len < hdr_size || !acpi_checksum_ok(root_phys as *const u8, root_len) {
+    if root_len < hdr_size || root_len > 64 * 1024 || !acpi_checksum_ok(root_phys as *const u8, root_len) {
         return;
     }
     record_acpi_table(handoff, root_phys, &root_hdr, true);
 
     let entry_size = if use_xsdt { 8usize } else { 4usize };
-    let count = (root_len - hdr_size) / entry_size;
+    let count = ((root_len - hdr_size) / entry_size).min(256);
 
     let mut i = 0usize;
     while i < count {
-        let ent_addr = root_phys + (hdr_size + i * entry_size) as u64;
+        let Some(ent_off) = hdr_size.checked_add(i.saturating_mul(entry_size)) else {
+            break;
+        };
+        let Some(ent_addr) = root_phys.checked_add(ent_off as u64) else {
+            break;
+        };
         let tbl_phys = if use_xsdt {
             unsafe { read_unaligned(ent_addr as *const u64) }
         } else {
@@ -620,8 +656,8 @@ fn parse_acpi_tables(rsdp_phys: u64, handoff: &mut BootHandoff, prof: &mut Saved
         let tbl_ptr = tbl_phys as *const u8;
         let th: AcpiSdtHeader = unsafe { read_unaligned(tbl_ptr.cast::<AcpiSdtHeader>()) };
         let tlen = th.length as usize;
-        let csum_ok = tlen >= hdr_size && acpi_checksum_ok(tbl_ptr, tlen);
-        if tlen >= hdr_size {
+        let csum_ok = tlen >= hdr_size && tlen <= 512 * 1024 && acpi_checksum_ok(tbl_ptr, tlen);
+        if tlen >= hdr_size && tlen <= 512 * 1024 {
             record_acpi_table(handoff, tbl_phys, &th, csum_ok);
         }
         if !csum_ok {
@@ -690,8 +726,8 @@ fn parse_acpi_tables(rsdp_phys: u64, handoff: &mut BootHandoff, prof: &mut Saved
                 let dptr = dsdt_phys as *const u8;
                 let dh: AcpiSdtHeader = unsafe { read_unaligned(dptr.cast::<AcpiSdtHeader>()) };
                 let dlen = dh.length as usize;
-                let d_ok = dlen >= hdr_size && acpi_checksum_ok(dptr, dlen);
-                if dlen >= hdr_size {
+                let d_ok = dlen >= hdr_size && dlen <= 512 * 1024 && acpi_checksum_ok(dptr, dlen);
+                if dlen >= hdr_size && dlen <= 512 * 1024 {
                     record_acpi_table(handoff, dsdt_phys, &dh, d_ok);
                     if d_ok {
                         scan_aml_for_hid_devices(dptr, dlen, handoff);
@@ -923,21 +959,26 @@ fn parse_dtb_full(dtb_phys: u64, handoff: &mut BootHandoff, prof: &mut SavedHard
     let struct_end = off_struct.saturating_add(size_struct).min(totalsize);
     let strings_end = off_strings.saturating_add(size_strings).min(totalsize);
 
-    let mut scopes = [DtbNodeScope::empty(); 16];
+    // SAFETY: Single-core UEFI bootstrap loader executes parse_dtb_full sequentially.
+    let work = unsafe { &mut *DTB_WORK.0.get() };
+    unsafe { write_bytes((work as *mut DtbWorkArea).cast::<u8>(), 0, core::mem::size_of::<DtbWorkArea>()) };
+    let scopes = &mut work.scopes;
+    let aliases = &mut work.aliases;
+    let serials = &mut work.serials;
     let mut depth: usize = 0;
     let mut path_buf = [0u8; 128];
     let mut path_used: usize = 0;
 
-    let mut aliases = [DtbAlias::empty(); 8];
     let mut alias_cnt: usize = 0;
-    let mut serials = [DtbSerialCand::empty(); 8];
     let mut serial_cnt: usize = 0;
     let mut chosen_stdout = [0u8; 64];
     let mut chosen_stdout_len: usize = 0;
     let mut cpu_cnt: u16 = 0;
 
     let mut cur = off_struct;
-    while cur + 4 <= struct_end {
+    let mut tok_steps = 0usize;
+    while cur + 4 <= struct_end && tok_steps < 131_072 {
+        tok_steps += 1;
         let tok = u32::from_be(unsafe { read_unaligned(base_ptr.add(cur).cast::<u32>()) });
         cur += 4;
         match tok {
@@ -983,7 +1024,8 @@ fn parse_dtb_full(dtb_phys: u64, handoff: &mut BootHandoff, prof: &mut SavedHard
                 }
 
                 if depth < scopes.len() {
-                    let mut sc = DtbNodeScope::empty();
+                    let sc = &mut scopes[depth];
+                    unsafe { write_bytes((sc as *mut DtbNodeScope).cast::<u8>(), 0, core::mem::size_of::<DtbNodeScope>()) };
                     sc.path_start = prev_path_used;
                     sc.path_len = path_used;
                     sc.name_len = copy_trunc(&mut sc.name, name_slice);
@@ -991,6 +1033,7 @@ fn parse_dtb_full(dtb_phys: u64, handoff: &mut BootHandoff, prof: &mut SavedHard
                     sc.size_cells = parent_size;
                     sc.child_addr_cells = 2;
                     sc.child_size_cells = 1;
+                    sc.bus_end = 255;
                     sc.is_cpu = name_slice == b"cpus" || name_slice.starts_with(b"cpu@");
                     sc.is_memory = name_slice == b"memory" || name_slice.starts_with(b"memory@");
                     sc.is_reserved_mem = parent_resmem || name_slice == b"reserved-memory";
@@ -1002,7 +1045,6 @@ fn parse_dtb_full(dtb_phys: u64, handoff: &mut BootHandoff, prof: &mut SavedHard
                             &scopes[depth - 1].compat[..scopes[depth - 1].compat_len],
                             &[b"i2c"],
                         );
-                    scopes[depth] = sc;
                     depth += 1;
                 }
             }
@@ -1096,12 +1138,31 @@ fn parse_dtb_full(dtb_phys: u64, handoff: &mut BootHandoff, prof: &mut SavedHard
                 let plen = u32::from_be(unsafe { read_unaligned(base_ptr.add(cur).cast::<u32>()) }) as usize;
                 let name_off = u32::from_be(unsafe { read_unaligned(base_ptr.add(cur + 4).cast::<u32>()) }) as usize;
                 cur += 8;
-                if cur + plen > struct_end {
+                let Some(val_end) = cur.checked_add(plen) else {
+                    break;
+                };
+                if val_end > struct_end {
                     break;
                 }
+                let Some(str_off) = off_strings.checked_add(name_off) else {
+                    break;
+                };
+                if str_off >= strings_end {
+                    let Some(aligned) = plen.checked_add(3).map(|v| v & !3) else {
+                        break;
+                    };
+                    let Some(next_cur) = cur.checked_add(aligned) else {
+                        break;
+                    };
+                    if next_cur <= cur && plen > 0 {
+                        break;
+                    }
+                    cur = next_cur;
+                    continue;
+                }
                 let val_ptr = unsafe { base_ptr.add(cur) };
-                let str_ptr = unsafe { base_ptr.add(off_strings + name_off) };
-                let str_avail = strings_end.saturating_sub(off_strings + name_off);
+                let str_ptr = unsafe { base_ptr.add(str_off) };
+                let str_avail = strings_end - str_off;
 
                 if depth > 0 {
                     let top = &mut scopes[depth - 1];
@@ -1202,7 +1263,16 @@ fn parse_dtb_full(dtb_phys: u64, handoff: &mut BootHandoff, prof: &mut SavedHard
                         alias_cnt += 1;
                     }
                 }
-                cur += (plen + 3) & !3;
+                let Some(aligned) = plen.checked_add(3).map(|v| v & !3) else {
+                    break;
+                };
+                let Some(next_cur) = cur.checked_add(aligned) else {
+                    break;
+                };
+                if plen > 0 && next_cur <= cur {
+                    break;
+                }
+                cur = next_cur;
             }
             FDT_NOP => {}
             FDT_END => break,
@@ -1412,11 +1482,14 @@ fn scan_pcie_segment(
                     return;
                 }
                 let bus_off = (bus.saturating_sub(seg.start_bus)) as u64;
-                let cfg = seg
+                let Some(cfg) = seg
                     .ecam_base
-                    .wrapping_add(bus_off << 20)
-                    .wrapping_add((dev as u64) << 15)
-                    .wrapping_add((func as u64) << 12);
+                    .checked_add(bus_off << 20)
+                    .and_then(|v| v.checked_add((dev as u64) << 15))
+                    .and_then(|v| v.checked_add((func as u64) << 12))
+                else {
+                    return;
+                };
                 // SAFETY: Reading PCIe ECAM configuration register 0 under identity map.
                 let vid_did = unsafe { mmio_read_u32(cfg) };
                 let vendor_id = (vid_did & 0xFFFF) as u16;
@@ -1473,8 +1546,11 @@ fn scan_pcie_segment(
                         };
                         if phys != 0 {
                             let is_active_gop = !is_io && class_code == 0x03 && fb_phys != 0 && phys == fb_phys;
+                            let is_bridge = (hdr_type & 0x7F) != 0;
                             let bar_sz = if is_active_gop {
                                 fb_size.max(0x10000)
+                            } else if is_bridge {
+                                0x1000
                             } else {
                                 // SAFETY: Safely probes 32/64-bit MMIO or I/O BAR size with restore.
                                 unsafe { probe_pci_bar_size(cfg, bar_off, bar_lo, is_io, is_64, true) }
@@ -1610,10 +1686,18 @@ pub fn normalize_and_merge_regions(handoff: &mut BootHandoff) {
     handoff.region_count = out;
 }
 
-/// Runs Zero-Filter ACPI/DTB/Multi-Segment PCIe scan and seals an `AHWP9` profile
-/// while retaining all up-to-256 known + unknown/custom devices in `handoff.devices`.
-pub fn perform_full_scan(handoff: &mut BootHandoff, isa: IsaKind) -> SavedHardwareProfile {
-    let mut prof = SavedHardwareProfile::empty();
+/// Initializes `SavedHardwareProfile` in-place (zero 14 KB stack temporary).
+pub fn init_profile_in_place(handoff: &mut BootHandoff, isa: IsaKind, prof: &mut SavedHardwareProfile) {
+    // SAFETY: All-zero representation is valid for `SavedHardwareProfile` fields before header init.
+    unsafe {
+        write_bytes(
+            (prof as *mut SavedHardwareProfile).cast::<u8>(),
+            0,
+            core::mem::size_of::<SavedHardwareProfile>(),
+        );
+    }
+    prof.magic = AHWP9_MAGIC;
+    prof.version = 9;
     prof.isa = isa;
     prof.smp_cpu_count = 1;
     prof.generation = 1;
@@ -1622,24 +1706,30 @@ pub fn perform_full_scan(handoff: &mut BootHandoff, isa: IsaKind) -> SavedHardwa
     normalize_and_merge_regions(handoff);
     handoff.acpi_table_count = 0;
     handoff.device_count = 0;
+}
 
+/// Stage `[SCAN-2]`: Parses ACPI tables (XSDT/RSDT/MCFG/MADT/HPET/SPCR/DSDT/SSDT AML) and DTB.
+pub fn scan_acpi_and_dtb(handoff: &mut BootHandoff, prof: &mut SavedHardwareProfile) {
     if handoff.rsdp_phys != 0 {
-        parse_acpi_tables(handoff.rsdp_phys, handoff, &mut prof);
+        parse_acpi_tables(handoff.rsdp_phys, handoff, prof);
     }
     if handoff.dtb_phys != 0 {
-        parse_dtb_full(handoff.dtb_phys, handoff, &mut prof);
+        parse_dtb_full(handoff.dtb_phys, handoff, prof);
     }
+}
 
+/// Stage `[SCAN-3]`: Scans PCIe ECAM segments, adds GOP fallback if empty, probes direct PS/2, and seals `AHWP9`.
+pub fn scan_pcie_and_direct(handoff: &mut BootHandoff, prof: &mut SavedHardwareProfile) {
     let mut s = 0usize;
     while s < prof.segment_count as usize && s < MAX_PCIE_SEGMENTS {
         let seg = prof.segments[s];
-        scan_pcie_segment(seg, handoff.fb.phys_addr, handoff.fb.size_bytes, handoff, &mut prof);
+        scan_pcie_segment(seg, handoff.fb.phys_addr, handoff.fb.size_bytes, handoff, prof);
         s += 1;
     }
 
     let fb = handoff.fb;
     if prof.node_count == 0 && fb.phys_addr != 0 {
-        let mut node = HardwareNode::empty();
+        let node = &mut prof.nodes[0];
         node.logical_class = DeviceClass::DisplayGpu;
         node.present = 1;
         node.bar_count = 1;
@@ -1651,7 +1741,6 @@ pub fn perform_full_scan(handoff: &mut BootHandoff, isa: IsaKind) -> SavedHardwa
             active: 1,
             _pad: 0,
         };
-        prof.nodes[0] = node;
         prof.node_count = 1;
 
         if let Some(udev) = alloc_universal_device(handoff) {
@@ -1674,9 +1763,22 @@ pub fn perform_full_scan(handoff: &mut BootHandoff, isa: IsaKind) -> SavedHardwa
 
     // Direct boot-time PS/2 i8042 probe (x86_64) so legacy keyboard/mouse work even without ACPI _HID.
     probe_direct_ps2_i8042(handoff);
-
     prof.seal();
-    prof
+}
+
+/// Validates a disk-loaded `SavedHardwareProfile` using static BSS scratch (zero 14 KB stack copy).
+pub fn verify_saved_profile_bytes(ptr: *const u8, len: usize, expected_crc: u32) -> bool {
+    let need = core::mem::size_of::<SavedHardwareProfile>();
+    if ptr.is_null() || len < need {
+        return false;
+    }
+    // SAFETY: Single-core UEFI bootstrapper; `SCRATCH_PROF_BSS` is 8-byte aligned and sized for `SavedHardwareProfile`.
+    unsafe {
+        let scratch = (*SCRATCH_PROF_BSS.0.get()).0.as_mut_ptr();
+        copy_nonoverlapping(ptr, scratch, need);
+        let prof = &*scratch.cast::<SavedHardwareProfile>();
+        prof.verify() && prof.crc32 == expected_crc
+    }
 }
 
 /// Safely probes the x86_64 i8042 PS/2 controller ports (`0x64` status / `0x60` data).
@@ -1838,6 +1940,16 @@ pub fn populate_live_registry(
     boot_attempts: u32,
     last_probed_slot: u32,
 ) {
+    let prev_gen = reg.generation_seq.load(Ordering::Acquire);
+    // Zero entire 66 KiB registry in-place (never construct `LiveDeviceRegistry` or `UniversalDeviceSlot` by value on stack).
+    unsafe {
+        write_bytes(
+            (reg as *mut LiveDeviceRegistry).cast::<u8>(),
+            0,
+            core::mem::size_of::<LiveDeviceRegistry>(),
+        );
+    }
+
     reg.magic = LIVE_REGISTRY_MAGIC;
     reg.version = LIVE_REGISTRY_VERSION;
     reg.boot_attempts = boot_attempts;
@@ -1861,19 +1973,14 @@ pub fn populate_live_registry(
     };
 
     let dev_cnt = (handoff.device_count as usize).min(MAX_LIVE_SLOTS).min(MAX_UNIVERSAL_DEVICES);
-    let gen_seq = reg.generation_seq.load(Ordering::Acquire).wrapping_add(1).max(1);
+    let gen_seq = prev_gen.wrapping_add(1).max(1);
     reg.generation_seq.store(gen_seq, Ordering::Release);
 
     let mut active = 0u32;
     let mut i = 0usize;
-    while i < MAX_LIVE_SLOTS {
-        if i >= dev_cnt {
-            reg.slots[i] = UniversalDeviceSlot::empty();
-            i += 1;
-            continue;
-        }
+    while i < dev_cnt {
         let ud = &handoff.devices[i];
-        let mut slot = UniversalDeviceSlot::empty();
+        let slot = &mut reg.slots[i];
         slot.bus_source = match ud.bus_type {
             BusType::Unknown => DiscoveryBusSource::Unknown,
             BusType::PCIe => DiscoveryBusSource::Pcie,
@@ -1947,7 +2054,6 @@ pub fn populate_live_registry(
                 | (slot.nonce as u64);
             active = active.saturating_add(1);
         }
-        reg.slots[i] = slot;
         i += 1;
     }
 

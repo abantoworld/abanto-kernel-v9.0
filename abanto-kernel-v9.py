@@ -5966,7 +5966,12 @@ static DRV_RING_PS2: SpscRing<IpcMessage, 64> = SpscRing::new();
 static DRV_RING_I2C: SpscRing<IpcMessage, 64> = SpscRing::new();
 static APP_TX_RING: SpscRing<IpcMessage, 64> = SpscRing::new();
 static HID_REPORT_BUF: StaticCell<[u8; 16]> = StaticCell(UnsafeCell::new([0u8; 16]));
-static LIVE_REGISTRY: StaticCell<LiveDeviceRegistry> = StaticCell(UnsafeCell::new(LiveDeviceRegistry::empty()));
+#[repr(C, align(64))]
+struct LiveRegistryBss([u8; core::mem::size_of::<LiveDeviceRegistry>()]);
+
+static LIVE_REGISTRY_BSS: StaticCell<LiveRegistryBss> =
+    StaticCell(UnsafeCell::new(LiveRegistryBss([0u8; core::mem::size_of::<LiveDeviceRegistry>()])));
+static LIVE_REGISTRY_PTR: AtomicPtr<LiveDeviceRegistry> = AtomicPtr::new(null_mut());
 static FOCUSED_APP_PID: AtomicU32 = AtomicU32::new(5);
 static PROFILE_SYNC_REQUESTED: AtomicBool = AtomicBool::new(false);
 static VFS_SNAPSHOT: StaticCell<VfsDirSnapshot> = StaticCell(UnsafeCell::new(VfsDirSnapshot::empty()));
@@ -6016,8 +6021,18 @@ static WATCHDOG_STATE: StaticCell<BootWatchdogState> =
     StaticCell(UnsafeCell::new(BootWatchdogState::empty()));
 
 #[inline]
+fn live_registry_mut_ptr() -> *mut LiveDeviceRegistry {
+    let p = LIVE_REGISTRY_PTR.load(Ordering::Acquire);
+    if !p.is_null() {
+        p
+    } else {
+        unsafe { (*LIVE_REGISTRY_BSS.0.get()).0.as_mut_ptr().cast::<LiveDeviceRegistry>() }
+    }
+}
+
+#[inline]
 fn live_registry_ptr() -> *const LiveDeviceRegistry {
-    LIVE_REGISTRY.0.get() as *const LiveDeviceRegistry
+    live_registry_mut_ptr() as *const LiveDeviceRegistry
 }
 
 #[inline]
@@ -7504,7 +7519,7 @@ fn poll_extra_driver_ring(
 }
 
 fn find_live_hid_capability(handoff: &BootHandoff, prof: &SavedHardwareProfile) -> CapabilityToken {
-    let reg = unsafe { &*LIVE_REGISTRY.0.get() };
+    let reg = unsafe { &*live_registry_ptr() };
     let mut i = 0usize;
     while i < MAX_LIVE_SLOTS {
         let s = &reg.slots[i];
@@ -7742,7 +7757,7 @@ fn op_hotplug_daemon_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
     }
 
     if PROFILE_SYNC_REQUESTED.swap(false, Ordering::AcqRel) {
-        let reg = unsafe { &mut *LIVE_REGISTRY.0.get() };
+        let reg = unsafe { &mut *live_registry_mut_ptr() };
         let prev_attempts = reg.boot_attempts;
         let prev_slot = reg.last_probed_slot;
         scan::populate_live_registry(reg, &ctx.handoff, &ctx.profile, prev_attempts, prev_slot);
@@ -8068,7 +8083,7 @@ fn op_handoff_gui_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
     if rc < 0 {
         unsafe { diag_bar(fb_base, fb_stride, 4, DIAG_RED) };
     } else if ctx.gui_frame_seq == 0 {
-        let reg = unsafe { &mut *LIVE_REGISTRY.0.get() };
+        let reg = unsafe { &mut *live_registry_mut_ptr() };
         reg.boot_attempts = 0;
         reg.recovery_level = 0;
         scan::seal_live_registry(reg);
@@ -8184,7 +8199,7 @@ fn read_uefi_file(
             (&mut info_buf as *mut EfiFileInfo).cast::<u8>(),
         )
     };
-    if info_status != EFI_SUCCESS || info_buf.file_size == 0 {
+    if info_status != EFI_SUCCESS || info_buf.file_size == 0 || info_buf.file_size > 16 * 1024 * 1024 {
         unsafe { let _ = ((*file).close)(file); }
         return None;
     }
@@ -8533,11 +8548,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
         }
     }
 
-    // 3. Zero-Knowledge Firmware & Hardware Scan -> sealed AHWP9 profile.
-    puts(st, b"[AK v9.0] Scanning ACPI/DTB/MADT-SMP/PCIe ECAM hardware profile...\r\n");
-    ctx.profile = scan::perform_full_scan(&mut ctx.handoff, isa);
-
-    // 4. Open boot ESP volume via LoadedImage -> SimpleFileSystem.
+    // 3. Open boot ESP volume via LoadedImage -> SimpleFileSystem.
     let mut li_ptr: *mut c_void = null_mut();
     if unsafe { ((*bs).handle_protocol)(image_handle, &LOADED_IMAGE_GUID, &mut li_ptr) } != EFI_SUCCESS
         || li_ptr.is_null()
@@ -8561,34 +8572,14 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
         return 5;
     }
 
-    // 5. Read & verify architecture-neutral `/system/abanto-kernel.akb` (AKB9-IR).
+    // 4. [SCAN-1] Watchdog & A/B Cache check (missing files handled gracefully on first boot).
+    puts(st, b"[SCAN-1] Watchdog & A/B Cache check\r\n");
     const KERNEL_PATH: [u16; 26] = [
         b'\\' as u16, b's' as u16, b'y' as u16, b's' as u16, b't' as u16, b'e' as u16, b'm' as u16,
         b'\\' as u16, b'a' as u16, b'b' as u16, b'a' as u16, b'n' as u16, b't' as u16, b'o' as u16,
         b'-' as u16, b'k' as u16, b'e' as u16, b'r' as u16, b'n' as u16, b'e' as u16, b'l' as u16,
         b'.' as u16, b'a' as u16, b'k' as u16, b'b' as u16, 0,
     ];
-    let Some((ir_ptr, ir_len)) = read_uefi_file(bs, root, KERNEL_PATH.as_ptr()) else {
-        puts(st, b"[AK v9.0 ERROR] Missing \\system\\abanto-kernel.akb\r\n");
-        return 6;
-    };
-    if ir_len < core::mem::size_of::<Akb9IrHeader>() {
-        puts(st, b"[AK v9.0 ERROR] Truncated AKB9-IR header\r\n");
-        return 7;
-    }
-    let ir_bytes = unsafe { core::slice::from_raw_parts(ir_ptr, ir_len) };
-    if ir_bytes[0..4] == ELF_MAGIC {
-        puts(st, b"[AK v9.0 ERROR] Pre-compiled ELF rejected in AKB9-IR slot\r\n");
-        return 8;
-    }
-    let ir_hdr: Akb9IrHeader = unsafe { read_unaligned(ir_ptr.cast::<Akb9IrHeader>()) };
-    let ir_stream = &ir_bytes[64..];
-    if !ir_hdr.verify(ir_len, ir_stream) {
-        puts(st, b"[AK v9.0 ERROR] AKB9-IR header/CRC32 verification failed\r\n");
-        return 9;
-    }
-
-    // 6. Boot Watchdog + A/B profile verification (`/system/hardware.profile` + `.lkg`).
     const PROFILE_PATH: [u16; 25] = [
         b'\\' as u16, b's' as u16, b'y' as u16, b's' as u16, b't' as u16, b'e' as u16, b'm' as u16,
         b'\\' as u16, b'h' as u16, b'a' as u16, b'r' as u16, b'd' as u16, b'w' as u16, b'a' as u16,
@@ -8628,34 +8619,76 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
     let last_probed_slot = wd.last_probed_slot;
     unsafe { *WATCHDOG_STATE.0.get() = wd };
 
+    // 5. [SCAN-2] Zero-Knowledge ACPI/MADT/AML & DTB parse (in-place, zero stack temp).
+    puts(st, b"[SCAN-2] ACPI/MADT/AML & DTB parse\r\n");
+    scan::init_profile_in_place(&mut ctx.handoff, isa, &mut ctx.profile);
+    scan::scan_acpi_and_dtb(&mut ctx.handoff, &mut ctx.profile);
+
+    // 6. [SCAN-3] PCIe ECAM & Direct Bus probe -> sealed AHWP9 profile.
+    puts(st, b"[SCAN-3] PCIe ECAM & Direct Bus probe\r\n");
+    scan::scan_pcie_and_direct(&mut ctx.handoff, &mut ctx.profile);
+
+    // Verify cached A/B profile using static BSS scratch (zero 14 KiB stack copy).
     let mut profile_hit = false;
     if boot_attempts == 0 {
         if let Some((pptr, plen)) = read_uefi_file(bs, root, PROFILE_PATH.as_ptr()) {
-            if plen >= core::mem::size_of::<SavedHardwareProfile>() {
-                let disk_prof: SavedHardwareProfile = unsafe { read_unaligned(pptr.cast::<SavedHardwareProfile>()) };
-                if disk_prof.verify() && disk_prof.crc32 == ctx.profile.crc32 {
-                    profile_hit = true;
-                }
+            if scan::verify_saved_profile_bytes(pptr, plen, ctx.profile.crc32) {
+                profile_hit = true;
             }
             unsafe { let _ = ((*bs).free_pool)(pptr); }
         }
     } else if boot_attempts >= 2 {
         if let Some((lptr, llen)) = read_uefi_file(bs, root, PROFILE_LKG_PATH.as_ptr()) {
-            if llen >= core::mem::size_of::<SavedHardwareProfile>() {
-                let lkg_prof: SavedHardwareProfile = unsafe { read_unaligned(lptr.cast::<SavedHardwareProfile>()) };
-                if lkg_prof.verify() && lkg_prof.crc32 == ctx.profile.crc32 {
-                    profile_hit = true;
-                }
+            if scan::verify_saved_profile_bytes(lptr, llen, ctx.profile.crc32) {
+                profile_hit = true;
             }
             unsafe { let _ = ((*bs).free_pool)(lptr); }
         }
     }
 
-    // Populate HAL LiveDeviceRegistry ("LDR2" v2) with HMAC-SHA256 & 3-stage recovery policy.
-    let live_reg = unsafe { &mut *LIVE_REGISTRY.0.get() };
+    // 7. [SCAN-4] Allocate & seal LiveDeviceRegistry ("LDR2" v2), then load/verify AKB9-IR.
+    puts(st, b"[SCAN-4] Registry Seal & Hand-off to AKB9-IR\r\n");
+    let reg_size = core::mem::size_of::<LiveDeviceRegistry>();
+    let reg_pages = (reg_size + 4095) / 4096;
+    let mut reg_phys: u64 = 0;
+    let reg_ptr: *mut LiveDeviceRegistry = if unsafe {
+        ((*bs).allocate_pages)(EFI_ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, reg_pages, &mut reg_phys)
+    } == EFI_SUCCESS && reg_phys != 0
+    {
+        record_critical_range(reg_phys, (reg_pages * 4096) as u64);
+        unsafe { write_bytes(reg_phys as *mut u8, 0, reg_pages * 4096) };
+        reg_phys as *mut LiveDeviceRegistry
+    } else {
+        let bss_ptr = unsafe { (*LIVE_REGISTRY_BSS.0.get()).0.as_mut_ptr() };
+        unsafe { write_bytes(bss_ptr, 0, reg_size) };
+        bss_ptr.cast::<LiveDeviceRegistry>()
+    };
+    LIVE_REGISTRY_PTR.store(reg_ptr, Ordering::Release);
+
+    let live_reg = unsafe { &mut *reg_ptr };
     scan::populate_live_registry(live_reg, &ctx.handoff, &ctx.profile, boot_attempts, last_probed_slot);
     if !scan::verify_live_registry_hmac(live_reg) {
         puts(st, b"[AK v9.0 ERROR] LiveDeviceRegistry HMAC verification failed\r\n");
+        return 9;
+    }
+
+    let Some((ir_ptr, ir_len)) = read_uefi_file(bs, root, KERNEL_PATH.as_ptr()) else {
+        puts(st, b"[AK v9.0 ERROR] Missing \\system\\abanto-kernel.akb\r\n");
+        return 6;
+    };
+    if ir_len < core::mem::size_of::<Akb9IrHeader>() || ir_len < 64 {
+        puts(st, b"[AK v9.0 ERROR] Truncated AKB9-IR header\r\n");
+        return 7;
+    }
+    let ir_bytes = unsafe { core::slice::from_raw_parts(ir_ptr, ir_len) };
+    if ir_bytes[0..4] == ELF_MAGIC {
+        puts(st, b"[AK v9.0 ERROR] Pre-compiled ELF rejected in AKB9-IR slot\r\n");
+        return 8;
+    }
+    let ir_hdr: Akb9IrHeader = unsafe { read_unaligned(ir_ptr.cast::<Akb9IrHeader>()) };
+    let ir_stream = &ir_bytes[64..];
+    if !ir_hdr.verify(ir_len, ir_stream) {
+        puts(st, b"[AK v9.0 ERROR] AKB9-IR header/CRC32 verification failed\r\n");
         return 9;
     }
 
@@ -8947,10 +8980,34 @@ use abanto_abi::{
     DeviceResource, DiscoveryBusSource, HardwareNode, IsaKind, LiveDeviceRegistry, MmioBar,
     PciSegmentDesc, ResFlags, SavedHardwareProfile, UniversalDevice, UniversalDeviceSlot,
     LIVE_REGISTRY_MAGIC, LIVE_REGISTRY_VERSION, MAX_ACPI_TABLES, MAX_HARDWARE_NODES,
-    MAX_LIVE_SLOTS, MAX_MMIO_BARS, MAX_PCIE_SEGMENTS, MAX_UNIVERSAL_DEVICES,
+    MAX_LIVE_SLOTS, MAX_MMIO_BARS, MAX_PCIE_SEGMENTS, MAX_UNIVERSAL_DEVICES, AHWP9_MAGIC,
 };
-use core::ptr::{read_unaligned, read_volatile, write_volatile};
+use core::cell::UnsafeCell;
+use core::ptr::{copy_nonoverlapping, read_unaligned, read_volatile, write_bytes, write_volatile};
 use core::sync::atomic::Ordering;
+
+struct ScanCell<T>(UnsafeCell<T>);
+// SAFETY: Single-core bootstrap loader executes scan sequentially before SMP handoff.
+unsafe impl<T> Sync for ScanCell<T> {}
+
+#[repr(C, align(8))]
+struct DtbWorkArea {
+    scopes: [DtbNodeScope; 16],
+    aliases: [DtbAlias; 8],
+    serials: [DtbSerialCand; 8],
+}
+
+static DTB_WORK: ScanCell<DtbWorkArea> = ScanCell(UnsafeCell::new(DtbWorkArea {
+    scopes: [DtbNodeScope::empty(); 16],
+    aliases: [DtbAlias::empty(); 8],
+    serials: [DtbSerialCand::empty(); 8],
+}));
+
+#[repr(C, align(8))]
+struct ScratchProfileBss([u8; core::mem::size_of::<SavedHardwareProfile>()]);
+
+static SCRATCH_PROF_BSS: ScanCell<ScratchProfileBss> =
+    ScanCell(UnsafeCell::new(ScratchProfileBss([0u8; core::mem::size_of::<SavedHardwareProfile>()])));
 
 #[repr(C, packed)]
 struct RsdpV1 {
@@ -9289,11 +9346,15 @@ fn classify_acpi_hid(hid: &[u8]) -> DeviceClass {
 /// and nearby CRS resource templates (`Memory32Fixed` 0x86, `IOPort` 0x47,
 /// `I2cSerialBusV2`/`GenericSerialBus` 0x8E, and `Interrupt`/`IRQ` 0x89/0x22/0x23).
 fn scan_aml_for_hid_devices(aml_ptr: *const u8, aml_len: usize, handoff: &mut BootHandoff) {
+    let aml_len = aml_len.min(512 * 1024);
     if aml_ptr.is_null() || aml_len < 40 {
         return;
     }
     let mut i = 36usize; // skip AcpiSdtHeader
-    while i + 10 <= aml_len {
+    let mut outer_steps = 0usize;
+    while i + 10 <= aml_len && outer_steps < 524_288 {
+        outer_steps += 1;
+        let prev_i = i;
         if (handoff.device_count as usize) >= MAX_UNIVERSAL_DEVICES {
             break;
         }
@@ -9309,7 +9370,7 @@ fn scan_aml_for_hid_devices(aml_ptr: *const u8, aml_len: usize, handoff: &mut Bo
             && b3 == 0x49
             && b4 == 0x44;
         if !is_hid {
-            i += 1;
+            i = prev_i.saturating_add(1);
             continue;
         }
 
@@ -9341,9 +9402,12 @@ fn scan_aml_for_hid_devices(aml_ptr: *const u8, aml_len: usize, handoff: &mut Bo
             let mut irq_line = 0u32;
             let mut i2c_slave_addr = 0u16;
             let mut is_hid_i2c = false;
-            let win_end = (i + 320).min(aml_len);
-            let mut j = i + 8;
-            while j + 3 <= win_end {
+            let win_end = i.saturating_add(320).min(aml_len);
+            let mut j = i.saturating_add(8);
+            let mut inner_steps = 0usize;
+            while j + 3 <= win_end && inner_steps < 320 {
+                inner_steps += 1;
+                let prev_j = j;
                 let tag = unsafe { *aml_ptr.add(j) };
                 if tag == 0x86 && j + 12 <= win_end && (bcnt as usize) < MAX_MMIO_BARS {
                     // Large Memory32Fixed descriptor
@@ -9431,7 +9495,7 @@ fn scan_aml_for_hid_devices(aml_ptr: *const u8, aml_len: usize, handoff: &mut Bo
                     j += if tag == 0x23 { 4 } else { 3 };
                     continue;
                 }
-                j += 1;
+                j = if j > prev_j { j } else { prev_j.saturating_add(1) };
             }
 
             // Zero-filter rule: insert both known and unknown ACPI devices
@@ -9453,7 +9517,7 @@ fn scan_aml_for_hid_devices(aml_ptr: *const u8, aml_len: usize, handoff: &mut Bo
                 udev.bars = bars;
             }
         }
-        i += 6;
+        i = prev_i.saturating_add(6);
     }
 }
 
@@ -9533,17 +9597,22 @@ fn parse_acpi_tables(rsdp_phys: u64, handoff: &mut BootHandoff, prof: &mut Saved
     let hdr_size = core::mem::size_of::<AcpiSdtHeader>();
     let root_hdr: AcpiSdtHeader = unsafe { read_unaligned((root_phys as *const u8).cast::<AcpiSdtHeader>()) };
     let root_len = root_hdr.length as usize;
-    if root_len < hdr_size || !acpi_checksum_ok(root_phys as *const u8, root_len) {
+    if root_len < hdr_size || root_len > 64 * 1024 || !acpi_checksum_ok(root_phys as *const u8, root_len) {
         return;
     }
     record_acpi_table(handoff, root_phys, &root_hdr, true);
 
     let entry_size = if use_xsdt { 8usize } else { 4usize };
-    let count = (root_len - hdr_size) / entry_size;
+    let count = ((root_len - hdr_size) / entry_size).min(256);
 
     let mut i = 0usize;
     while i < count {
-        let ent_addr = root_phys + (hdr_size + i * entry_size) as u64;
+        let Some(ent_off) = hdr_size.checked_add(i.saturating_mul(entry_size)) else {
+            break;
+        };
+        let Some(ent_addr) = root_phys.checked_add(ent_off as u64) else {
+            break;
+        };
         let tbl_phys = if use_xsdt {
             unsafe { read_unaligned(ent_addr as *const u64) }
         } else {
@@ -9556,8 +9625,8 @@ fn parse_acpi_tables(rsdp_phys: u64, handoff: &mut BootHandoff, prof: &mut Saved
         let tbl_ptr = tbl_phys as *const u8;
         let th: AcpiSdtHeader = unsafe { read_unaligned(tbl_ptr.cast::<AcpiSdtHeader>()) };
         let tlen = th.length as usize;
-        let csum_ok = tlen >= hdr_size && acpi_checksum_ok(tbl_ptr, tlen);
-        if tlen >= hdr_size {
+        let csum_ok = tlen >= hdr_size && tlen <= 512 * 1024 && acpi_checksum_ok(tbl_ptr, tlen);
+        if tlen >= hdr_size && tlen <= 512 * 1024 {
             record_acpi_table(handoff, tbl_phys, &th, csum_ok);
         }
         if !csum_ok {
@@ -9626,8 +9695,8 @@ fn parse_acpi_tables(rsdp_phys: u64, handoff: &mut BootHandoff, prof: &mut Saved
                 let dptr = dsdt_phys as *const u8;
                 let dh: AcpiSdtHeader = unsafe { read_unaligned(dptr.cast::<AcpiSdtHeader>()) };
                 let dlen = dh.length as usize;
-                let d_ok = dlen >= hdr_size && acpi_checksum_ok(dptr, dlen);
-                if dlen >= hdr_size {
+                let d_ok = dlen >= hdr_size && dlen <= 512 * 1024 && acpi_checksum_ok(dptr, dlen);
+                if dlen >= hdr_size && dlen <= 512 * 1024 {
                     record_acpi_table(handoff, dsdt_phys, &dh, d_ok);
                     if d_ok {
                         scan_aml_for_hid_devices(dptr, dlen, handoff);
@@ -9859,21 +9928,26 @@ fn parse_dtb_full(dtb_phys: u64, handoff: &mut BootHandoff, prof: &mut SavedHard
     let struct_end = off_struct.saturating_add(size_struct).min(totalsize);
     let strings_end = off_strings.saturating_add(size_strings).min(totalsize);
 
-    let mut scopes = [DtbNodeScope::empty(); 16];
+    // SAFETY: Single-core UEFI bootstrap loader executes parse_dtb_full sequentially.
+    let work = unsafe { &mut *DTB_WORK.0.get() };
+    unsafe { write_bytes((work as *mut DtbWorkArea).cast::<u8>(), 0, core::mem::size_of::<DtbWorkArea>()) };
+    let scopes = &mut work.scopes;
+    let aliases = &mut work.aliases;
+    let serials = &mut work.serials;
     let mut depth: usize = 0;
     let mut path_buf = [0u8; 128];
     let mut path_used: usize = 0;
 
-    let mut aliases = [DtbAlias::empty(); 8];
     let mut alias_cnt: usize = 0;
-    let mut serials = [DtbSerialCand::empty(); 8];
     let mut serial_cnt: usize = 0;
     let mut chosen_stdout = [0u8; 64];
     let mut chosen_stdout_len: usize = 0;
     let mut cpu_cnt: u16 = 0;
 
     let mut cur = off_struct;
-    while cur + 4 <= struct_end {
+    let mut tok_steps = 0usize;
+    while cur + 4 <= struct_end && tok_steps < 131_072 {
+        tok_steps += 1;
         let tok = u32::from_be(unsafe { read_unaligned(base_ptr.add(cur).cast::<u32>()) });
         cur += 4;
         match tok {
@@ -9919,7 +9993,8 @@ fn parse_dtb_full(dtb_phys: u64, handoff: &mut BootHandoff, prof: &mut SavedHard
                 }
 
                 if depth < scopes.len() {
-                    let mut sc = DtbNodeScope::empty();
+                    let sc = &mut scopes[depth];
+                    unsafe { write_bytes((sc as *mut DtbNodeScope).cast::<u8>(), 0, core::mem::size_of::<DtbNodeScope>()) };
                     sc.path_start = prev_path_used;
                     sc.path_len = path_used;
                     sc.name_len = copy_trunc(&mut sc.name, name_slice);
@@ -9927,6 +10002,7 @@ fn parse_dtb_full(dtb_phys: u64, handoff: &mut BootHandoff, prof: &mut SavedHard
                     sc.size_cells = parent_size;
                     sc.child_addr_cells = 2;
                     sc.child_size_cells = 1;
+                    sc.bus_end = 255;
                     sc.is_cpu = name_slice == b"cpus" || name_slice.starts_with(b"cpu@");
                     sc.is_memory = name_slice == b"memory" || name_slice.starts_with(b"memory@");
                     sc.is_reserved_mem = parent_resmem || name_slice == b"reserved-memory";
@@ -9938,7 +10014,6 @@ fn parse_dtb_full(dtb_phys: u64, handoff: &mut BootHandoff, prof: &mut SavedHard
                             &scopes[depth - 1].compat[..scopes[depth - 1].compat_len],
                             &[b"i2c"],
                         );
-                    scopes[depth] = sc;
                     depth += 1;
                 }
             }
@@ -10032,12 +10107,31 @@ fn parse_dtb_full(dtb_phys: u64, handoff: &mut BootHandoff, prof: &mut SavedHard
                 let plen = u32::from_be(unsafe { read_unaligned(base_ptr.add(cur).cast::<u32>()) }) as usize;
                 let name_off = u32::from_be(unsafe { read_unaligned(base_ptr.add(cur + 4).cast::<u32>()) }) as usize;
                 cur += 8;
-                if cur + plen > struct_end {
+                let Some(val_end) = cur.checked_add(plen) else {
+                    break;
+                };
+                if val_end > struct_end {
                     break;
                 }
+                let Some(str_off) = off_strings.checked_add(name_off) else {
+                    break;
+                };
+                if str_off >= strings_end {
+                    let Some(aligned) = plen.checked_add(3).map(|v| v & !3) else {
+                        break;
+                    };
+                    let Some(next_cur) = cur.checked_add(aligned) else {
+                        break;
+                    };
+                    if next_cur <= cur && plen > 0 {
+                        break;
+                    }
+                    cur = next_cur;
+                    continue;
+                }
                 let val_ptr = unsafe { base_ptr.add(cur) };
-                let str_ptr = unsafe { base_ptr.add(off_strings + name_off) };
-                let str_avail = strings_end.saturating_sub(off_strings + name_off);
+                let str_ptr = unsafe { base_ptr.add(str_off) };
+                let str_avail = strings_end - str_off;
 
                 if depth > 0 {
                     let top = &mut scopes[depth - 1];
@@ -10138,7 +10232,16 @@ fn parse_dtb_full(dtb_phys: u64, handoff: &mut BootHandoff, prof: &mut SavedHard
                         alias_cnt += 1;
                     }
                 }
-                cur += (plen + 3) & !3;
+                let Some(aligned) = plen.checked_add(3).map(|v| v & !3) else {
+                    break;
+                };
+                let Some(next_cur) = cur.checked_add(aligned) else {
+                    break;
+                };
+                if plen > 0 && next_cur <= cur {
+                    break;
+                }
+                cur = next_cur;
             }
             FDT_NOP => {}
             FDT_END => break,
@@ -10348,11 +10451,14 @@ fn scan_pcie_segment(
                     return;
                 }
                 let bus_off = (bus.saturating_sub(seg.start_bus)) as u64;
-                let cfg = seg
+                let Some(cfg) = seg
                     .ecam_base
-                    .wrapping_add(bus_off << 20)
-                    .wrapping_add((dev as u64) << 15)
-                    .wrapping_add((func as u64) << 12);
+                    .checked_add(bus_off << 20)
+                    .and_then(|v| v.checked_add((dev as u64) << 15))
+                    .and_then(|v| v.checked_add((func as u64) << 12))
+                else {
+                    return;
+                };
                 // SAFETY: Reading PCIe ECAM configuration register 0 under identity map.
                 let vid_did = unsafe { mmio_read_u32(cfg) };
                 let vendor_id = (vid_did & 0xFFFF) as u16;
@@ -10409,8 +10515,11 @@ fn scan_pcie_segment(
                         };
                         if phys != 0 {
                             let is_active_gop = !is_io && class_code == 0x03 && fb_phys != 0 && phys == fb_phys;
+                            let is_bridge = (hdr_type & 0x7F) != 0;
                             let bar_sz = if is_active_gop {
                                 fb_size.max(0x10000)
+                            } else if is_bridge {
+                                0x1000
                             } else {
                                 // SAFETY: Safely probes 32/64-bit MMIO or I/O BAR size with restore.
                                 unsafe { probe_pci_bar_size(cfg, bar_off, bar_lo, is_io, is_64, true) }
@@ -10546,10 +10655,18 @@ pub fn normalize_and_merge_regions(handoff: &mut BootHandoff) {
     handoff.region_count = out;
 }
 
-/// Runs Zero-Filter ACPI/DTB/Multi-Segment PCIe scan and seals an `AHWP9` profile
-/// while retaining all up-to-256 known + unknown/custom devices in `handoff.devices`.
-pub fn perform_full_scan(handoff: &mut BootHandoff, isa: IsaKind) -> SavedHardwareProfile {
-    let mut prof = SavedHardwareProfile::empty();
+/// Initializes `SavedHardwareProfile` in-place (zero 14 KB stack temporary).
+pub fn init_profile_in_place(handoff: &mut BootHandoff, isa: IsaKind, prof: &mut SavedHardwareProfile) {
+    // SAFETY: All-zero representation is valid for `SavedHardwareProfile` fields before header init.
+    unsafe {
+        write_bytes(
+            (prof as *mut SavedHardwareProfile).cast::<u8>(),
+            0,
+            core::mem::size_of::<SavedHardwareProfile>(),
+        );
+    }
+    prof.magic = AHWP9_MAGIC;
+    prof.version = 9;
     prof.isa = isa;
     prof.smp_cpu_count = 1;
     prof.generation = 1;
@@ -10558,24 +10675,30 @@ pub fn perform_full_scan(handoff: &mut BootHandoff, isa: IsaKind) -> SavedHardwa
     normalize_and_merge_regions(handoff);
     handoff.acpi_table_count = 0;
     handoff.device_count = 0;
+}
 
+/// Stage `[SCAN-2]`: Parses ACPI tables (XSDT/RSDT/MCFG/MADT/HPET/SPCR/DSDT/SSDT AML) and DTB.
+pub fn scan_acpi_and_dtb(handoff: &mut BootHandoff, prof: &mut SavedHardwareProfile) {
     if handoff.rsdp_phys != 0 {
-        parse_acpi_tables(handoff.rsdp_phys, handoff, &mut prof);
+        parse_acpi_tables(handoff.rsdp_phys, handoff, prof);
     }
     if handoff.dtb_phys != 0 {
-        parse_dtb_full(handoff.dtb_phys, handoff, &mut prof);
+        parse_dtb_full(handoff.dtb_phys, handoff, prof);
     }
+}
 
+/// Stage `[SCAN-3]`: Scans PCIe ECAM segments, adds GOP fallback if empty, probes direct PS/2, and seals `AHWP9`.
+pub fn scan_pcie_and_direct(handoff: &mut BootHandoff, prof: &mut SavedHardwareProfile) {
     let mut s = 0usize;
     while s < prof.segment_count as usize && s < MAX_PCIE_SEGMENTS {
         let seg = prof.segments[s];
-        scan_pcie_segment(seg, handoff.fb.phys_addr, handoff.fb.size_bytes, handoff, &mut prof);
+        scan_pcie_segment(seg, handoff.fb.phys_addr, handoff.fb.size_bytes, handoff, prof);
         s += 1;
     }
 
     let fb = handoff.fb;
     if prof.node_count == 0 && fb.phys_addr != 0 {
-        let mut node = HardwareNode::empty();
+        let node = &mut prof.nodes[0];
         node.logical_class = DeviceClass::DisplayGpu;
         node.present = 1;
         node.bar_count = 1;
@@ -10587,7 +10710,6 @@ pub fn perform_full_scan(handoff: &mut BootHandoff, isa: IsaKind) -> SavedHardwa
             active: 1,
             _pad: 0,
         };
-        prof.nodes[0] = node;
         prof.node_count = 1;
 
         if let Some(udev) = alloc_universal_device(handoff) {
@@ -10610,9 +10732,22 @@ pub fn perform_full_scan(handoff: &mut BootHandoff, isa: IsaKind) -> SavedHardwa
 
     // Direct boot-time PS/2 i8042 probe (x86_64) so legacy keyboard/mouse work even without ACPI _HID.
     probe_direct_ps2_i8042(handoff);
-
     prof.seal();
-    prof
+}
+
+/// Validates a disk-loaded `SavedHardwareProfile` using static BSS scratch (zero 14 KB stack copy).
+pub fn verify_saved_profile_bytes(ptr: *const u8, len: usize, expected_crc: u32) -> bool {
+    let need = core::mem::size_of::<SavedHardwareProfile>();
+    if ptr.is_null() || len < need {
+        return false;
+    }
+    // SAFETY: Single-core UEFI bootstrapper; `SCRATCH_PROF_BSS` is 8-byte aligned and sized for `SavedHardwareProfile`.
+    unsafe {
+        let scratch = (*SCRATCH_PROF_BSS.0.get()).0.as_mut_ptr();
+        copy_nonoverlapping(ptr, scratch, need);
+        let prof = &*scratch.cast::<SavedHardwareProfile>();
+        prof.verify() && prof.crc32 == expected_crc
+    }
 }
 
 /// Safely probes the x86_64 i8042 PS/2 controller ports (`0x64` status / `0x60` data).
@@ -10774,6 +10909,16 @@ pub fn populate_live_registry(
     boot_attempts: u32,
     last_probed_slot: u32,
 ) {
+    let prev_gen = reg.generation_seq.load(Ordering::Acquire);
+    // Zero entire 66 KiB registry in-place (never construct `LiveDeviceRegistry` or `UniversalDeviceSlot` by value on stack).
+    unsafe {
+        write_bytes(
+            (reg as *mut LiveDeviceRegistry).cast::<u8>(),
+            0,
+            core::mem::size_of::<LiveDeviceRegistry>(),
+        );
+    }
+
     reg.magic = LIVE_REGISTRY_MAGIC;
     reg.version = LIVE_REGISTRY_VERSION;
     reg.boot_attempts = boot_attempts;
@@ -10797,19 +10942,14 @@ pub fn populate_live_registry(
     };
 
     let dev_cnt = (handoff.device_count as usize).min(MAX_LIVE_SLOTS).min(MAX_UNIVERSAL_DEVICES);
-    let gen_seq = reg.generation_seq.load(Ordering::Acquire).wrapping_add(1).max(1);
+    let gen_seq = prev_gen.wrapping_add(1).max(1);
     reg.generation_seq.store(gen_seq, Ordering::Release);
 
     let mut active = 0u32;
     let mut i = 0usize;
-    while i < MAX_LIVE_SLOTS {
-        if i >= dev_cnt {
-            reg.slots[i] = UniversalDeviceSlot::empty();
-            i += 1;
-            continue;
-        }
+    while i < dev_cnt {
         let ud = &handoff.devices[i];
-        let mut slot = UniversalDeviceSlot::empty();
+        let slot = &mut reg.slots[i];
         slot.bus_source = match ud.bus_type {
             BusType::Unknown => DiscoveryBusSource::Unknown,
             BusType::PCIe => DiscoveryBusSource::Pcie,
@@ -10883,7 +11023,6 @@ pub fn populate_live_registry(
                 | (slot.nonce as u64);
             active = active.saturating_add(1);
         }
-        reg.slots[i] = slot;
         i += 1;
     }
 
@@ -10917,520 +11056,6 @@ pub fn emit_dynamic_serial(addr_space: u8, base: u64, msg: &[u8]) {
         }
     }
 }
-"""
-)
-
-reg("crates/abanto-loader/src/synth.rs", r"""//! Pure `#![no_std]`, zero-heap **Multi-ISA Native Machine Code Synthesizer** for `AKB9-IR`.
-//! Translates architecture-neutral `AKB9-IR` bytecode directly into executable native
-//! machine code inside `EfiLoaderCode` pages tailored to the active CPU ISA and scanned
-//! `AHWP9` hardware profile.
-
-use abanto_abi::{
-    Akb9IrHeader, Akb9IrInst, Akb9IrOp, BootHandoff, IsaKind, SavedHardwareProfile,
-};
-use core::ptr::read_unaligned;
-
-#[cfg(target_arch = "x86_64")]
-pub type SynthOpFn = extern "efiapi" fn(*mut SynthRuntimeCtx, u64) -> i32;
-#[cfg(not(target_arch = "x86_64"))]
-pub type SynthOpFn = extern "C" fn(*mut SynthRuntimeCtx, u64) -> i32;
-
-#[cfg(target_arch = "x86_64")]
-pub type SynthEntryFn = extern "efiapi" fn(*mut SynthRuntimeCtx) -> !;
-#[cfg(not(target_arch = "x86_64"))]
-pub type SynthEntryFn = extern "C" fn(*mut SynthRuntimeCtx) -> !;
-
-/// Host runtime operations bound into freshly synthesized native machine code.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct SynthOps {
-    pub scan_check: SynthOpFn,
-    pub init_mmu: SynthOpFn,
-    pub init_intc_timer: SynthOpFn,
-    pub init_smp_sched: SynthOpFn,
-    pub mint_caps: SynthOpFn,
-    pub bind_drivers: SynthOpFn,
-    pub hotplug_daemon: SynthOpFn,
-    pub emit_serial: SynthOpFn,
-    pub handoff_os: SynthOpFn,
-    pub handoff_gui: SynthOpFn,
-    pub enter_idle_tick: SynthOpFn,
-}
-
-/// Live execution context passed in the first register to synthesized native code.
-#[repr(C)]
-pub struct SynthRuntimeCtx {
-    pub handoff: BootHandoff,
-    pub profile: SavedHardwareProfile,
-    pub os_entry_addr: u64,
-    pub drv_entry_addr: u64,
-    pub gui_entry_addr: u64,
-    pub gui_fb_cap_slot: u32,
-    pub minted_caps: u32,
-    pub bound_drivers: u32,
-    pub mmu_mapped_pages: u32,
-    pub irq_vectors_configured: u32,
-    pub active_tasks: u32,
-    pub afs24_generation: u32,
-    pub hotplug_events: u32,
-    pub os_handoff_ok: u8,
-    pub mmu_ready: u8,
-    pub intc_timer_ready: u8,
-    pub hotplug_ready: u8,
-    pub cache_status: u8,
-    pub _pad0: [u8; 3],
-    pub ir_inst_count: u32,
-    pub ir_crc32: u32,
-    pub synthesized_bytes: u32,
-    pub steps_executed: u32,
-    pub gui_rc: i32,
-    pub gui_frame_seq: u32,
-}
-
-struct CodeBuf {
-    ptr: *mut u8,
-    cap: usize,
-    len: usize,
-}
-
-impl CodeBuf {
-    #[inline]
-    fn new(ptr: *mut u8, cap: usize) -> Self {
-        Self { ptr, cap, len: 0 }
-    }
-
-    #[inline]
-    fn push_u8(&mut self, b: u8) -> bool {
-        if self.len >= self.cap {
-            return false;
-        }
-        // SAFETY: Caller supplies writable `EfiLoaderCode` buffer of size `cap`.
-        unsafe { *self.ptr.add(self.len) = b };
-        self.len += 1;
-        true
-    }
-
-    #[inline]
-    fn push_bytes(&mut self, bytes: &[u8]) -> bool {
-        let mut i = 0usize;
-        while i < bytes.len() {
-            if !self.push_u8(bytes[i]) {
-                return false;
-            }
-            i += 1;
-        }
-        true
-    }
-
-    #[inline]
-    fn push_u32(&mut self, v: u32) -> bool {
-        self.push_bytes(&v.to_le_bytes())
-    }
-
-    #[inline]
-    fn push_u64(&mut self, v: u64) -> bool {
-        self.push_bytes(&v.to_le_bytes())
-    }
-}
-
-fn resolve_op_addr(opcode: u16, ops: &SynthOps) -> Option<u64> {
-    let addr = match opcode {
-        Akb9IrOp::SCAN_CHECK => ops.scan_check as usize as u64,
-        Akb9IrOp::INIT_MMU => ops.init_mmu as usize as u64,
-        Akb9IrOp::INIT_INTC_TIMER => ops.init_intc_timer as usize as u64,
-        Akb9IrOp::INIT_SMP_SCHED => ops.init_smp_sched as usize as u64,
-        Akb9IrOp::MINT_CAPS => ops.mint_caps as usize as u64,
-        Akb9IrOp::BIND_DRIVERS => ops.bind_drivers as usize as u64,
-        Akb9IrOp::HOTPLUG_DAEMON => ops.hotplug_daemon as usize as u64,
-        Akb9IrOp::EMIT_SERIAL => ops.emit_serial as usize as u64,
-        Akb9IrOp::HANDOFF_OS => ops.handoff_os as usize as u64,
-        Akb9IrOp::HANDOFF_GUI => ops.handoff_gui as usize as u64,
-        Akb9IrOp::ENTER_IDLE_LOOP => ops.enter_idle_tick as usize as u64,
-        _ => return None,
-    };
-    Some(addr)
-}
-
-fn read_inst(stream: &[u8], idx: usize) -> Akb9IrInst {
-    // SAFETY: Caller verified `stream.len() == count * 16`.
-    unsafe { read_unaligned(stream.as_ptr().add(idx * 16).cast::<Akb9IrInst>()) }
-}
-
-/// Real x86_64 native machine code emitter (Microsoft x64 EFI ABI: `rcx`, `rdx`,
-/// 16-byte stack alignment with 40-byte shadow/frame area, callee-saved `r12`).
-pub fn emit_x86_64(
-    out_ptr: *mut u8,
-    out_cap: usize,
-    header: &Akb9IrHeader,
-    stream: &[u8],
-    ops: &SynthOps,
-) -> Option<usize> {
-    let mut cb = CodeBuf::new(out_ptr, out_cap);
-
-    // push rbp; mov rbp, rsp; push r12; sub rsp, 40; mov r12, rcx
-    if !cb.push_bytes(&[0x55, 0x48, 0x89, 0xE5, 0x41, 0x54, 0x48, 0x83, 0xEC, 0x28, 0x49, 0x89, 0xCC]) {
-        return None;
-    }
-
-    let count = header.ir_inst_count as usize;
-    let mut i = 0usize;
-    while i < count {
-        let inst = read_inst(stream, i);
-        match inst.opcode {
-            Akb9IrOp::NOP => {
-                if !cb.push_u8(0x90) {
-                    return None;
-                }
-            }
-            Akb9IrOp::ENTER_IDLE_LOOP => {
-                let fn_addr = resolve_op_addr(Akb9IrOp::ENTER_IDLE_LOOP, ops)?;
-                let loop_start = cb.len;
-                // mov rcx, r12; mov rdx, imm64; mov rax, fn_addr; call rax; pause; jmp loop_start
-                if !cb.push_bytes(&[0x4C, 0x89, 0xE1]) {
-                    return None;
-                }
-                if !cb.push_bytes(&[0x48, 0xBA]) || !cb.push_u64(inst.imm64) {
-                    return None;
-                }
-                if !cb.push_bytes(&[0x48, 0xB8]) || !cb.push_u64(fn_addr) {
-                    return None;
-                }
-                if !cb.push_bytes(&[0xFF, 0xD0, 0xF3, 0x90]) {
-                    return None;
-                }
-                let rel = (loop_start as i64 - (cb.len as i64 + 5)) as i32;
-                if !cb.push_u8(0xE9) || !cb.push_bytes(&rel.to_le_bytes()) {
-                    return None;
-                }
-            }
-            Akb9IrOp::RET => {
-                // add rsp, 40; pop r12; pop rbp; ret
-                if !cb.push_bytes(&[0x48, 0x83, 0xC4, 0x28, 0x41, 0x5C, 0x5D, 0xC3]) {
-                    return None;
-                }
-            }
-            _ => {
-                let fn_addr = resolve_op_addr(inst.opcode, ops)?;
-                // mov rcx, r12
-                if !cb.push_bytes(&[0x4C, 0x89, 0xE1]) {
-                    return None;
-                }
-                // mov rdx, imm64
-                if !cb.push_bytes(&[0x48, 0xBA]) || !cb.push_u64(inst.imm64) {
-                    return None;
-                }
-                // mov rax, fn_addr
-                if !cb.push_bytes(&[0x48, 0xB8]) || !cb.push_u64(fn_addr) {
-                    return None;
-                }
-                // call rax
-                if !cb.push_bytes(&[0xFF, 0xD0]) {
-                    return None;
-                }
-            }
-        }
-        i += 1;
-    }
-
-    if !cb.push_bytes(&[0xF4, 0xEB, 0xFD]) {
-        return None;
-    }
-    Some(cb.len)
-}
-
-#[inline]
-fn aarch64_emit_mov64(cb: &mut CodeBuf, rd: u32, val: u64) -> bool {
-    let hw0 = (val & 0xFFFF) as u32;
-    let hw1 = ((val >> 16) & 0xFFFF) as u32;
-    let hw2 = ((val >> 32) & 0xFFFF) as u32;
-    let hw3 = ((val >> 48) & 0xFFFF) as u32;
-    if !cb.push_u32(0xD280_0000 | (hw0 << 5) | (rd & 0x1F)) {
-        return false;
-    }
-    if hw1 != 0 && !cb.push_u32(0xF2A0_0000 | (hw1 << 5) | (rd & 0x1F)) {
-        return false;
-    }
-    if hw2 != 0 && !cb.push_u32(0xF2C0_0000 | (hw2 << 5) | (rd & 0x1F)) {
-        return false;
-    }
-    if hw3 != 0 && !cb.push_u32(0xF2E0_0000 | (hw3 << 5) | (rd & 0x1F)) {
-        return false;
-    }
-    true
-}
-
-/// Real AArch64 (ARMv8-A) native machine code emitter (AAPCS64: `x0`, `x1`, `x19`).
-pub fn emit_aarch64(
-    out_ptr: *mut u8,
-    out_cap: usize,
-    header: &Akb9IrHeader,
-    stream: &[u8],
-    ops: &SynthOps,
-) -> Option<usize> {
-    let mut cb = CodeBuf::new(out_ptr, out_cap);
-
-    for insn in [0xA9BE_7BFDu32, 0x9100_03FD, 0xF900_0BF3, 0xAA00_03F3] {
-        if !cb.push_u32(insn) {
-            return None;
-        }
-    }
-
-    let count = header.ir_inst_count as usize;
-    let mut i = 0usize;
-    while i < count {
-        let inst = read_inst(stream, i);
-        match inst.opcode {
-            Akb9IrOp::NOP => {
-                if !cb.push_u32(0xD503_201F) {
-                    return None;
-                }
-            }
-            Akb9IrOp::ENTER_IDLE_LOOP => {
-                let fn_addr = resolve_op_addr(Akb9IrOp::ENTER_IDLE_LOOP, ops)?;
-                let loop_start = cb.len;
-                if !cb.push_u32(0xAA13_03E0) {
-                    return None;
-                }
-                if !aarch64_emit_mov64(&mut cb, 1, inst.imm64) {
-                    return None;
-                }
-                if !aarch64_emit_mov64(&mut cb, 16, fn_addr) {
-                    return None;
-                }
-                // blr x16; yield; b loop_start
-                if !cb.push_u32(0xD63F_0200) || !cb.push_u32(0xD503_203F) {
-                    return None;
-                }
-                let delta_words = ((loop_start as isize) - (cb.len as isize)) / 4;
-                if !cb.push_u32(0x1400_0000 | ((delta_words as u32) & 0x03FF_FFFF)) {
-                    return None;
-                }
-            }
-            Akb9IrOp::RET => {
-                for insn in [0xF940_0BF3u32, 0xA8C2_7BFD, 0xD65F_03C0] {
-                    if !cb.push_u32(insn) {
-                        return None;
-                    }
-                }
-            }
-            _ => {
-                let fn_addr = resolve_op_addr(inst.opcode, ops)?;
-                if !cb.push_u32(0xAA13_03E0) {
-                    return None;
-                }
-                if !aarch64_emit_mov64(&mut cb, 1, inst.imm64) {
-                    return None;
-                }
-                if !aarch64_emit_mov64(&mut cb, 16, fn_addr) {
-                    return None;
-                }
-                if !cb.push_u32(0xD63F_0200) {
-                    return None;
-                }
-            }
-        }
-        i += 1;
-    }
-
-    if !cb.push_u32(0xD503_207F) || !cb.push_u32(0x17FF_FFFF) {
-        return None;
-    }
-    Some(cb.len)
-}
-
-#[inline]
-fn riscv64_emit_li64(cb: &mut CodeBuf, rd: u32, val: u64) -> bool {
-    let r = rd & 0x1F;
-    if !cb.push_u32(0x0000_0013 | (r << 7)) {
-        return false;
-    }
-    let mut started = false;
-    let mut shift = 56i32;
-    while shift >= 0 {
-        let byte = ((val >> (shift as u32)) & 0xFF) as u32;
-        if started {
-            if !cb.push_u32(0x0080_1013 | (r << 15) | (r << 7)) {
-                return false;
-            }
-        }
-        if byte != 0 {
-            if !cb.push_u32(0x0000_6013 | (byte << 20) | (r << 15) | (r << 7)) {
-                return false;
-            }
-            started = true;
-        }
-        shift -= 8;
-    }
-    true
-}
-
-/// Real RISC-V 64 (RV64I) native machine code emitter (LP64 ABI: `a0`, `a1`, `s1`, `t0`).
-pub fn emit_riscv64(
-    out_ptr: *mut u8,
-    out_cap: usize,
-    header: &Akb9IrHeader,
-    stream: &[u8],
-    ops: &SynthOps,
-) -> Option<usize> {
-    let mut cb = CodeBuf::new(out_ptr, out_cap);
-
-    for insn in [
-        0xFE01_0113u32,
-        0x0011_3C23,
-        0x0081_3823,
-        0x0091_3423,
-        0x0201_0413,
-        0x0005_0493,
-    ] {
-        if !cb.push_u32(insn) {
-            return None;
-        }
-    }
-
-    let count = header.ir_inst_count as usize;
-    let mut i = 0usize;
-    while i < count {
-        let inst = read_inst(stream, i);
-        match inst.opcode {
-            Akb9IrOp::NOP => {
-                if !cb.push_u32(0x0000_0013) {
-                    return None;
-                }
-            }
-            Akb9IrOp::ENTER_IDLE_LOOP => {
-                let fn_addr = resolve_op_addr(Akb9IrOp::ENTER_IDLE_LOOP, ops)?;
-                let loop_start = cb.len;
-                if !cb.push_u32(0x0004_8513) {
-                    return None;
-                }
-                if !riscv64_emit_li64(&mut cb, 11, inst.imm64) {
-                    return None;
-                }
-                if !riscv64_emit_li64(&mut cb, 5, fn_addr) {
-                    return None;
-                }
-                if !cb.push_u32(0x0002_80E7) || !cb.push_u32(0x0000_0013) {
-                    return None;
-                }
-                let imm = ((loop_start as isize) - (cb.len as isize)) as i32 as u32;
-                let j_imm = ((imm & 0x0010_0000) << 11)
-                    | ((imm & 0x0000_07FE) << 20)
-                    | ((imm & 0x0000_0800) << 9)
-                    | (imm & 0x000F_F000);
-                if !cb.push_u32(0x0000_006F | j_imm) {
-                    return None;
-                }
-            }
-            Akb9IrOp::RET => {
-                for insn in [0x0081_3483u32, 0x0101_3403, 0x0181_3083, 0x0201_0113, 0x0000_8067] {
-                    if !cb.push_u32(insn) {
-                        return None;
-                    }
-                }
-            }
-            _ => {
-                let fn_addr = resolve_op_addr(inst.opcode, ops)?;
-                if !cb.push_u32(0x0004_8513) {
-                    return None;
-                }
-                if !riscv64_emit_li64(&mut cb, 11, inst.imm64) {
-                    return None;
-                }
-                if !riscv64_emit_li64(&mut cb, 5, fn_addr) {
-                    return None;
-                }
-                if !cb.push_u32(0x0002_80E7) {
-                    return None;
-                }
-            }
-        }
-        i += 1;
-    }
-
-    if !cb.push_u32(0x1050_0073) || !cb.push_u32(0xFFDF_F06F) {
-        return None;
-    }
-    Some(cb.len)
-}
-
-/// Dispatches the active host architecture emitter and synchronizes instruction caches.
-pub fn synthesize_from_ir(
-    isa: IsaKind,
-    out_ptr: *mut u8,
-    out_cap: usize,
-    header: &Akb9IrHeader,
-    stream: &[u8],
-    ops: &SynthOps,
-) -> Option<usize> {
-    let written = match isa {
-        IsaKind::X86_64 => emit_x86_64(out_ptr, out_cap, header, stream, ops)?,
-        IsaKind::AArch64 => emit_aarch64(out_ptr, out_cap, header, stream, ops)?,
-        IsaKind::RiscV64 => emit_riscv64(out_ptr, out_cap, header, stream, ops)?,
-        IsaKind::Unknown => return None,
-    };
-
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: Serialize freshly emitted machine-code stores before transferring control.
-    unsafe {
-        core::arch::asm!("mfence", options(nostack, preserves_flags));
-    }
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: Ensure freshly emitted instructions are cleaned to PoU and visible to I-cache.
-    unsafe {
-        let ctr: u64;
-        core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags));
-        let dmin_shift = ((ctr >> 16) & 0xF) as u32;
-        let line_size = (4usize << dmin_shift).max(16);
-        let start = (out_ptr as usize) & !(line_size - 1);
-        let end = (out_ptr as usize).saturating_add(written);
-        let mut addr = start;
-        while addr < end {
-            core::arch::asm!("dc cvau, {}", in(reg) addr, options(nostack, preserves_flags));
-            addr = addr.saturating_add(line_size);
-        }
-        core::arch::asm!(
-            "dsb ish",
-            "ic iallu",
-            "dsb ish",
-            "isb",
-            options(nostack, preserves_flags),
-        );
-    }
-    #[cfg(target_arch = "riscv64")]
-    // SAFETY: Order data stores before synchronizing instruction fetch stream for emitted RV64I bytes.
-    unsafe {
-        core::arch::asm!("fence rw, rw", "fence.i", options(nostack, preserves_flags));
-    }
-
-    Some(written)
-}
-""")
-
-# ---------------------------------------------------------------------------
-# Independent Core 01: crates/abanto-kernel (abanto-kernel.akb)
-# ---------------------------------------------------------------------------
-
-reg(
-    "crates/abanto-kernel/Cargo.toml",
-    r"""[package]
-name = "abanto-kernel"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-
-[dependencies]
-abanto-abi = { path = "../abanto-abi" }
-
-[lib]
-name = "abanto_kernel"
-path = "src/lib.rs"
-crate-type = ["rlib"]
-
-[[bin]]
-name = "abanto-kernel"
-path = "src/main.rs"
-test = false
-bench = false
 """,
 )
 
