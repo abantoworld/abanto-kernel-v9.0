@@ -5448,7 +5448,8 @@ bench = false
 
 reg(
     'crates/abanto-loader/src/main.rs',
-    r"""#![no_std]
+    r"""
+#![no_std]
 #![no_main]
 #![deny(unsafe_op_in_unsafe_fn)]
 #![allow(private_interfaces)]
@@ -8815,9 +8816,8 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
     LIVE_REGISTRY_PTR.store(reg_ptr, Ordering::Release);
 
     puts(st, b"[S4.0a1] Registry valid, populating\r\n");
-    let live_reg = unsafe { &mut *reg_ptr };
     {
-        let mut msg = [0u8; 64];
+        let mut msg = [0u8; 96];
         let mut pos = 0usize;
         let append_str = |buf: &mut [u8], p: &mut usize, s: &[u8]| {
             let mut k = 0usize;
@@ -8846,21 +8846,44 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
                 *p += 1;
             }
         };
-        append_str(&mut msg, &mut pos, b"[S4.0a2] Populating cap=");
-        append_num(&mut msg, &mut pos, live_reg.capacity as usize);
+        let append_hex = |buf: &mut [u8], p: &mut usize, mut v: usize| {
+            let mut d = [0u8; 16];
+            let mut dl = 0usize;
+            if v == 0 {
+                d[0] = b'0';
+                dl = 1;
+            } else {
+                while v > 0 && dl < d.len() {
+                    let nib = (v & 0xF) as u8;
+                    d[dl] = if nib < 10 { b'0' + nib } else { b'a' + (nib - 10) };
+                    v >>= 4;
+                    dl += 1;
+                }
+            }
+            while dl > 0 && *p < buf.len() {
+                dl -= 1;
+                buf[*p] = d[dl];
+                *p += 1;
+            }
+        };
+        append_str(&mut msg, &mut pos, b"[S4.0a2] Populating reg=0x");
+        append_hex(&mut msg, &mut pos, reg_ptr as usize);
+        append_str(&mut msg, &mut pos, b" cap=");
+        append_num(&mut msg, &mut pos, reg_capacity);
         append_str(&mut msg, &mut pos, b" total_bytes=");
-        append_num(&mut msg, &mut pos, live_reg.total_bytes as usize);
+        append_num(&mut msg, &mut pos, total_bytes);
         append_str(&mut msg, &mut pos, b"\r\n");
         puts(st, &msg[..pos]);
     }
     scan::populate_live_registry_unsealed_logged(
-        live_reg,
-        &ctx.handoff,
-        &ctx.profile,
+        reg_ptr,
+        &ctx.handoff as *const BootHandoff,
+        &ctx.profile as *const SavedHardwareProfile,
         boot_attempts,
         last_probed_slot,
         |msg| puts(st, msg),
     );
+    let live_reg = unsafe { &mut *reg_ptr };
     scan::seal_live_registry_logged(live_reg, |msg| puts(st, msg));
     if !scan::verify_live_registry_hmac(live_reg) {
         puts(st, b"[AK v9.0 ERROR] LiveDeviceRegistry HMAC verification failed\r\n");
@@ -9182,7 +9205,8 @@ fn loader_panic(_info: &PanicInfo<'_>) -> ! {
 
 reg(
     "crates/abanto-loader/src/scan.rs",
-    r"""//! Pure `#![no_std]` Zero-Filter Universal Hardware & Firmware Scanner (`abanto-loader`).
+    r"""
+//! Pure `#![no_std]` Zero-Filter Universal Hardware & Firmware Scanner (`abanto-loader`).
 //! Scans ALL known, unknown (`Class 0xFF`), vendor-specific, and custom hardware across:
 //! 1. Multi-Segment PCIe ECAM (bus 0..=255, BAR0..5 32/64-bit MMIO & IO probing + Cap 0x09/MSI/MSI-X)
 //! 2. Unfiltered Devicetree / SoC FDT (`0xD00DFEED`) capturing every `reg` + `compatible` device
@@ -11144,6 +11168,7 @@ fn format_hmac_slice_msg(buf: &mut [u8; 64], start_off: usize, end_off: usize) -
 }
 
 /// Computes a deterministic SHA-256 board signature binding the saved profile to this machine.
+#[inline(never)]
 pub fn compute_board_signature(handoff: &BootHandoff, prof: &SavedHardwareProfile) -> [u8; 32] {
     let mut buf = [0u8; 128];
     buf[0..4].copy_from_slice(&(prof.isa as u32).to_le_bytes());
@@ -11263,25 +11288,42 @@ pub fn verify_live_registry_hmac(reg: &LiveDeviceRegistry) -> bool {
 }
 
 /// Populates the dynamically-allocated HAL `LiveDeviceRegistry` ("LDR2" v2) in-place without sealing HMAC,
-/// validating `handoff.devices` alignment/bounds and emitting progress checkpoints via `log`.
+/// accepting raw pointers and scalars to keep the entry stack frame minimal.
 /// Never calls `probe_direct_ps2_i8042` and performs zero port I/O or MMIO accesses.
 pub fn populate_live_registry_unsealed_logged<F: FnMut(&[u8])>(
-    reg: &mut LiveDeviceRegistry,
-    handoff: &BootHandoff,
-    prof: &SavedHardwareProfile,
+    reg_ptr: *mut LiveDeviceRegistry,
+    handoff_ptr: *const BootHandoff,
+    prof_ptr: *const SavedHardwareProfile,
     boot_attempts: u32,
     last_probed_slot: u32,
     mut log: F,
 ) {
-    let reg_raw = (reg as *mut LiveDeviceRegistry).cast::<u8>();
+    log(b"[S4.0a3] Starting device copy loop\r\n");
+
+    let reg_raw = reg_ptr.cast::<u8>();
+    let handoff_raw = handoff_ptr.cast::<u8>();
+    let prof_raw = prof_ptr.cast::<u8>();
     if reg_raw.is_null()
         || (reg_raw as usize) < 0x1000
         || (reg_raw as usize) % core::mem::align_of::<LiveDeviceRegistry>() != 0
+        || handoff_raw.is_null()
+        || (handoff_raw as usize) < 0x1000
+        || (handoff_raw as usize) % core::mem::align_of::<BootHandoff>() != 0
+        || prof_raw.is_null()
+        || (prof_raw as usize) < 0x1000
+        || (prof_raw as usize) % core::mem::align_of::<SavedHardwareProfile>() != 0
     {
         return;
     }
-    let cap = reg.capacity;
-    let total_bytes = reg.total_bytes;
+
+    // SAFETY: Non-null, >= 0x1000, and type-aligned raw pointers verified above.
+    let (cap, total_bytes, prev_gen) = unsafe {
+        (
+            (*reg_ptr).capacity,
+            (*reg_ptr).total_bytes,
+            (*reg_ptr).generation_seq.load(Ordering::Acquire),
+        )
+    };
     let Some(min_total) = LiveDeviceRegistry::total_bytes_for_capacity(cap as usize) else {
         return;
     };
@@ -11290,11 +11332,15 @@ pub fn populate_live_registry_unsealed_logged<F: FnMut(&[u8])>(
     {
         return;
     }
-    let prev_gen = reg.generation_seq.load(Ordering::Acquire);
-    // Zero full dynamic registry (header + all `capacity` contiguous slots) in-place.
+
+    // Zero full dynamic registry (header + all `capacity` contiguous slots) in-place before borrowing `&mut`.
     unsafe {
         write_bytes(reg_raw, 0, total_bytes as usize);
     }
+
+    let reg = unsafe { &mut *reg_ptr };
+    let handoff = unsafe { &*handoff_ptr };
+    let prof = unsafe { &*prof_ptr };
 
     let recovery_level = match boot_attempts {
         0 => 0, // Stage 0: normal fast-boot verified profile
@@ -11327,8 +11373,6 @@ pub fn populate_live_registry_unsealed_logged<F: FnMut(&[u8])>(
     // Validate `handoff.devices` base pointer, alignment, and dynamic capacity bounds before slicing.
     let dev_cnt = count_discovered_devices(handoff).min(cap as usize);
     let devices = &handoff.devices[..dev_cnt];
-
-    log(b"[S4.0a3] Starting device copy loop\r\n");
 
     let mut active = 0u32;
     let reg_cap = reg.capacity as usize;
@@ -11434,9 +11478,9 @@ pub fn populate_live_registry_unsealed(
     last_probed_slot: u32,
 ) {
     populate_live_registry_unsealed_logged(
-        reg,
-        handoff,
-        prof,
+        reg as *mut LiveDeviceRegistry,
+        handoff as *const BootHandoff,
+        prof as *const SavedHardwareProfile,
         boot_attempts,
         last_probed_slot,
         |_| {},

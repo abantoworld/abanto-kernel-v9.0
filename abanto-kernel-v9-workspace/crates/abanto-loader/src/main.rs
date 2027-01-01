@@ -3365,9 +3365,8 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
     LIVE_REGISTRY_PTR.store(reg_ptr, Ordering::Release);
 
     puts(st, b"[S4.0a1] Registry valid, populating\r\n");
-    let live_reg = unsafe { &mut *reg_ptr };
     {
-        let mut msg = [0u8; 64];
+        let mut msg = [0u8; 96];
         let mut pos = 0usize;
         let append_str = |buf: &mut [u8], p: &mut usize, s: &[u8]| {
             let mut k = 0usize;
@@ -3396,21 +3395,44 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
                 *p += 1;
             }
         };
-        append_str(&mut msg, &mut pos, b"[S4.0a2] Populating cap=");
-        append_num(&mut msg, &mut pos, live_reg.capacity as usize);
+        let append_hex = |buf: &mut [u8], p: &mut usize, mut v: usize| {
+            let mut d = [0u8; 16];
+            let mut dl = 0usize;
+            if v == 0 {
+                d[0] = b'0';
+                dl = 1;
+            } else {
+                while v > 0 && dl < d.len() {
+                    let nib = (v & 0xF) as u8;
+                    d[dl] = if nib < 10 { b'0' + nib } else { b'a' + (nib - 10) };
+                    v >>= 4;
+                    dl += 1;
+                }
+            }
+            while dl > 0 && *p < buf.len() {
+                dl -= 1;
+                buf[*p] = d[dl];
+                *p += 1;
+            }
+        };
+        append_str(&mut msg, &mut pos, b"[S4.0a2] Populating reg=0x");
+        append_hex(&mut msg, &mut pos, reg_ptr as usize);
+        append_str(&mut msg, &mut pos, b" cap=");
+        append_num(&mut msg, &mut pos, reg_capacity);
         append_str(&mut msg, &mut pos, b" total_bytes=");
-        append_num(&mut msg, &mut pos, live_reg.total_bytes as usize);
+        append_num(&mut msg, &mut pos, total_bytes);
         append_str(&mut msg, &mut pos, b"\r\n");
         puts(st, &msg[..pos]);
     }
     scan::populate_live_registry_unsealed_logged(
-        live_reg,
-        &ctx.handoff,
-        &ctx.profile,
+        reg_ptr,
+        &ctx.handoff as *const BootHandoff,
+        &ctx.profile as *const SavedHardwareProfile,
         boot_attempts,
         last_probed_slot,
         |msg| puts(st, msg),
     );
+    let live_reg = unsafe { &mut *reg_ptr };
     scan::seal_live_registry_logged(live_reg, |msg| puts(st, msg));
     if !scan::verify_live_registry_hmac(live_reg) {
         puts(st, b"[AK v9.0 ERROR] LiveDeviceRegistry HMAC verification failed\r\n");

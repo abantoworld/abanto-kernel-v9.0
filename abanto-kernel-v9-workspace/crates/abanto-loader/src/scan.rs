@@ -1960,6 +1960,7 @@ fn format_hmac_slice_msg(buf: &mut [u8; 64], start_off: usize, end_off: usize) -
 }
 
 /// Computes a deterministic SHA-256 board signature binding the saved profile to this machine.
+#[inline(never)]
 pub fn compute_board_signature(handoff: &BootHandoff, prof: &SavedHardwareProfile) -> [u8; 32] {
     let mut buf = [0u8; 128];
     buf[0..4].copy_from_slice(&(prof.isa as u32).to_le_bytes());
@@ -2079,25 +2080,42 @@ pub fn verify_live_registry_hmac(reg: &LiveDeviceRegistry) -> bool {
 }
 
 /// Populates the dynamically-allocated HAL `LiveDeviceRegistry` ("LDR2" v2) in-place without sealing HMAC,
-/// validating `handoff.devices` alignment/bounds and emitting progress checkpoints via `log`.
+/// accepting raw pointers and scalars to keep the entry stack frame minimal.
 /// Never calls `probe_direct_ps2_i8042` and performs zero port I/O or MMIO accesses.
 pub fn populate_live_registry_unsealed_logged<F: FnMut(&[u8])>(
-    reg: &mut LiveDeviceRegistry,
-    handoff: &BootHandoff,
-    prof: &SavedHardwareProfile,
+    reg_ptr: *mut LiveDeviceRegistry,
+    handoff_ptr: *const BootHandoff,
+    prof_ptr: *const SavedHardwareProfile,
     boot_attempts: u32,
     last_probed_slot: u32,
     mut log: F,
 ) {
-    let reg_raw = (reg as *mut LiveDeviceRegistry).cast::<u8>();
+    log(b"[S4.0a3] Starting device copy loop\r\n");
+
+    let reg_raw = reg_ptr.cast::<u8>();
+    let handoff_raw = handoff_ptr.cast::<u8>();
+    let prof_raw = prof_ptr.cast::<u8>();
     if reg_raw.is_null()
         || (reg_raw as usize) < 0x1000
         || (reg_raw as usize) % core::mem::align_of::<LiveDeviceRegistry>() != 0
+        || handoff_raw.is_null()
+        || (handoff_raw as usize) < 0x1000
+        || (handoff_raw as usize) % core::mem::align_of::<BootHandoff>() != 0
+        || prof_raw.is_null()
+        || (prof_raw as usize) < 0x1000
+        || (prof_raw as usize) % core::mem::align_of::<SavedHardwareProfile>() != 0
     {
         return;
     }
-    let cap = reg.capacity;
-    let total_bytes = reg.total_bytes;
+
+    // SAFETY: Non-null, >= 0x1000, and type-aligned raw pointers verified above.
+    let (cap, total_bytes, prev_gen) = unsafe {
+        (
+            (*reg_ptr).capacity,
+            (*reg_ptr).total_bytes,
+            (*reg_ptr).generation_seq.load(Ordering::Acquire),
+        )
+    };
     let Some(min_total) = LiveDeviceRegistry::total_bytes_for_capacity(cap as usize) else {
         return;
     };
@@ -2106,11 +2124,15 @@ pub fn populate_live_registry_unsealed_logged<F: FnMut(&[u8])>(
     {
         return;
     }
-    let prev_gen = reg.generation_seq.load(Ordering::Acquire);
-    // Zero full dynamic registry (header + all `capacity` contiguous slots) in-place.
+
+    // Zero full dynamic registry (header + all `capacity` contiguous slots) in-place before borrowing `&mut`.
     unsafe {
         write_bytes(reg_raw, 0, total_bytes as usize);
     }
+
+    let reg = unsafe { &mut *reg_ptr };
+    let handoff = unsafe { &*handoff_ptr };
+    let prof = unsafe { &*prof_ptr };
 
     let recovery_level = match boot_attempts {
         0 => 0, // Stage 0: normal fast-boot verified profile
@@ -2143,8 +2165,6 @@ pub fn populate_live_registry_unsealed_logged<F: FnMut(&[u8])>(
     // Validate `handoff.devices` base pointer, alignment, and dynamic capacity bounds before slicing.
     let dev_cnt = count_discovered_devices(handoff).min(cap as usize);
     let devices = &handoff.devices[..dev_cnt];
-
-    log(b"[S4.0a3] Starting device copy loop\r\n");
 
     let mut active = 0u32;
     let reg_cap = reg.capacity as usize;
@@ -2250,9 +2270,9 @@ pub fn populate_live_registry_unsealed(
     last_probed_slot: u32,
 ) {
     populate_live_registry_unsealed_logged(
-        reg,
-        handoff,
-        prof,
+        reg as *mut LiveDeviceRegistry,
+        handoff as *const BootHandoff,
+        prof as *const SavedHardwareProfile,
         boot_attempts,
         last_probed_slot,
         |_| {},
