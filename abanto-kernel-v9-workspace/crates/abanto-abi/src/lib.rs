@@ -5,6 +5,7 @@
 //! and lock-free SPSC ring buffers shared across AK v9.0, OS, Drivers, and GUI.
 
 use core::cell::UnsafeCell;
+use core::hint::black_box;
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1365,55 +1366,75 @@ pub fn sha256_digest(data: &[u8]) -> [u8; 32] {
         let mut w = [0u32; 64];
         let mut i = 0usize;
         while i < 16 {
-            w[i] = u32::from_be_bytes([blk[i * 4], blk[i * 4 + 1], blk[i * 4 + 2], blk[i * 4 + 3]]);
+            w[i] = black_box(u32::from_be_bytes([
+                black_box(blk[i * 4]),
+                black_box(blk[i * 4 + 1]),
+                black_box(blk[i * 4 + 2]),
+                black_box(blk[i * 4 + 3]),
+            ]));
             i += 1;
         }
         while i < 64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+            let w15 = black_box(w[i - 15]);
+            let w2 = black_box(w[i - 2]);
+            let s0 = w15.rotate_right(7) ^ w15.rotate_right(18) ^ (w15 >> 3);
+            let s1 = w2.rotate_right(17) ^ w2.rotate_right(19) ^ (w2 >> 10);
+            w[i] = black_box(
+                black_box(w[i - 16])
+                    .wrapping_add(s0)
+                    .wrapping_add(black_box(w[i - 7]))
+                    .wrapping_add(s1),
+            );
             i += 1;
         }
-        let mut a = state[0];
-        let mut b = state[1];
-        let mut c = state[2];
-        let mut d = state[3];
-        let mut e = state[4];
-        let mut f = state[5];
-        let mut g = state[6];
-        let mut hh = state[7];
+        let mut a = black_box(state[0]);
+        let mut b = black_box(state[1]);
+        let mut c = black_box(state[2]);
+        let mut d = black_box(state[3]);
+        let mut e = black_box(state[4]);
+        let mut f = black_box(state[5]);
+        let mut g = black_box(state[6]);
+        let mut hh = black_box(state[7]);
         i = 0;
         while i < 64 {
             let big_s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
-            let temp1 = hh.wrapping_add(big_s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let temp1 = hh
+                .wrapping_add(big_s1)
+                .wrapping_add(ch)
+                .wrapping_add(black_box(K[i]))
+                .wrapping_add(black_box(w[i]));
             let big_s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
             let temp2 = big_s0.wrapping_add(maj);
             hh = g;
             g = f;
             f = e;
-            e = d.wrapping_add(temp1);
+            e = black_box(d.wrapping_add(temp1));
             d = c;
             c = b;
             b = a;
-            a = temp1.wrapping_add(temp2);
+            a = black_box(temp1.wrapping_add(temp2));
             i += 1;
         }
-        state[0] = state[0].wrapping_add(a);
-        state[1] = state[1].wrapping_add(b);
-        state[2] = state[2].wrapping_add(c);
-        state[3] = state[3].wrapping_add(d);
-        state[4] = state[4].wrapping_add(e);
-        state[5] = state[5].wrapping_add(f);
-        state[6] = state[6].wrapping_add(g);
-        state[7] = state[7].wrapping_add(hh);
+        state[0] = black_box(state[0].wrapping_add(a));
+        state[1] = black_box(state[1].wrapping_add(b));
+        state[2] = black_box(state[2].wrapping_add(c));
+        state[3] = black_box(state[3].wrapping_add(d));
+        state[4] = black_box(state[4].wrapping_add(e));
+        state[5] = black_box(state[5].wrapping_add(f));
+        state[6] = black_box(state[6].wrapping_add(g));
+        state[7] = black_box(state[7].wrapping_add(hh));
     };
 
     let mut off = 0usize;
     let mut blk = [0u8; 64];
     while off + 64 <= data.len() {
-        blk.copy_from_slice(&data[off..off + 64]);
+        let mut b = 0usize;
+        while b < 64 {
+            blk[b] = black_box(data[off + b]);
+            b += 1;
+        }
         process_block(&mut h, &blk);
         off += 64;
     }
@@ -1422,7 +1443,7 @@ pub fn sha256_digest(data: &[u8]) -> [u8; 32] {
     blk = [0u8; 64];
     let mut r = 0usize;
     while r < rem {
-        blk[r] = data[off + r];
+        blk[r] = black_box(data[off + r]);
         r += 1;
     }
     blk[rem] = 0x80;
@@ -1437,7 +1458,11 @@ pub fn sha256_digest(data: &[u8]) -> [u8; 32] {
     let mut out = [0u8; 32];
     let mut j = 0usize;
     while j < 8 {
-        out[j * 4..j * 4 + 4].copy_from_slice(&h[j].to_be_bytes());
+        let be = black_box(h[j]).to_be_bytes();
+        out[j * 4] = black_box(be[0]);
+        out[j * 4 + 1] = black_box(be[1]);
+        out[j * 4 + 2] = black_box(be[2]);
+        out[j * 4 + 3] = black_box(be[3]);
         j += 1;
     }
     out
@@ -1452,7 +1477,7 @@ pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
     } else {
         let mut i = 0usize;
         while i < key.len() {
-            k_block[i] = key[i];
+            k_block[i] = black_box(key[i]);
             i += 1;
         }
     }
@@ -1460,8 +1485,9 @@ pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
     let mut opad = [0u8; 64];
     let mut i = 0usize;
     while i < 64 {
-        ipad[i] = k_block[i] ^ 0x36;
-        opad[i] = k_block[i] ^ 0x5C;
+        let kb = black_box(k_block[i]);
+        ipad[i] = black_box(kb ^ 0x36);
+        opad[i] = black_box(kb ^ 0x5C);
         i += 1;
     }
 
@@ -1480,44 +1506,67 @@ pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
         let mut w = [0u32; 64];
         let mut t = 0usize;
         while t < 16 {
-            w[t] = u32::from_be_bytes([blk[t * 4], blk[t * 4 + 1], blk[t * 4 + 2], blk[t * 4 + 3]]);
+            w[t] = black_box(u32::from_be_bytes([
+                black_box(blk[t * 4]),
+                black_box(blk[t * 4 + 1]),
+                black_box(blk[t * 4 + 2]),
+                black_box(blk[t * 4 + 3]),
+            ]));
             t += 1;
         }
         while t < 64 {
-            let s0 = w[t - 15].rotate_right(7) ^ w[t - 15].rotate_right(18) ^ (w[t - 15] >> 3);
-            let s1 = w[t - 2].rotate_right(17) ^ w[t - 2].rotate_right(19) ^ (w[t - 2] >> 10);
-            w[t] = w[t - 16].wrapping_add(s0).wrapping_add(w[t - 7]).wrapping_add(s1);
+            let w15 = black_box(w[t - 15]);
+            let w2 = black_box(w[t - 2]);
+            let s0 = w15.rotate_right(7) ^ w15.rotate_right(18) ^ (w15 >> 3);
+            let s1 = w2.rotate_right(17) ^ w2.rotate_right(19) ^ (w2 >> 10);
+            w[t] = black_box(
+                black_box(w[t - 16])
+                    .wrapping_add(s0)
+                    .wrapping_add(black_box(w[t - 7]))
+                    .wrapping_add(s1),
+            );
             t += 1;
         }
         let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) = (
-            state[0], state[1], state[2], state[3], state[4], state[5], state[6], state[7],
+            black_box(state[0]),
+            black_box(state[1]),
+            black_box(state[2]),
+            black_box(state[3]),
+            black_box(state[4]),
+            black_box(state[5]),
+            black_box(state[6]),
+            black_box(state[7]),
         );
         t = 0;
         while t < 64 {
             let big_s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
-            let temp1 = hh.wrapping_add(big_s1).wrapping_add(ch).wrapping_add(K[t]).wrapping_add(w[t]);
+            let temp1 = hh
+                .wrapping_add(big_s1)
+                .wrapping_add(ch)
+                .wrapping_add(black_box(K[t]))
+                .wrapping_add(black_box(w[t]));
             let big_s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
             let temp2 = big_s0.wrapping_add(maj);
             hh = g;
             g = f;
             f = e;
-            e = d.wrapping_add(temp1);
+            e = black_box(d.wrapping_add(temp1));
             d = c;
             c = b;
             b = a;
-            a = temp1.wrapping_add(temp2);
+            a = black_box(temp1.wrapping_add(temp2));
             t += 1;
         }
-        state[0] = state[0].wrapping_add(a);
-        state[1] = state[1].wrapping_add(b);
-        state[2] = state[2].wrapping_add(c);
-        state[3] = state[3].wrapping_add(d);
-        state[4] = state[4].wrapping_add(e);
-        state[5] = state[5].wrapping_add(f);
-        state[6] = state[6].wrapping_add(g);
-        state[7] = state[7].wrapping_add(hh);
+        state[0] = black_box(state[0].wrapping_add(a));
+        state[1] = black_box(state[1].wrapping_add(b));
+        state[2] = black_box(state[2].wrapping_add(c));
+        state[3] = black_box(state[3].wrapping_add(d));
+        state[4] = black_box(state[4].wrapping_add(e));
+        state[5] = black_box(state[5].wrapping_add(f));
+        state[6] = black_box(state[6].wrapping_add(g));
+        state[7] = black_box(state[7].wrapping_add(hh));
     };
 
     let mut ih: [u32; 8] = [
@@ -1528,7 +1577,11 @@ pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
     let mut off = 0usize;
     let mut blk = [0u8; 64];
     while off + 64 <= msg.len() {
-        blk.copy_from_slice(&msg[off..off + 64]);
+        let mut b = 0usize;
+        while b < 64 {
+            blk[b] = black_box(msg[off + b]);
+            b += 1;
+        }
         compress(&mut ih, &blk);
         off += 64;
     }
@@ -1536,7 +1589,7 @@ pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
     blk = [0u8; 64];
     let mut r = 0usize;
     while r < rem {
-        blk[r] = msg[off + r];
+        blk[r] = black_box(msg[off + r]);
         r += 1;
     }
     blk[rem] = 0x80;
@@ -1551,13 +1604,25 @@ pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
     let mut inner = [0u8; 32];
     let mut j = 0usize;
     while j < 8 {
-        inner[j * 4..j * 4 + 4].copy_from_slice(&ih[j].to_be_bytes());
+        let be = black_box(ih[j]).to_be_bytes();
+        inner[j * 4] = black_box(be[0]);
+        inner[j * 4 + 1] = black_box(be[1]);
+        inner[j * 4 + 2] = black_box(be[2]);
+        inner[j * 4 + 3] = black_box(be[3]);
         j += 1;
     }
 
     let mut outer_buf = [0u8; 96];
-    outer_buf[..64].copy_from_slice(&opad);
-    outer_buf[64..96].copy_from_slice(&inner);
+    let mut k = 0usize;
+    while k < 64 {
+        outer_buf[k] = black_box(opad[k]);
+        k += 1;
+    }
+    let mut m = 0usize;
+    while m < 32 {
+        outer_buf[64 + m] = black_box(inner[m]);
+        m += 1;
+    }
     sha256_digest(&outer_buf)
 }
 

@@ -2214,7 +2214,6 @@ pub fn populate_live_registry_unsealed_logged<F: FnMut(&[u8])>(
         2 => 2, // Stage 2: quarantine last_probed_slot
         _ => 3, // Stage 3: safe-mode minimal boot
     };
-    let board_sig = compute_board_signature_raw(handoff_ptr, prof_ptr);
     let gen_seq = prev_gen.wrapping_add(1).max(1);
 
     // SAFETY: `reg_ptr` is aligned, writable `EFI_LOADER_DATA`, exclusively owned by loader.
@@ -2227,7 +2226,6 @@ pub fn populate_live_registry_unsealed_logged<F: FnMut(&[u8])>(
     reg.boot_attempts = boot_attempts;
     reg.last_probed_slot = last_probed_slot;
     reg.recovery_level = recovery_level;
-    reg.board_signature = board_sig;
     reg.cpu_topology.isa_id = prof_isa as u32;
     reg.cpu_topology.logical_cores = prof_smp.max(1) as u16;
     reg.cpu_topology.package_count = 1;
@@ -2236,7 +2234,13 @@ pub fn populate_live_registry_unsealed_logged<F: FnMut(&[u8])>(
     reg.cpu_topology.timer_base = prof_timer;
     reg.cpu_topology.ecam_base = prof_ecam;
     reg.cpu_topology.features = 0;
+    log(b"[S4.0a3-1] zeroed & header ready\r\n");
+
+    log(b"[S4.0a3-2] computing board_signature\r\n");
+    let board_sig = compute_board_signature_raw(handoff_ptr, prof_ptr);
+    reg.board_signature = board_sig;
     reg.generation_seq.store(gen_seq, Ordering::Release);
+    log(b"[S4.0a3-3] board_signature ok\r\n");
 
     // Read `device_count` and device array pointer strictly via `addr_of!` + `read_unaligned`.
     let raw_dev_cnt = unsafe { read_unaligned(addr_of!((*handoff_ptr).device_count)) } as usize;

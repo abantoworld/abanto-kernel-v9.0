@@ -605,6 +605,8 @@ static HID_REPORT_BUF: StaticCell<[u8; 16]> = StaticCell(UnsafeCell::new([0u8; 1
 static EMPTY_LIVE_REGISTRY: StaticCell<LiveDeviceRegistry> =
     StaticCell(UnsafeCell::new(LiveDeviceRegistry::empty()));
 static LIVE_REGISTRY_PTR: AtomicPtr<LiveDeviceRegistry> = AtomicPtr::new(null_mut());
+static PANIC_ST: AtomicPtr<EfiSystemTable> = AtomicPtr::new(null_mut());
+static BOOT_SERVICES_EXITED: AtomicBool = AtomicBool::new(false);
 static FOCUSED_APP_PID: AtomicU32 = AtomicU32::new(5);
 static PROFILE_SYNC_REQUESTED: AtomicBool = AtomicBool::new(false);
 static VFS_SNAPSHOT: StaticCell<VfsDirSnapshot> = StaticCell(UnsafeCell::new(VfsDirSnapshot::empty()));
@@ -3164,6 +3166,8 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
     if bs.is_null() {
         return 1;
     }
+    PANIC_ST.store(st, Ordering::Release);
+    BOOT_SERVICES_EXITED.store(false, Ordering::Release);
 
     puts(st, b"[AK v9.0] Self-Synthesizing AKB9-IR UEFI Bootstrapper\r\n");
     let (isa, isa_id) = active_isa();
@@ -3730,6 +3734,8 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
             return 14;
         }
     }
+    BOOT_SERVICES_EXITED.store(true, Ordering::Release);
+    PANIC_ST.store(null_mut(), Ordering::Release);
 
     // Milestone 1 (Blue): Immediately after ExitBootServices returns EFI_SUCCESS.
     unsafe { diag_bar(fb_base, fb_stride, 0, DIAG_BLUE) };
@@ -3744,7 +3750,74 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
 }
 
 #[panic_handler]
-fn loader_panic(_info: &PanicInfo<'_>) -> ! {
+fn loader_panic(info: &PanicInfo<'_>) -> ! {
+    let mut msg = [0u8; 160];
+    let mut pos = 0usize;
+    let head = b"[PANIC] ";
+    let mut k = 0usize;
+    while k < head.len() && pos < msg.len() {
+        msg[pos] = head[k];
+        pos += 1;
+        k += 1;
+    }
+    if let Some(loc) = info.location() {
+        let fbytes = loc.file().as_bytes();
+        let max_file = 96usize;
+        let start = fbytes.len().saturating_sub(max_file);
+        let mut i = start;
+        while i < fbytes.len() && pos < msg.len() {
+            msg[pos] = fbytes[i];
+            pos += 1;
+            i += 1;
+        }
+        if pos < msg.len() {
+            msg[pos] = b':';
+            pos += 1;
+        }
+        let mut line = loc.line();
+        let mut d = [0u8; 16];
+        let mut dl = 0usize;
+        if line == 0 {
+            d[0] = b'0';
+            dl = 1;
+        } else {
+            while line > 0 && dl < d.len() {
+                d[dl] = b'0' + (line % 10) as u8;
+                line /= 10;
+                dl += 1;
+            }
+        }
+        while dl > 0 && pos < msg.len() {
+            dl -= 1;
+            msg[pos] = d[dl];
+            pos += 1;
+        }
+    } else {
+        let unk = b"unknown";
+        let mut i = 0usize;
+        while i < unk.len() && pos < msg.len() {
+            msg[pos] = unk[i];
+            pos += 1;
+            i += 1;
+        }
+    }
+    if pos + 2 <= msg.len() {
+        msg[pos] = b'\r';
+        msg[pos + 1] = b'\n';
+        pos += 2;
+    }
+    if !BOOT_SERVICES_EXITED.load(Ordering::Acquire) {
+        let st = PANIC_ST.load(Ordering::Acquire);
+        if !st.is_null() {
+            puts(st, &msg[..pos]);
+        }
+    }
+    let sctx = unsafe { &*SYNTH_CTX.0.get() };
+    scan::emit_dynamic_serial(
+        sctx.handoff.serial_addr_space,
+        sctx.handoff.serial_base,
+        &msg[..pos],
+    );
     loop {
         core::hint::spin_loop();
     }
