@@ -8176,6 +8176,9 @@ fn read_uefi_file(
     root: *mut EfiFileProtocol,
     path_u16: *const u16,
 ) -> Option<(*mut u8, usize)> {
+    if bs.is_null() || root.is_null() || path_u16.is_null() {
+        return None;
+    }
     let mut file: *mut EfiFileProtocol = null_mut();
     if unsafe { ((*root).open)(root, &mut file, path_u16, EFI_FILE_MODE_READ, 0) } != EFI_SUCCESS
         || file.is_null()
@@ -8221,15 +8224,41 @@ fn read_uefi_file(
     Some((buf, fsize))
 }
 
-fn try_write_uefi_file(root: *mut EfiFileProtocol, path_u16: *const u16, data: &[u8]) {
+fn try_write_uefi_file(root: *mut EfiFileProtocol, path_u16: *const u16, data: &[u8]) -> bool {
+    const EFI_FILE_READ_ONLY: u64 = 0x0000_0000_0000_0001;
+    if root.is_null() || path_u16.is_null() || data.is_empty() {
+        return false;
+    }
     let mut file: *mut EfiFileProtocol = null_mut();
     let mode = EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE;
     if unsafe { ((*root).open)(root, &mut file, path_u16, mode, 0) } != EFI_SUCCESS || file.is_null() {
-        return;
+        return false;
+    }
+    let mut info_buf = EfiFileInfo {
+        size: 0,
+        file_size: 0,
+        physical_size: 0,
+        _times: [0u8; 48],
+        attribute: 0,
+        file_name: [0u16; 128],
+    };
+    let mut info_size = core::mem::size_of::<EfiFileInfo>();
+    let info_status = unsafe {
+        ((*file).get_info)(
+            file,
+            &FILE_INFO_GUID,
+            &mut info_size,
+            (&mut info_buf as *mut EfiFileInfo).cast::<u8>(),
+        )
+    };
+    if info_status == EFI_SUCCESS && (info_buf.attribute & EFI_FILE_READ_ONLY) != 0 {
+        let _ = unsafe { ((*file).close)(file) };
+        return false;
     }
     let mut sz = data.len();
-    let _ = unsafe { ((*file).write)(file, &mut sz, data.as_ptr()) };
+    let wr_status = unsafe { ((*file).write)(file, &mut sz, data.as_ptr()) };
     let _ = unsafe { ((*file).close)(file) };
+    wr_status == EFI_SUCCESS && sz == data.len()
 }
 
 fn unwrap_fat_slice(container: &[u8], expected_magic: [u8; 4], isa_id: u32) -> Option<&[u8]> {
@@ -8415,6 +8444,9 @@ fn preload_fat_module(
     isa_id: u32,
 ) -> LoadedModule {
     let mut loaded = LoadedModule::empty();
+    if bs.is_null() || root.is_null() || path_u16.is_null() {
+        return loaded;
+    }
     if let Some((ptr, len)) = read_uefi_file(bs, root, path_u16) {
         let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
         if let Some(slice) = unwrap_fat_slice(bytes, magic, isa_id) {
@@ -8646,7 +8678,8 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
         }
     }
 
-    // 7. [SCAN-4] Allocate & seal LiveDeviceRegistry ("LDR2" v2), then load/verify AKB9-IR.
+    // 7. [SCAN-4] Allocate & seal LiveDeviceRegistry ("LDR2" v2) in RW EFI_LOADER_DATA
+    // (never marked Read-Only before all loader writes & handoff bindings complete).
     puts(st, b"[SCAN-4] Registry Seal & Hand-off to AKB9-IR\r\n");
     let reg_size = core::mem::size_of::<LiveDeviceRegistry>();
     let reg_pages = (reg_size + 4095) / 4096;
@@ -8705,59 +8738,8 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
         }
     }
 
-    // 7. Allocate executable RAM (`EfiLoaderCode`) & synthesize native machine code from AKB9-IR!
-    let mut synth_phys: u64 = 0;
-    let synth_pages: usize = 8; // 32 KiB executable synthesis buffer
-    if unsafe { ((*bs).allocate_pages)(EFI_ALLOCATE_ANY_PAGES, EFI_LOADER_CODE, synth_pages, &mut synth_phys) } != EFI_SUCCESS {
-        puts(st, b"[AK v9.0 ERROR] AllocatePages for synthesis failed\r\n");
-        return 10;
-    }
-    record_critical_range(synth_phys, (synth_pages * 4096) as u64);
-
-    let ops = SynthOps {
-        scan_check: op_scan_check,
-        init_mmu: op_init_mmu,
-        init_intc_timer: op_init_intc_timer,
-        init_smp_sched: op_init_smp_sched,
-        mint_caps: op_mint_caps,
-        bind_drivers: op_bind_drivers,
-        hotplug_daemon: op_hotplug_daemon,
-        emit_serial: op_emit_serial,
-        handoff_os: op_handoff_os,
-        handoff_gui: op_handoff_gui,
-        enter_idle_tick: op_enter_idle_tick,
-    };
-
-    let Some(synth_len) = synth::synthesize_from_ir(
-        isa,
-        synth_phys as *mut u8,
-        synth_pages * 4096,
-        &ir_hdr,
-        ir_stream,
-        &ops,
-    ) else {
-        puts(st, b"[AK v9.0 ERROR] AKB9-IR native code synthesis failed\r\n");
-        return 11;
-    };
-
-    ctx.ir_inst_count = ir_hdr.ir_inst_count;
-    ctx.ir_crc32 = ir_hdr.ir_crc32;
-    ctx.synthesized_bytes = synth_len as u32;
-    ctx.cache_status = if cache_hit { CACHE_STATUS_HIT } else { CACHE_STATUS_READY };
-
-    // Seal AKNC9 header & atomically persist both AHWP9 (+ LKG backup) and AKNC9 on first boot / change.
-    let cache_hdr = unsafe { &mut *NATIVE_CACHE_HDR.0.get() };
-    *cache_hdr = NativeCacheHeader {
-        magic: [0; 8],
-        isa_id,
-        ir_crc32: ir_hdr.ir_crc32,
-        profile_crc32: ctx.profile.crc32,
-        synth_bytes: synth_len as u32,
-        flags: 1,
-        header_crc32: 0,
-    };
-    cache_hdr.seal();
-
+    // Non-blocking ESP persistence: stop further writes immediately on a read-only/failing volume.
+    let mut esp_writable = true;
     if !profile_hit {
         let prof_bytes = unsafe {
             core::slice::from_raw_parts(
@@ -8765,32 +8747,29 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
                 core::mem::size_of::<SavedHardwareProfile>(),
             )
         };
-        try_write_uefi_file(root, PROFILE_PATH.as_ptr(), prof_bytes);
-        if boot_attempts == 0 {
-            try_write_uefi_file(root, PROFILE_LKG_PATH.as_ptr(), prof_bytes);
+        if !try_write_uefi_file(root, PROFILE_PATH.as_ptr(), prof_bytes) {
+            esp_writable = false;
+        } else if boot_attempts == 0 {
+            let _ = try_write_uefi_file(root, PROFILE_LKG_PATH.as_ptr(), prof_bytes);
         }
     }
-    if !cache_hit {
-        let cache_bytes = unsafe {
+    if esp_writable {
+        let mut next_wd = wd;
+        next_wd.boot_attempts = boot_attempts.saturating_add(1).min(3);
+        next_wd.seal();
+        let wd_bytes = unsafe {
             core::slice::from_raw_parts(
-                (cache_hdr as *const NativeCacheHeader).cast::<u8>(),
-                core::mem::size_of::<NativeCacheHeader>(),
+                (&next_wd as *const BootWatchdogState).cast::<u8>(),
+                core::mem::size_of::<BootWatchdogState>(),
             )
         };
-        try_write_uefi_file(root, CACHE_PATH.as_ptr(), cache_bytes);
+        if !try_write_uefi_file(root, WATCHDOG_PATH.as_ptr(), wd_bytes) {
+            esp_writable = false;
+        }
     }
-    let mut next_wd = wd;
-    next_wd.boot_attempts = boot_attempts.saturating_add(1).min(3);
-    next_wd.seal();
-    let wd_bytes = unsafe {
-        core::slice::from_raw_parts(
-            (&next_wd as *const BootWatchdogState).cast::<u8>(),
-            core::mem::size_of::<BootWatchdogState>(),
-        )
-    };
-    try_write_uefi_file(root, WATCHDOG_PATH.as_ptr(), wd_bytes);
 
-    // 8. Preload core ELF64 PIE modules plus modular `/driver/*.adm` & `/app/*.aep` containers.
+    // 8. [BOOT-1] Preload modular `/driver/*.adm` (starting with `hybrid_input.adm`), core PIEs & `/app/*.aep`.
+    puts(st, b"[BOOT-1] Profile saved & preloading hybrid_input.adm\r\n");
     const OS_PATH: [u16; 22] = [
         b'\\' as u16, b's' as u16, b'y' as u16, b's' as u16, b't' as u16, b'e' as u16, b'm' as u16,
         b'\\' as u16, b'a' as u16, b'b' as u16, b'a' as u16, b'n' as u16, b't' as u16, b'o' as u16,
@@ -8871,10 +8850,10 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
         b'e' as u16, b'r' as u16, b'.' as u16, b'a' as u16, b'e' as u16, b'p' as u16, 0,
     ];
 
+    let hybrid_mod = preload_fat_module(bs, root, DRV_HYBRID_PATH.as_ptr(), ADM9_MAGIC, isa_id);
     let os_mod = preload_fat_module(bs, root, OS_PATH.as_ptr(), AOS9_MAGIC, isa_id);
     let drv_mod = preload_fat_module(bs, root, DRV_PATH.as_ptr(), ADM9_MAGIC, isa_id);
     let gui_mod = preload_fat_module(bs, root, GUI_PATH.as_ptr(), AUI9_MAGIC, isa_id);
-    let hybrid_mod = preload_fat_module(bs, root, DRV_HYBRID_PATH.as_ptr(), ADM9_MAGIC, isa_id);
     let usb_mod = preload_fat_module(bs, root, DRV_USB_PATH.as_ptr(), ADM9_MAGIC, isa_id);
     let ps2_mod = preload_fat_module(bs, root, DRV_PS2_PATH.as_ptr(), ADM9_MAGIC, isa_id);
     let i2c_mod = preload_fat_module(bs, root, DRV_I2C_PATH.as_ptr(), ADM9_MAGIC, isa_id);
@@ -8923,14 +8902,80 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
     };
     let mods_ok = in_mod(os_mod) && in_mod(drv_mod) && in_mod(gui_mod);
     unsafe { *MODULES_VALIDATED.0.get() = if mods_ok { 1 } else { 0 } };
+
+    // 9. [BOOT-2] Allocate executable RAM (`EfiLoaderCode`) & synthesize native machine code from AKB9-IR!
+    puts(st, b"[BOOT-2] Synthesizing AKB9-IR native kernel\r\n");
+    let mut synth_phys: u64 = 0;
+    let synth_pages: usize = 8; // 32 KiB executable synthesis buffer
+    if unsafe { ((*bs).allocate_pages)(EFI_ALLOCATE_ANY_PAGES, EFI_LOADER_CODE, synth_pages, &mut synth_phys) } != EFI_SUCCESS {
+        puts(st, b"[AK v9.0 ERROR] AllocatePages for synthesis failed\r\n");
+        return 10;
+    }
+    record_critical_range(synth_phys, (synth_pages * 4096) as u64);
+
+    let ops = SynthOps {
+        scan_check: op_scan_check,
+        init_mmu: op_init_mmu,
+        init_intc_timer: op_init_intc_timer,
+        init_smp_sched: op_init_smp_sched,
+        mint_caps: op_mint_caps,
+        bind_drivers: op_bind_drivers,
+        hotplug_daemon: op_hotplug_daemon,
+        emit_serial: op_emit_serial,
+        handoff_os: op_handoff_os,
+        handoff_gui: op_handoff_gui,
+        enter_idle_tick: op_enter_idle_tick,
+    };
+
+    let Some(synth_len) = synth::synthesize_from_ir(
+        isa,
+        synth_phys as *mut u8,
+        synth_pages * 4096,
+        &ir_hdr,
+        ir_stream,
+        &ops,
+    ) else {
+        puts(st, b"[AK v9.0 ERROR] AKB9-IR native code synthesis failed\r\n");
+        return 11;
+    };
+    unsafe { let _ = ((*bs).free_pool)(ir_ptr); }
+
+    ctx.ir_inst_count = ir_hdr.ir_inst_count;
+    ctx.ir_crc32 = ir_hdr.ir_crc32;
+    ctx.synthesized_bytes = synth_len as u32;
+    ctx.cache_status = if cache_hit { CACHE_STATUS_HIT } else { CACHE_STATUS_READY };
+
+    // Seal AKNC9 header & persist if ESP is writable.
+    let cache_hdr = unsafe { &mut *NATIVE_CACHE_HDR.0.get() };
+    *cache_hdr = NativeCacheHeader {
+        magic: [0; 8],
+        isa_id,
+        ir_crc32: ir_hdr.ir_crc32,
+        profile_crc32: ctx.profile.crc32,
+        synth_bytes: synth_len as u32,
+        flags: 1,
+        header_crc32: 0,
+    };
+    cache_hdr.seal();
+
+    if esp_writable && !cache_hit {
+        let cache_bytes = unsafe {
+            core::slice::from_raw_parts(
+                (cache_hdr as *const NativeCacheHeader).cast::<u8>(),
+                core::mem::size_of::<NativeCacheHeader>(),
+            )
+        };
+        let _ = try_write_uefi_file(root, CACHE_PATH.as_ptr(), cache_bytes);
+    }
     unsafe { let _ = ((*root).close)(root); }
 
-    puts(st, b"[AK v9.0] AKB9-IR synthesized native kernel ready; exiting Boot Services...\r\n");
+    // 10. [BOOT-3] Capture Memory Map & ExitBootServices, then jump into synthesized kernel!
+    puts(st, b"[BOOT-3] Exiting UEFI BootServices & jumping to kernel\r\n");
 
     let fb_base = ctx.handoff.fb.phys_addr;
     let fb_stride = ctx.handoff.fb.stride_pixels;
 
-    // 9. Capture Memory Map & ExitBootServices (retry once per UEFI spec).
+    // Capture Memory Map & ExitBootServices (retry once per UEFI spec).
     let Some(mut map_key) = capture_mmap(bs, &mut ctx.handoff) else {
         return 12;
     };
