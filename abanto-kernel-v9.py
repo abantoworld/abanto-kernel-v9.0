@@ -7518,7 +7518,7 @@ fn find_live_hid_capability(handoff: &BootHandoff, prof: &SavedHardwareProfile) 
                 slot_id: i as u32,
                 generation: s.slot_generation.max(prof.generation.max(1)),
                 perms: CapPerm::MMIO_READ | CapPerm::MMIO_WRITE | CapPerm::IPC_SEND,
-                node_index: i as u8,
+                node_index: i as u16,
                 class: s.class_code,
                 active: 1,
                 mmio_base: b0.phys_addr,
@@ -10787,7 +10787,7 @@ pub fn populate_live_registry(
     reg.board_signature = compute_board_signature(handoff, prof);
     reg.cpu_topology = CpuTopologySummary {
         isa_id: prof.isa as u32,
-        logical_cores: prof.smp_cpu_count.max(1),
+        logical_cores: prof.smp_cpu_count.max(1) as u16,
         package_count: 1,
         timer_freq_hz: 0,
         intc_base: prof.intc_base,

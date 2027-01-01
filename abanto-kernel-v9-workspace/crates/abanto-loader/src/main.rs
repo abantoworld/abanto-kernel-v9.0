@@ -2154,7 +2154,7 @@ fn find_live_hid_capability(handoff: &BootHandoff, prof: &SavedHardwareProfile) 
                 slot_id: i as u32,
                 generation: s.slot_generation.max(prof.generation.max(1)),
                 perms: CapPerm::MMIO_READ | CapPerm::MMIO_WRITE | CapPerm::IPC_SEND,
-                node_index: i as u8,
+                node_index: i as u16,
                 class: s.class_code,
                 active: 1,
                 mmio_base: b0.phys_addr,

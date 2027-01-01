@@ -1851,7 +1851,7 @@ pub fn populate_live_registry(
     reg.board_signature = compute_board_signature(handoff, prof);
     reg.cpu_topology = CpuTopologySummary {
         isa_id: prof.isa as u32,
-        logical_cores: prof.smp_cpu_count.max(1),
+        logical_cores: prof.smp_cpu_count.max(1) as u16,
         package_count: 1,
         timer_freq_hz: 0,
         intc_base: prof.intc_base,
