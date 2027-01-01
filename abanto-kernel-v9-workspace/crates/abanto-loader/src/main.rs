@@ -23,7 +23,7 @@ use abanto_abi::{
     AOS9_MAGIC, APP_IPC_OP_VFS_SYNC, AUI9_MAGIC, CACHE_STATUS_HIT, CACHE_STATUS_READY,
     DEV_IOCTL_POWER, GUI_ABI_VERSION, GUI_IPC_OP_POWER_EVENT, HID_OP_HOTPLUG, HID_OP_KEY,
     HID_OP_MOUSE, HID_OP_SCROLL, HID_OP_TOUCHPAD, INVALID_DRIVER_ID, KEY_EXT_TAB, KEY_MOD_ALT,
-    MAX_DRIVER_SLOTS, MAX_HARDWARE_NODES, MAX_LIVE_SLOTS, MAX_TELEMETRY_NODES,
+    MAX_DRIVER_SLOTS, MAX_HARDWARE_NODES, MAX_TELEMETRY_NODES,
 };
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
@@ -602,11 +602,8 @@ static DRV_RING_PS2: SpscRing<IpcMessage, 64> = SpscRing::new();
 static DRV_RING_I2C: SpscRing<IpcMessage, 64> = SpscRing::new();
 static APP_TX_RING: SpscRing<IpcMessage, 64> = SpscRing::new();
 static HID_REPORT_BUF: StaticCell<[u8; 16]> = StaticCell(UnsafeCell::new([0u8; 16]));
-#[repr(C, align(64))]
-struct LiveRegistryBss([u8; core::mem::size_of::<LiveDeviceRegistry>()]);
-
-static LIVE_REGISTRY_BSS: StaticCell<LiveRegistryBss> =
-    StaticCell(UnsafeCell::new(LiveRegistryBss([0u8; core::mem::size_of::<LiveDeviceRegistry>()])));
+static EMPTY_LIVE_REGISTRY: StaticCell<LiveDeviceRegistry> =
+    StaticCell(UnsafeCell::new(LiveDeviceRegistry::empty()));
 static LIVE_REGISTRY_PTR: AtomicPtr<LiveDeviceRegistry> = AtomicPtr::new(null_mut());
 static FOCUSED_APP_PID: AtomicU32 = AtomicU32::new(5);
 static PROFILE_SYNC_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -662,7 +659,7 @@ fn live_registry_mut_ptr() -> *mut LiveDeviceRegistry {
     if !p.is_null() {
         p
     } else {
-        unsafe { (*LIVE_REGISTRY_BSS.0.get()).0.as_mut_ptr().cast::<LiveDeviceRegistry>() }
+        EMPTY_LIVE_REGISTRY.0.get()
     }
 }
 
@@ -2156,9 +2153,10 @@ fn poll_extra_driver_ring(
 
 fn find_live_hid_capability(handoff: &BootHandoff, prof: &SavedHardwareProfile) -> CapabilityToken {
     let reg = unsafe { &*live_registry_ptr() };
+    let slots = reg.slots_slice();
     let mut i = 0usize;
-    while i < MAX_LIVE_SLOTS {
-        let s = &reg.slots[i];
+    while i < slots.len() {
+        let s = &slots[i];
         if s.lifecycle != DeviceLifecycleState::Empty
             && s.lifecycle != DeviceLifecycleState::Quarantined
             && s.capability_token != 0
@@ -3328,37 +3326,55 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
     // (never marked Read-Only before all loader writes & handoff bindings complete).
     puts(st, b"[SCAN-4] Registry Seal & Hand-off to AKB9-IR\r\n");
     puts(st, b"[S4.0a] Entering HMAC seal\r\n");
-    let reg_size = core::mem::size_of::<LiveDeviceRegistry>();
-    let reg_pages = (reg_size + 4095) / 4096;
-    let mut reg_phys: u64 = 0;
-    let reg_ptr: *mut LiveDeviceRegistry = if unsafe {
-        ((*bs).allocate_pages)(EFI_ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, reg_pages, &mut reg_phys)
-    } == EFI_SUCCESS && reg_phys >= 0x1000 && (reg_phys & 63) == 0
-    {
-        record_critical_range(reg_phys, (reg_pages * 4096) as u64);
-        unsafe { write_bytes(reg_phys as *mut u8, 0, reg_pages * 4096) };
-        reg_phys as *mut LiveDeviceRegistry
-    } else {
-        let bss_ptr = unsafe { (*LIVE_REGISTRY_BSS.0.get()).0.as_mut_ptr() };
-        unsafe { write_bytes(bss_ptr, 0, reg_size) };
-        bss_ptr.cast::<LiveDeviceRegistry>()
+    const LIVE_REG_HEADROOM_SLOTS: usize = 32; // extra dynamic slots for runtime USB/PCIe hot-plug
+    let discovered_cnt = scan::count_discovered_devices(&ctx.handoff);
+    let reg_capacity = discovered_cnt.max(1).saturating_add(LIVE_REG_HEADROOM_SLOTS);
+    let Some(total_bytes) = LiveDeviceRegistry::total_bytes_for_capacity(reg_capacity) else {
+        puts(st, b"[AK v9.0 ERROR] LiveDeviceRegistry size overflow\r\n");
+        return 9;
     };
+    let reg_pages = (total_bytes + 4095) / 4096;
+    let mut reg_phys: u64 = 0;
+    let alloc_status = unsafe {
+        ((*bs).allocate_pages)(
+            EFI_ALLOCATE_ANY_PAGES,
+            EFI_LOADER_DATA,
+            reg_pages,
+            &mut reg_phys,
+        )
+    };
+    if alloc_status != EFI_SUCCESS || reg_phys < 0x1000 || (reg_phys & 63) != 0 {
+        puts(st, b"[AK v9.0 ERROR] LiveDeviceRegistry dynamic allocate_pages failed\r\n");
+        return 9;
+    }
+    record_critical_range(reg_phys, (reg_pages * 4096) as u64);
+    unsafe { write_bytes(reg_phys as *mut u8, 0, reg_pages * 4096) };
+    let reg_ptr = reg_phys as *mut LiveDeviceRegistry;
     if reg_ptr.is_null() || (reg_ptr as usize) < 0x1000 || ((reg_ptr as usize) & 63) != 0 {
         puts(st, b"[AK v9.0 ERROR] Invalid LiveDeviceRegistry pointer\r\n");
         return 9;
+    }
+    // Seed dynamic header dimensions before populating contiguous slot memory in-place.
+    unsafe {
+        (*reg_ptr).magic = abanto_abi::LIVE_REGISTRY_MAGIC;
+        (*reg_ptr).version = abanto_abi::LIVE_REGISTRY_VERSION;
+        (*reg_ptr).capacity = reg_capacity as u32;
+        (*reg_ptr).total_bytes = total_bytes as u32;
+        (*reg_ptr).active_count = 0;
     }
     LIVE_REGISTRY_PTR.store(reg_ptr, Ordering::Release);
 
     puts(st, b"[S4.0a1] Registry valid, populating\r\n");
     let live_reg = unsafe { &mut *reg_ptr };
-    scan::populate_live_registry_unsealed(
+    scan::populate_live_registry_unsealed_logged(
         live_reg,
         &ctx.handoff,
         &ctx.profile,
         boot_attempts,
         last_probed_slot,
+        |msg| puts(st, msg),
     );
-    puts(st, b"[S4.0a2] Sealing & verifying HMAC\r\n");
+    puts(st, b"[S4.0a4] Sealing & verifying HMAC\r\n");
     scan::seal_live_registry(live_reg);
     if !scan::verify_live_registry_hmac(live_reg) {
         puts(st, b"[AK v9.0 ERROR] LiveDeviceRegistry HMAC verification failed\r\n");

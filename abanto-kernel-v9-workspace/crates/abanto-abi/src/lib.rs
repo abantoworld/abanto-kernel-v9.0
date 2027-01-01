@@ -1071,7 +1071,6 @@ pub const KEY_NUMPAD_9: u16 = KEY_EXT_BASE + 0x39;
 /// HAL Live Device Registry ("LDR2" v2) constants.
 pub const LIVE_REGISTRY_MAGIC: u32 = 0x4C44_5232; // "LDR2"
 pub const LIVE_REGISTRY_VERSION: u32 = 2;
-pub const MAX_LIVE_SLOTS: usize = 256;
 
 /// Lifecycle state tracked per slot inside `LiveDeviceRegistry`.
 #[repr(u8)]
@@ -1224,21 +1223,26 @@ impl UniversalDeviceSlot {
     }
 }
 
-/// Zero-heap HAL Live Device Registry ("LDR2" v2) shared read-only with drivers via `DriverAbiRequest`.
+/// Zero-heap dynamic-capacity HAL Live Device Registry ("LDR2" v2) header.
+/// Immediately followed in contiguous memory by `capacity` `UniversalDeviceSlot` entries
+/// (`total_bytes = size_of::<Self>() + capacity * size_of::<UniversalDeviceSlot>()`).
+/// Shared with drivers via `DriverAbiRequest::live_registry_ptr`.
 #[repr(C, align(64))]
 pub struct LiveDeviceRegistry {
     pub magic: u32,
     pub version: u32,
     pub active_count: u32,
+    pub capacity: u32,
+    pub total_bytes: u32,
     pub boot_attempts: u32,
     pub generation_seq: core::sync::atomic::AtomicU64,
     pub last_probed_slot: u32,
     pub recovery_level: u32,
+    pub _pad_hdr: [u8; 8],
     pub board_signature: [u8; 32],
     pub hmac_signature: [u8; 32],
     pub cpu_topology: CpuTopologySummary,
-    pub slots: [UniversalDeviceSlot; MAX_LIVE_SLOTS],
-    pub _tail_pad: [u8; 48],
+    pub _tail_pad: [u8; 32],
 }
 
 impl LiveDeviceRegistry {
@@ -1247,21 +1251,96 @@ impl LiveDeviceRegistry {
             magic: LIVE_REGISTRY_MAGIC,
             version: LIVE_REGISTRY_VERSION,
             active_count: 0,
+            capacity: 0,
+            total_bytes: core::mem::size_of::<Self>() as u32,
             boot_attempts: 0,
             generation_seq: core::sync::atomic::AtomicU64::new(0),
             last_probed_slot: 0,
             recovery_level: 0,
+            _pad_hdr: [0; 8],
             board_signature: [0; 32],
             hmac_signature: [0; 32],
             cpu_topology: CpuTopologySummary::empty(),
-            slots: [UniversalDeviceSlot::empty(); MAX_LIVE_SLOTS],
-            _tail_pad: [0; 48],
+            _tail_pad: [0; 32],
+        }
+    }
+
+    /// Computes exact contiguous byte size for header + `capacity` dynamic slots.
+    #[inline]
+    pub fn total_bytes_for_capacity(capacity: usize) -> Option<usize> {
+        let slots_bytes = capacity.checked_mul(core::mem::size_of::<UniversalDeviceSlot>())?;
+        let total = core::mem::size_of::<Self>().checked_add(slots_bytes)?;
+        if total > u32::MAX as usize {
+            None
+        } else {
+            Some(total)
         }
     }
 
     #[inline]
     pub fn is_valid_header(&self) -> bool {
-        self.magic == LIVE_REGISTRY_MAGIC && self.version == LIVE_REGISTRY_VERSION
+        if self.magic != LIVE_REGISTRY_MAGIC || self.version != LIVE_REGISTRY_VERSION {
+            return false;
+        }
+        let Some(expected_total) = Self::total_bytes_for_capacity(self.capacity as usize) else {
+            return false;
+        };
+        (self.total_bytes as usize) >= expected_total && self.active_count <= self.capacity
+    }
+
+    /// Returns a read-only slice over the contiguous variable-length slot array (`0..capacity`).
+    /// Performs strict pointer, alignment, and `total_bytes` bounds checks before constructing the slice.
+    #[inline]
+    pub fn slots_slice(&self) -> &[UniversalDeviceSlot] {
+        if !self.is_valid_header() || self.capacity == 0 {
+            return &[];
+        }
+        let hdr_sz = core::mem::size_of::<Self>();
+        let cap = self.capacity as usize;
+        let Some(slots_bytes) = cap.checked_mul(core::mem::size_of::<UniversalDeviceSlot>()) else {
+            return &[];
+        };
+        if hdr_sz.saturating_add(slots_bytes) > self.total_bytes as usize {
+            return &[];
+        }
+        let ptr = unsafe { (self as *const Self).cast::<u8>().add(hdr_sz) }
+            .cast::<UniversalDeviceSlot>();
+        if ptr.is_null()
+            || (ptr as usize) < 0x1000
+            || (ptr as usize) % core::mem::align_of::<UniversalDeviceSlot>() != 0
+        {
+            return &[];
+        }
+        // SAFETY: Caller allocated `total_bytes >= size_of::<Self>() + capacity * size_of::<UniversalDeviceSlot>()`
+        // as contiguous aligned memory immediately following the header.
+        unsafe { core::slice::from_raw_parts(ptr, cap) }
+    }
+
+    /// Returns a mutable slice over the contiguous variable-length slot array (`0..capacity`).
+    /// Performs strict pointer, alignment, and `total_bytes` bounds checks before constructing the slice.
+    #[inline]
+    pub fn slots_mut_slice(&mut self) -> &mut [UniversalDeviceSlot] {
+        if !self.is_valid_header() || self.capacity == 0 {
+            return &mut [];
+        }
+        let hdr_sz = core::mem::size_of::<Self>();
+        let cap = self.capacity as usize;
+        let Some(slots_bytes) = cap.checked_mul(core::mem::size_of::<UniversalDeviceSlot>()) else {
+            return &mut [];
+        };
+        if hdr_sz.saturating_add(slots_bytes) > self.total_bytes as usize {
+            return &mut [];
+        }
+        let ptr = unsafe { (self as *mut Self).cast::<u8>().add(hdr_sz) }
+            .cast::<UniversalDeviceSlot>();
+        if ptr.is_null()
+            || (ptr as usize) < 0x1000
+            || (ptr as usize) % core::mem::align_of::<UniversalDeviceSlot>() != 0
+        {
+            return &mut [];
+        }
+        // SAFETY: Caller exclusively holds `&mut Self` over `total_bytes` contiguous aligned memory.
+        unsafe { core::slice::from_raw_parts_mut(ptr, cap) }
     }
 }
 
@@ -3563,12 +3642,13 @@ const _: () = {
     assert!(offset_of!(UniversalDeviceSlot, capability_token) == 0);
     assert!(offset_of!(UniversalDeviceSlot, bars) == 56);
     assert!(offset_of!(UniversalDeviceSlot, raw_identifier) == 200);
-    assert!(size_of::<LiveDeviceRegistry>() == 67776 && align_of::<LiveDeviceRegistry>() == 64);
-    assert!(offset_of!(LiveDeviceRegistry, generation_seq) == 16);
-    assert!(offset_of!(LiveDeviceRegistry, board_signature) == 32);
-    assert!(offset_of!(LiveDeviceRegistry, hmac_signature) == 64);
-    assert!(offset_of!(LiveDeviceRegistry, cpu_topology) == 96);
-    assert!(offset_of!(LiveDeviceRegistry, slots) == 144);
+    assert!(size_of::<LiveDeviceRegistry>() == 192 && align_of::<LiveDeviceRegistry>() == 64);
+    assert!(offset_of!(LiveDeviceRegistry, capacity) == 12);
+    assert!(offset_of!(LiveDeviceRegistry, total_bytes) == 16);
+    assert!(offset_of!(LiveDeviceRegistry, generation_seq) == 24);
+    assert!(offset_of!(LiveDeviceRegistry, board_signature) == 48);
+    assert!(offset_of!(LiveDeviceRegistry, hmac_signature) == 80);
+    assert!(offset_of!(LiveDeviceRegistry, cpu_topology) == 112);
 
     assert!(size_of::<OsAbiRequest>() == 96 && align_of::<OsAbiRequest>() == 8);
     assert!(offset_of!(OsAbiRequest, abi_version) == 0);

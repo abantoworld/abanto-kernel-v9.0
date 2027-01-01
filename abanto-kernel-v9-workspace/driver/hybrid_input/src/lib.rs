@@ -23,7 +23,7 @@ use abanto_abi::{
     KEY_EXT_TAB, KEY_EXT_UP, KEY_MOD_ALT, KEY_MOD_CTRL, KEY_MOD_NUMLOCK, KEY_MOD_SHIFT,
     KEY_MOD_SUPER, KEY_NUMPAD_0, KEY_NUMPAD_1, KEY_NUMPAD_2, KEY_NUMPAD_3, KEY_NUMPAD_4,
     KEY_NUMPAD_5, KEY_NUMPAD_6, KEY_NUMPAD_7, KEY_NUMPAD_8, KEY_NUMPAD_9, KEY_NUMPAD_ADD,
-    KEY_NUMPAD_DIV, KEY_NUMPAD_DOT, KEY_NUMPAD_MUL, KEY_NUMPAD_SUB, MAX_LIVE_SLOTS,
+    KEY_NUMPAD_DIV, KEY_NUMPAD_DOT, KEY_NUMPAD_MUL, KEY_NUMPAD_SUB,
 };
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
@@ -413,9 +413,10 @@ fn bind_from_live_registry(reg: &LiveDeviceRegistry) -> u32 {
     let mut i2c_ctrl_tok = 0u64;
     let mut i2c_ctrl_slot = 0u32;
 
+    let slots = reg.slots_slice();
     let mut i = 0usize;
-    while i < MAX_LIVE_SLOTS {
-        let s = &reg.slots[i];
+    while i < slots.len() {
+        let s = &slots[i];
         if s.lifecycle == DeviceLifecycleState::Empty
             || s.lifecycle == DeviceLifecycleState::Quarantined
             || s.capability_token == 0

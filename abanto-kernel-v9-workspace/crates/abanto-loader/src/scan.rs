@@ -11,7 +11,7 @@ use abanto_abi::{
     DeviceResource, DiscoveryBusSource, HardwareNode, IsaKind, LiveDeviceRegistry, MmioBar,
     PciSegmentDesc, ResFlags, SavedHardwareProfile, UniversalDevice, UniversalDeviceSlot,
     LIVE_REGISTRY_MAGIC, LIVE_REGISTRY_VERSION, MAX_ACPI_TABLES, MAX_HARDWARE_NODES,
-    MAX_LIVE_SLOTS, MAX_MMIO_BARS, MAX_PCIE_SEGMENTS, MAX_UNIVERSAL_DEVICES, AHWP9_MAGIC,
+    MAX_MMIO_BARS, MAX_PCIE_SEGMENTS, MAX_UNIVERSAL_DEVICES, AHWP9_MAGIC,
 };
 use core::cell::UnsafeCell;
 use core::ptr::{copy_nonoverlapping, read_unaligned, read_volatile, write_bytes, write_volatile};
@@ -1876,6 +1876,76 @@ fn validate_resource_whitelist(bar: &DeviceBarResource, handoff: &BootHandoff) -
     true
 }
 
+/// Validates a raw `DeviceResource` from `BootHandoff` in-place (zero `DeviceBarResource` stack copy).
+fn validate_resource_whitelist_raw(bar: &DeviceResource, handoff: &BootHandoff) -> bool {
+    if bar.active == 0 || bar.size == 0 {
+        return false;
+    }
+    if bar.is_io != 0 {
+        return bar.phys_addr >= 1 && bar.phys_addr.saturating_add(bar.size) <= 0x1_0000;
+    }
+    let end = match bar.phys_addr.checked_add(bar.size) {
+        Some(e) if bar.phys_addr != 0 => e,
+        _ => return false,
+    };
+    let fb = handoff.fb;
+    if fb.phys_addr != 0 && fb.size_bytes != 0 {
+        let fb_end = fb.phys_addr.saturating_add(fb.size_bytes);
+        if bar.phys_addr >= fb.phys_addr && end <= fb_end {
+            return true;
+        }
+    }
+    let mut i = 0usize;
+    let cnt = handoff.region_count.min(handoff.regions.len());
+    while i < cnt {
+        let r = &handoff.regions[i];
+        if r.kind == 1 && r.length != 0 {
+            let rend = r.base.saturating_add(r.length);
+            if bar.phys_addr >= r.base && end <= rend {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Formats `[S4.0a3] Populated N devices\r\n` into a caller-supplied stack buffer without heap allocation.
+fn format_populated_msg(buf: &mut [u8; 40], count: u32) -> &[u8] {
+    let prefix = b"[S4.0a3] Populated ";
+    let suffix = b" devices\r\n";
+    let mut pos = 0usize;
+    while pos < prefix.len() && pos < buf.len() {
+        buf[pos] = prefix[pos];
+        pos += 1;
+    }
+    let mut digits = [0u8; 10];
+    let mut dlen = 0usize;
+    let mut n = count;
+    if n == 0 {
+        digits[0] = b'0';
+        dlen = 1;
+    } else {
+        while n > 0 && dlen < digits.len() {
+            digits[dlen] = b'0' + (n % 10) as u8;
+            n /= 10;
+            dlen += 1;
+        }
+    }
+    while dlen > 0 && pos < buf.len() {
+        dlen -= 1;
+        buf[pos] = digits[dlen];
+        pos += 1;
+    }
+    let mut s = 0usize;
+    while s < suffix.len() && pos < buf.len() {
+        buf[pos] = suffix[s];
+        pos += 1;
+        s += 1;
+    }
+    &buf[..pos]
+}
+
 /// Computes a deterministic SHA-256 board signature binding the saved profile to this machine.
 pub fn compute_board_signature(handoff: &BootHandoff, prof: &SavedHardwareProfile) -> [u8; 32] {
     let mut buf = [0u8; 128];
@@ -1904,16 +1974,38 @@ pub fn compute_board_signature(handoff: &BootHandoff, prof: &SavedHardwareProfil
     sha256_digest(&buf)
 }
 
-/// Computes the HMAC-SHA256 integrity tag over the `LiveDeviceRegistry` payload.
+/// Counts valid discovered devices in `handoff` after checking base pointer and alignment.
+pub fn count_discovered_devices(handoff: &BootHandoff) -> usize {
+    let dev_ptr = handoff.devices.as_ptr();
+    let dev_align = core::mem::align_of::<UniversalDevice>();
+    if dev_ptr.is_null() || (dev_ptr as usize) < 0x1000 || (dev_ptr as usize) % dev_align != 0 {
+        return 0;
+    }
+    (handoff.device_count as usize).min(MAX_UNIVERSAL_DEVICES)
+}
+
+/// Computes the HMAC-SHA256 integrity tag over the dynamic `LiveDeviceRegistry` payload (`total_bytes`).
 fn compute_registry_hmac(reg: &LiveDeviceRegistry) -> [u8; 32] {
-    let mut key = [0u8; 46];
+    let mut key = [0u8; 62];
     key[..32].copy_from_slice(&reg.board_signature);
     key[32..46].copy_from_slice(b"ABANTO-LDR2-V2");
-    // Hash immutable metadata + slots region (offset 96..67728)
+    key[46..50].copy_from_slice(&reg.capacity.to_le_bytes());
+    key[50..54].copy_from_slice(&reg.total_bytes.to_le_bytes());
+    key[54..58].copy_from_slice(&reg.active_count.to_le_bytes());
+    key[58..62].copy_from_slice(&reg.recovery_level.to_le_bytes());
     let start = (&reg.cpu_topology as *const CpuTopologySummary).cast::<u8>();
-    let len = core::mem::size_of::<CpuTopologySummary>()
-        + core::mem::size_of::<[UniversalDeviceSlot; MAX_LIVE_SLOTS]>();
-    // SAFETY: `cpu_topology` and `slots` are contiguous inside `#[repr(C)] LiveDeviceRegistry`.
+    let base = (reg as *const LiveDeviceRegistry).cast::<u8>();
+    let hdr_off = (start as usize).saturating_sub(base as usize);
+    let total = reg.total_bytes as usize;
+    let Some(min_total) = LiveDeviceRegistry::total_bytes_for_capacity(reg.capacity as usize) else {
+        return [0u8; 32];
+    };
+    if total < min_total || hdr_off >= total {
+        return [0u8; 32];
+    }
+    let len = total - hdr_off;
+    // SAFETY: Caller allocated `total_bytes >= size_of::<LiveDeviceRegistry>() + capacity * size_of::<UniversalDeviceSlot>()`
+    // as contiguous memory starting at `reg`; `hdr_off..total` covers `cpu_topology` through all dynamic slots.
     let body = unsafe { core::slice::from_raw_parts(start, len) };
     hmac_sha256(&key, body)
 }
@@ -1932,56 +2024,75 @@ pub fn verify_live_registry_hmac(reg: &LiveDeviceRegistry) -> bool {
     ct_eq_32(&expected, &reg.hmac_signature)
 }
 
-/// Populates the HAL `LiveDeviceRegistry` ("LDR2" v2) in-place without sealing HMAC.
-/// Callers must invoke `seal_live_registry(reg)` afterwards before exposing the registry.
-pub fn populate_live_registry_unsealed(
+/// Populates the dynamically-allocated HAL `LiveDeviceRegistry` ("LDR2" v2) in-place without sealing HMAC,
+/// validating `handoff.devices` alignment/bounds and emitting progress checkpoints via `log`.
+/// Never calls `probe_direct_ps2_i8042` and performs zero port I/O or MMIO accesses.
+pub fn populate_live_registry_unsealed_logged<F: FnMut(&[u8])>(
     reg: &mut LiveDeviceRegistry,
     handoff: &BootHandoff,
     prof: &SavedHardwareProfile,
     boot_attempts: u32,
     last_probed_slot: u32,
+    mut log: F,
 ) {
+    let cap = reg.capacity;
+    let total_bytes = reg.total_bytes;
+    let Some(min_total) = LiveDeviceRegistry::total_bytes_for_capacity(cap as usize) else {
+        return;
+    };
+    if (total_bytes as usize) < min_total {
+        return;
+    }
     let prev_gen = reg.generation_seq.load(Ordering::Acquire);
-    // Zero entire 66 KiB registry in-place (never construct `LiveDeviceRegistry` or `UniversalDeviceSlot` by value on stack).
+    // Zero full dynamic registry (header + all `capacity` contiguous slots) in-place.
     unsafe {
         write_bytes(
             (reg as *mut LiveDeviceRegistry).cast::<u8>(),
             0,
-            core::mem::size_of::<LiveDeviceRegistry>(),
+            total_bytes as usize,
         );
     }
 
-    reg.magic = LIVE_REGISTRY_MAGIC;
-    reg.version = LIVE_REGISTRY_VERSION;
-    reg.boot_attempts = boot_attempts;
-    reg.last_probed_slot = last_probed_slot;
-    reg.recovery_level = match boot_attempts {
+    let recovery_level = match boot_attempts {
         0 => 0, // Stage 0: normal fast-boot verified profile
         1 => 1, // Stage 1: full dual-source rescan
         2 => 2, // Stage 2: quarantine last_probed_slot
         _ => 3, // Stage 3: safe-mode minimal boot
     };
+    reg.magic = LIVE_REGISTRY_MAGIC;
+    reg.version = LIVE_REGISTRY_VERSION;
+    reg.capacity = cap;
+    reg.total_bytes = total_bytes;
+    reg.active_count = 0;
+    reg.boot_attempts = boot_attempts;
+    reg.last_probed_slot = last_probed_slot;
+    reg.recovery_level = recovery_level;
     reg.board_signature = compute_board_signature(handoff, prof);
-    reg.cpu_topology = CpuTopologySummary {
-        isa_id: prof.isa as u32,
-        logical_cores: prof.smp_cpu_count.max(1) as u16,
-        package_count: 1,
-        timer_freq_hz: 0,
-        intc_base: prof.intc_base,
-        timer_base: prof.timer_base,
-        ecam_base: prof.ecam_base,
-        features: 0,
-    };
+    reg.cpu_topology.isa_id = prof.isa as u32;
+    reg.cpu_topology.logical_cores = prof.smp_cpu_count.max(1) as u16;
+    reg.cpu_topology.package_count = 1;
+    reg.cpu_topology.timer_freq_hz = 0;
+    reg.cpu_topology.intc_base = prof.intc_base;
+    reg.cpu_topology.timer_base = prof.timer_base;
+    reg.cpu_topology.ecam_base = prof.ecam_base;
+    reg.cpu_topology.features = 0;
 
-    let dev_cnt = (handoff.device_count as usize).min(MAX_LIVE_SLOTS).min(MAX_UNIVERSAL_DEVICES);
     let gen_seq = prev_gen.wrapping_add(1).max(1);
     reg.generation_seq.store(gen_seq, Ordering::Release);
 
+    // Validate `handoff.devices` base pointer, alignment, and dynamic capacity bounds before slicing.
+    let dev_cnt = count_discovered_devices(handoff).min(cap as usize);
+    let devices = &handoff.devices[..dev_cnt];
+
+    log(b"[S4.0a2] Copying devices\r\n");
+
     let mut active = 0u32;
+    let slots = reg.slots_mut_slice();
+    let copy_cnt = devices.len().min(slots.len());
     let mut i = 0usize;
-    while i < dev_cnt {
-        let ud = &handoff.devices[i];
-        let slot = &mut reg.slots[i];
+    while i < copy_cnt {
+        let ud = &devices[i];
+        let slot = &mut slots[i];
         slot.bus_source = match ud.bus_type {
             BusType::Unknown => DiscoveryBusSource::Unknown,
             BusType::PCIe => DiscoveryBusSource::Pcie,
@@ -2001,7 +2112,14 @@ pub fn populate_live_registry_unsealed(
         slot.bus = ud.bus;
         slot.device = ud.device;
         slot.function = ud.function;
-        slot.raw_identifier = ud.raw_identifier;
+        // SAFETY: `ud.raw_identifier` and `slot.raw_identifier` are distinct 64-byte arrays.
+        unsafe {
+            copy_nonoverlapping(
+                ud.raw_identifier.as_ptr(),
+                slot.raw_identifier.as_mut_ptr(),
+                slot.raw_identifier.len(),
+            );
+        }
         if ud.bus_type == BusType::AcpiDevice || ud.bus_type == BusType::DTBPlatform {
             slot.i2c_slave_addr = ud.subsystem_id;
             if ud.bus_type == BusType::DTBPlatform {
@@ -2016,18 +2134,16 @@ pub fn populate_live_registry_unsealed(
         let b_in = (ud.bar_count as usize).min(6).min(MAX_MMIO_BARS);
         let mut b = 0usize;
         while b < b_in {
-            let src_b = ud.bars[b];
-            let cand = DeviceBarResource {
-                phys_addr: src_b.phys_addr,
-                size: src_b.size,
-                flags: src_b.flags,
-                is_io: src_b.is_io,
-                is_64bit: src_b.is_64bit,
-                is_prefetchable: src_b.is_prefetchable,
-                active: src_b.active,
-            };
-            if validate_resource_whitelist(&cand, handoff) {
-                slot.bars[b_out as usize] = cand;
+            let src_b = &ud.bars[b];
+            if validate_resource_whitelist_raw(src_b, handoff) {
+                let dst_b = &mut slot.bars[b_out as usize];
+                dst_b.phys_addr = src_b.phys_addr;
+                dst_b.size = src_b.size;
+                dst_b.flags = src_b.flags;
+                dst_b.is_io = src_b.is_io;
+                dst_b.is_64bit = src_b.is_64bit;
+                dst_b.is_prefetchable = src_b.is_prefetchable;
+                dst_b.active = src_b.active;
                 b_out += 1;
             }
             b += 1;
@@ -2038,8 +2154,8 @@ pub fn populate_live_registry_unsealed(
             || ud.class_code == 0x07
             || ud.class_code == 0x01
             || (ud.class_code == 0x09 && ud.bus_type == BusType::LegacyIsa);
-        let quarantined = (reg.recovery_level == 2 && (i as u32) == last_probed_slot)
-            || (reg.recovery_level >= 3 && !is_essential);
+        let quarantined = (recovery_level == 2 && (i as u32) == last_probed_slot)
+            || (recovery_level >= 3 && !is_essential);
 
         if quarantined {
             slot.lifecycle = DeviceLifecycleState::Quarantined;
@@ -2059,6 +2175,27 @@ pub fn populate_live_registry_unsealed(
     }
 
     reg.active_count = active;
+    let mut msg_buf = [0u8; 40];
+    log(format_populated_msg(&mut msg_buf, active));
+}
+
+/// Populates the HAL `LiveDeviceRegistry` ("LDR2" v2) in-place without sealing HMAC.
+/// Callers must invoke `seal_live_registry(reg)` afterwards before exposing the registry.
+pub fn populate_live_registry_unsealed(
+    reg: &mut LiveDeviceRegistry,
+    handoff: &BootHandoff,
+    prof: &SavedHardwareProfile,
+    boot_attempts: u32,
+    last_probed_slot: u32,
+) {
+    populate_live_registry_unsealed_logged(
+        reg,
+        handoff,
+        prof,
+        boot_attempts,
+        last_probed_slot,
+        |_| {},
+    );
 }
 
 /// Populates the HAL `LiveDeviceRegistry` ("LDR2" v2) with dynamic capability minting,
