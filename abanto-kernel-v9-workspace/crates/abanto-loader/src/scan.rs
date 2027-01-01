@@ -1024,6 +1024,11 @@ fn parse_dtb_full(dtb_phys: u64, handoff: &mut BootHandoff, prof: &mut SavedHard
                 }
 
                 if depth < scopes.len() {
+                    let parent_is_i2c = depth > 0
+                        && slice_contains_any(
+                            &scopes[depth - 1].compat[..scopes[depth - 1].compat_len],
+                            &[b"i2c"],
+                        );
                     let sc = &mut scopes[depth];
                     unsafe { write_bytes((sc as *mut DtbNodeScope).cast::<u8>(), 0, core::mem::size_of::<DtbNodeScope>()) };
                     sc.path_start = prev_path_used;
@@ -1040,11 +1045,7 @@ fn parse_dtb_full(dtb_phys: u64, handoff: &mut BootHandoff, prof: &mut SavedHard
                     sc.is_chosen = name_slice == b"chosen";
                     sc.is_aliases = name_slice == b"aliases";
                     sc.is_pcie = name_slice.starts_with(b"pcie@") || name_slice.starts_with(b"pci@");
-                    sc.is_i2c_child = depth > 0
-                        && slice_contains_any(
-                            &scopes[depth - 1].compat[..scopes[depth - 1].compat_len],
-                            &[b"i2c"],
-                        );
+                    sc.is_i2c_child = parent_is_i2c;
                     depth += 1;
                 }
             }
