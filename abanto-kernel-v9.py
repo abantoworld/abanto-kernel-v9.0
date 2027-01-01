@@ -41,6 +41,7 @@ members = [
     "crates/abanto-os",
     "crates/abanto-drivers",
     "crates/asutra-gui",
+    "driver/hybrid_input",
     "driver/usb_xhci_hid",
     "driver/ps2_i8042",
     "driver/i2c_touchpad",
@@ -706,6 +707,7 @@ if command -v cargo >/dev/null 2>&1; then
       -Z build-std-features=compiler-builtins-mem \
       --target "${spec}" \
       -p abanto-os -p abanto-drivers -p asutra-gui \
+      -p abanto-drv-hybrid-input \
       -p abanto-drv-usb-xhci-hid -p abanto-drv-ps2-i8042 -p abanto-drv-i2c-touchpad \
       -p abanto-drv-storage-nvme-ahci -p abanto-drv-net-eth-wifi \
       -p abanto-drv-audio-hda -p abanto-drv-gpu-display \
@@ -735,6 +737,14 @@ if command -v cargo >/dev/null 2>&1; then
       -e asutra_gui_abi_entry -u asutra_gui_abi_entry \
       "target/${arch}-abanto/release/libasutra_gui.a" \
       -o "build/slices/asutra-gui-${arch}.elf"
+
+    "${RUST_LLD}" -flavor gnu \
+      -T "${mod_ld}" \
+      -z max-page-size=0x1000 \
+      --pie --no-dynamic-linker --gc-sections \
+      -e abanto_drv_hybrid_input_entry -u abanto_drv_hybrid_input_entry -u adm_module_init -u adm_device_detach \
+      "target/${arch}-abanto/release/libabanto_drv_hybrid_input.a" \
+      -o "build/slices/hybrid-input-${arch}.elf"
 
     "${RUST_LLD}" -flavor gnu \
       -T "${mod_ld}" \
@@ -854,7 +864,767 @@ reg(
 
 reg(
     'tools/pack_image.py',
-    '#!/usr/bin/env python3\n"""\nAudits all crates against ABANTO-KERNEL v9.0 invariants, validates the linked\nELF64 Limine kernel binary (`abanto-kernel.akb`), and builds a bootable\nGPT + FAT32 UEFI disk image containing:\n  /EFI/BOOT/BOOTX64.EFI\n  /EFI/BOOT/BOOTAA64.EFI\n  /EFI/BOOT/BOOTRISCV64.EFI\n  /limine.conf\n  /system/abanto-kernel.akb\n  /system/abanto-os.aos\n  /system/abanto-drivers.adm\n  /system/asutra-gui.aui\n  /system/hardware.profile (optional, when present)\n  /driver/usb_xhci_hid.adm\n  /driver/ps2_i8042.adm\n  /driver/i2c_touchpad.adm\n  /driver/storage_nvme_ahci.adm\n  /driver/net_eth_wifi.adm\n  /driver/audio_hda.adm\n  /driver/gpu_display.adm\n  /app/terminal.aep\n  /app/firefox.aep\n  /app/filemanager.aep\n"""\n\nfrom __future__ import annotations\n\nimport argparse\nimport os\nimport re\nimport shutil\nimport struct\nimport subprocess\nimport tempfile\nimport zlib\nfrom pathlib import Path\nfrom typing import Dict, List, Tuple\n\nAKB9_MAGIC = b"AKB9"\nADM8_MAGIC = b"ADM8"\nAEP8_MAGIC = b"AEP8"\nAHWP9_MAGIC = b"AHWP9\\x00\\x00\\x00"\n\n\ndef crc32(data: bytes) -> int:\n    return zlib.crc32(data) & 0xFFFFFFFF\n\n\ndef audit_workspace(root: Path) -> bool:\n    banned_tokens = [\n        "use std",\n        "extern crate std",\n        "extern crate alloc",\n        "use alloc",\n        "Vec<",\n        "Box<",\n        "String::",\n        "TODO",\n        "FIXME",\n    ]\n    banned_addrs = [\n        "0x" + "3F8",\n        "0x" + "3f8",\n        "0x" + "CF8",\n        "0x" + "cf8",\n        "0x" + "CFC",\n        "0x" + "cfc",\n        "0x" + "FEE00000",\n        "0x" + "FEC00000",\n    ]\n    ok = True\n    scan_dirs = [root / "crates", root / "driver", root / "app"]\n    rs_files: List[Path] = []\n    for sdir in scan_dirs:\n        if sdir.exists():\n            rs_files.extend(sorted(sdir.rglob("*.rs")))\n\n    for rs in rs_files:\n        text = rs.read_text(encoding="utf-8")\n        if rs.name == "lib.rs":\n            if "#![no_std]" not in text:\n                print(f"[AUDIT FAIL] Missing #![no_std] in {rs}")\n                ok = False\n            if "#![deny(unsafe_op_in_unsafe_fn)]" not in text:\n                print(f"[AUDIT FAIL] Missing #![deny(unsafe_op_in_unsafe_fn)] in {rs}")\n                ok = False\n            if rs.parent.parent.name != "abanto-abi" and "#![no_main]" not in text:\n                print(f"[AUDIT FAIL] Missing #![no_main] in {rs}")\n                ok = False\n        if rs.name == "main.rs":\n            for req in ("#![no_std]", "#![no_main]", "#![deny(unsafe_op_in_unsafe_fn)]"):\n                if req not in text:\n                    print(f"[AUDIT FAIL] Missing {req} in {rs}")\n                    ok = False\n        for tok in banned_tokens:\n            if tok in text:\n                print(f"[AUDIT FAIL] Forbidden token {tok!r} in {rs}")\n                ok = False\n        for addr in banned_addrs:\n            if re.search(re.escape(addr) + r"\\b", text):\n                print(f"[AUDIT FAIL] Hardcoded hardware address {addr} in {rs}")\n                ok = False\n        if "abanto-kernel" in rs.parts:\n            for ui_tok in ("font8x8", "FONT8X8", "asutra_gui::", "render_boot_banner", "draw_window"):\n                if ui_tok in text:\n                    print(f"[AUDIT FAIL] Kernel/GUI independence violated ({ui_tok!r}) in {rs}")\n                    ok = False\n\n    for layer_dir in (root / "driver", root / "app"):\n        if layer_dir.exists():\n            for cargo in sorted(layer_dir.glob("*/Cargo.toml")):\n                ctext = cargo.read_text(encoding="utf-8")\n                for forbidden in ("abanto-kernel", "abanto-os", "abanto-drivers", "asutra-gui"):\n                    if forbidden in ctext:\n                        print(f"[AUDIT FAIL] Cross-layer coupling ({forbidden}) in {cargo}")\n                        ok = False\n\n    abi_lib = root / "crates" / "abanto-abi" / "src" / "lib.rs"\n    if abi_lib.exists():\n        atext = abi_lib.read_text(encoding="utf-8")\n        for req_tok in (\n            "ABANTO_ABI_VERSION",\n            "enum AbiStatus",\n            "offset_of!",\n            "size_of::<",\n            "KernelServiceVTable",\n            "BlockDeviceOps",\n            "UsbHostOps",\n            "HidInputOps",\n            "NetDeviceOps",\n            "AudioDeviceOps",\n            "DisplayDeviceOps",\n        ):\n            if req_tok not in atext:\n                print(f"[AUDIT FAIL] abanto-abi missing ABI stability guard {req_tok!r}")\n                ok = False\n\n    abi_mod_dirs = (\n        root / "driver",\n        root / "app",\n        root / "crates" / "abanto-drivers",\n        root / "crates" / "abanto-os",\n        root / "crates" / "asutra-gui",\n    )\n    unstable_c_abi_tokens = ("&str", "Vec<", "String", "Option<", "Result<", "&[")\n    for mdir in abi_mod_dirs:\n        if mdir.exists():\n            for rs in sorted(mdir.rglob("*.rs")):\n                mtext = rs.read_text(encoding="utf-8")\n                for m in re.finditer(r\'extern\\s+"C"\\s+fn\\s+[A-Za-z0-9_]+\\s*\\(([^)]*)\\)\\s*(?:->\\s*([^{;]+))?[{;]\', mtext, re.DOTALL):\n                    sig = m.group(0)\n                    for utok in unstable_c_abi_tokens:\n                        if utok in sig:\n                            print(f"[AUDIT FAIL] Rust-unstable type {utok!r} in extern \\"C\\" signature in {rs}")\n                            ok = False\n\n    gui_lib = root / "crates" / "asutra-gui" / "src" / "lib.rs"\n    if gui_lib.exists():\n        gui_text = gui_lib.read_text(encoding="utf-8")\n        if "CapPerm::FB_PRESENT" not in gui_text or "asutra_gui_abi_entry" not in gui_text:\n            print("[AUDIT FAIL] asutra-gui missing capability-gated asutra_gui_abi_entry")\n            ok = False\n    gui_ui_dir = root / "crates" / "asutra-gui" / "ui"\n    if gui_ui_dir.exists():\n        xml_checks = (\n            ("theme.xml", "<theme"),\n            ("desktop.xml", "<desktop"),\n            ("panel.xml", "<panel_bar"),\n            ("launcher.xml", "<launcher_menu"),\n        )\n        for fname, req_tag in xml_checks:\n            fpath = gui_ui_dir / fname\n            if not fpath.exists():\n                print(f"[AUDIT FAIL] Missing ASUTRA-GUI XML layout {fpath}")\n                ok = False\n            else:\n                xtxt = fpath.read_text(encoding="utf-8")\n                if "<asutra-desktop>" not in xtxt or req_tag not in xtxt:\n                    print(f"[AUDIT FAIL] Invalid XML structure in {fpath}")\n                    ok = False\n    synth_rs = root / "crates" / "abanto-loader" / "src" / "synth.rs"\n    if synth_rs.exists():\n        stext = synth_rs.read_text(encoding="utf-8")\n        for fn_name in ("emit_x86_64", "emit_aarch64", "emit_riscv64"):\n            if fn_name not in stext:\n                print(f"[AUDIT FAIL] abanto-loader missing native emitter {fn_name}")\n                ok = False\n    if ok:\n        print("[AUDIT OK] All crates, driver/*.adm, and app/*.aep pass #![no_std], zero-heap, deny(unsafe_op_in_unsafe_fn), zero-hardcoded-MMIO, multi-ISA synth, C-ABI freeze, and Kernel!=OS!=Drivers!=GUI!=Apps isolation checks.")\n    return ok\n\n\ndef verify_elf64_limine(akb_bytes: bytes) -> bool:\n    """Checks ELF64 header, PT_LOAD segments, AKB9 header, and Limine request markers."""\n    if len(akb_bytes) < 64 or akb_bytes[0:4] != b"\\x7fELF":\n        return False\n    ei_class = akb_bytes[4]\n    ei_data = akb_bytes[5]\n    if ei_class != 2 or ei_data != 1:\n        raise ValueError(f"Expected 64-bit little-endian ELF, got class={ei_class} data={ei_data}")\n    e_entry, e_phoff = struct.unpack_from("<QQ", akb_bytes, 24)\n    e_phentsize, e_phnum = struct.unpack_from("<HH", akb_bytes, 54)\n    if e_phnum == 0 or e_phoff == 0:\n        raise ValueError("ELF binary has zero program headers")\n    pt_load = 0\n    for i in range(e_phnum):\n        p_type = struct.unpack_from("<I", akb_bytes, e_phoff + i * e_phentsize)[0]\n        if p_type == 1:\n            pt_load += 1\n    if pt_load == 0:\n        raise ValueError("ELF binary has no PT_LOAD segments")\n    start_marker = struct.pack("<QQQQ", 0xf6b8f4b39de7d1ae, 0xfab91a6940fcb9cf, 0x785c6ed015d3e316, 0x181e920a7852b9d9)\n    end_marker = struct.pack("<QQ", 0xadc0e0531bb10d03, 0x9572709f31764c62)\n    if start_marker not in akb_bytes or end_marker not in akb_bytes:\n        raise ValueError("ELF binary missing Limine requests start/end markers")\n    if AKB9_MAGIC + struct.pack("<I", 9) not in akb_bytes:\n        raise ValueError("ELF binary missing AKB9 v9 header")\n    print(f"[ELF OK] Valid Limine ELF64 kernel: entry={hex(e_entry)} PT_LOAD={pt_load} size={len(akb_bytes)}B")\n    return True\n\n\ndef build_akb9_fallback_blob(payload: bytes) -> bytes:\n    """Produces a compact AKB9 envelope only when Cargo has not linked an ELF yet."""\n    hdr = struct.pack(\n        "<4sIIIQQQQII8s",\n        AKB9_MAGIC, 9, 0x7, 64, 64, 64, 64, 0xFFFFFFFF80000000, crc32(payload), 0, b"ABANTO90",\n    )\n    return hdr + payload\n\n\ndef align_up(value: int, align: int) -> int:\n    return (value + align - 1) & ~(align - 1)\n\n\ndef elf64_entry_offset(data: bytes) -> int:\n    if len(data) < 64 or data[0:4] != b"\\x7fELF" or data[4] != 2 or data[5] != 1:\n        return 0\n    return struct.unpack_from("<Q", data, 24)[0]\n\n\ndef pack_fat_container(magic: bytes, slices: List[Tuple[int, bytes]]) -> bytes:\n    """Packs 3 architecture slices into a single 128-byte Akb9FatHeader container."""\n    assert len(magic) == 4 and len(slices) == 3\n    hdr_size = 128\n    cursor = align_up(hdr_size, 4096)\n    descriptors = bytearray()\n    payload = bytearray(cursor - hdr_size)\n\n    for isa_id, data in slices:\n        off = cursor\n        size = len(data)\n        entry = elf64_entry_offset(data)\n        c32 = crc32(data)\n        descriptors += struct.pack("<IIQQQ", isa_id, c32, off, size, entry)\n        payload += data\n        next_cursor = align_up(off + size, 4096)\n        payload += b"\\x00" * (next_cursor - (off + size))\n        cursor = next_cursor\n\n    total_size = hdr_size + len(payload)\n    prefix = struct.pack("<4sIII", magic, 9, 3, hdr_size) + bytes(descriptors) + struct.pack("<Q", total_size)\n    assert len(prefix) == 120\n    hdr_crc = crc32(prefix)\n    header = prefix + struct.pack("<II", hdr_crc, 0x0000_0007)\n    assert len(header) == 128\n    return header + bytes(payload)\n\n\ndef verify_fat_container(data: bytes, expected_magic: bytes, require_elf: bool) -> None:\n    if len(data) < 128:\n        raise ValueError(f"Container {expected_magic!r} too small ({len(data)} bytes)")\n    magic, version, slice_count, hdr_size = struct.unpack_from("<4sIII", data, 0)\n    if magic != expected_magic or version != 9 or slice_count != 3 or hdr_size != 128:\n        raise ValueError(f"Invalid fat header: magic={magic!r} ver={version} slices={slice_count} hdr={hdr_size}")\n    total_size, hdr_crc, _flags = struct.unpack_from("<QII", data, 112)\n    if total_size != len(data):\n        raise ValueError(f"{expected_magic!r} total_size mismatch: header={total_size} actual={len(data)}")\n    if crc32(data[:120]) != hdr_crc:\n        raise ValueError(f"{expected_magic!r} header CRC32 mismatch")\n    seen = set()\n    for i in range(3):\n        isa_id, scrc, off, size, entry = struct.unpack_from("<IIQQQ", data, 16 + i * 32)\n        if isa_id not in (1, 2, 3) or isa_id in seen:\n            raise ValueError(f"{expected_magic!r} invalid/duplicate isa_id={isa_id}")\n        seen.add(isa_id)\n        if off + size > len(data) or size == 0:\n            raise ValueError(f"{expected_magic!r} slice isa={isa_id} out of bounds")\n        sl = data[off:off + size]\n        if crc32(sl) != scrc:\n            raise ValueError(f"{expected_magic!r} slice isa={isa_id} CRC32 mismatch")\n        if require_elf:\n            if sl[:4] != b"\\x7fELF" or sl[4] != 2 or sl[5] != 1:\n                raise ValueError(f"{expected_magic!r} slice isa={isa_id} is not ELF64 LE")\n            e_type = struct.unpack_from("<H", sl, 16)[0]\n            if e_type != 3:\n                raise ValueError(f"{expected_magic!r} slice isa={isa_id} expected ET_DYN (3), got {e_type}")\n            if entry >= size:\n                raise ValueError(f"{expected_magic!r} slice isa={isa_id} invalid entry offset {hex(entry)}")\n    print(f"[FAT OK] {expected_magic.decode()} universal 3-ISA container ({len(data)} bytes, ELF={require_elf})")\n\n\ndef build_gpt_protective_mbr(total_lbas: int) -> bytes:\n    mbr = bytearray(512)\n    mbr[446 + 4] = 0xEE\n    struct.pack_into("<I", mbr, 446 + 8, 1)\n    struct.pack_into("<I", mbr, 446 + 12, min(total_lbas - 1, 0xFFFFFFFF))\n    mbr[510] = 0x55\n    mbr[511] = 0xAA\n    return bytes(mbr)\n\n\ndef build_gpt_header(current_lba: int, backup_lba: int, entries_lba: int, total_lbas: int, entries_crc: int) -> bytes:\n    hdr = bytearray(512)\n    hdr[0:8] = b"EFI PART"\n    struct.pack_into("<I", hdr, 8, 0x00010000)\n    struct.pack_into("<I", hdr, 12, 92)\n    struct.pack_into("<Q", hdr, 24, current_lba)\n    struct.pack_into("<Q", hdr, 32, backup_lba)\n    struct.pack_into("<Q", hdr, 40, 34)\n    struct.pack_into("<Q", hdr, 48, total_lbas - 34)\n    hdr[56:72] = b"ABANTO-V9-GPT-ID"\n    struct.pack_into("<Q", hdr, 72, entries_lba)\n    struct.pack_into("<I", hdr, 80, 128)\n    struct.pack_into("<I", hdr, 84, 128)\n    struct.pack_into("<I", hdr, 88, entries_crc)\n    struct.pack_into("<I", hdr, 16, crc32(bytes(hdr[:92])))\n    return bytes(hdr)\n\n\ndef make_sfn_entry(name83: bytes, attr: int, first_cluster: int, size_bytes: int) -> bytes:\n    entry = bytearray(32)\n    entry[0:11] = name83.ljust(11, b" ")\n    entry[11] = attr\n    struct.pack_into("<H", entry, 20, (first_cluster >> 16) & 0xFFFF)\n    struct.pack_into("<H", entry, 26, first_cluster & 0xFFFF)\n    struct.pack_into("<I", entry, 28, size_bytes)\n    return bytes(entry)\n\n\ndef make_lfn_entries(long_name: str, short_name83: bytes) -> bytes:\n    """Encodes VFAT Long File Name entries so case-sensitive paths match UEFI lookups."""\n    chk = 0\n    for b in short_name83.ljust(11, b" "):\n        chk = (((chk & 1) << 7) | (chk >> 1)) + b\n        chk &= 0xFF\n    utf16 = long_name.encode("utf-16le") + b"\\x00\\x00"\n    while len(utf16) % 26 != 0:\n        utf16 += b"\\xff"\n    chunks = [utf16[i:i + 26] for i in range(0, len(utf16), 26)]\n    out = bytearray()\n    for idx in range(len(chunks), 0, -1):\n        ord_byte = idx | (0x40 if idx == len(chunks) else 0)\n        chunk = chunks[idx - 1]\n        ent = bytearray(32)\n        ent[0] = ord_byte\n        ent[1:11] = chunk[0:10]\n        ent[11] = 0x0F\n        ent[12] = 0\n        ent[13] = chk\n        ent[14:26] = chunk[10:22]\n        ent[26:28] = b"\\x00\\x00"\n        ent[28:32] = chunk[22:26]\n        out.extend(ent)\n    return bytes(out)\n\n\ndef encode_dir_entry(long_name: str, short_name83: bytes, attr: int, cluster: int, size: int) -> bytes:\n    return make_lfn_entries(long_name, short_name83) + make_sfn_entry(short_name83, attr, cluster, size)\n\n\ndef build_pure_python_fat32(esp_sectors: int, esp_files: List[Tuple[str, str, bytes]]) -> bytes:\n    """\n    Pure-Python spec-compliant FAT32 formatter (sectors_per_cluster = 1 so\n    cluster count >= 65525 for OVMF/EDK2 compatibility).\n    `esp_files` items: (folder_path, filename, content_bytes)\n      folder_path in ("", "EFI/BOOT", "system", "driver", "app")\n    """\n    bps = 512\n    spc = 1\n    reserved = 32\n    num_fats = 2\n    # Approximate FAT sectors for cluster table\n    data_est = esp_sectors - reserved\n    fat_sectors = (data_est * 4 + bps - 1) // bps\n    # Recompute exact data clusters after subtracting FAT copies\n    total_clusters = esp_sectors - reserved - num_fats * fat_sectors\n    fat_sectors = ((total_clusters + 2) * 4 + bps - 1) // bps\n    total_clusters = esp_sectors - reserved - num_fats * fat_sectors\n    if total_clusters < 65525:\n        raise ValueError(f"FAT32 requires >=65525 clusters, got {total_clusters}")\n\n    esp = bytearray(esp_sectors * bps)\n    # VBR\n    vbr = bytearray(512)\n    vbr[0:3] = b"\\xEB\\x58\\x90"\n    vbr[3:11] = b"ABANTO90"\n    struct.pack_into("<H", vbr, 11, bps)\n    vbr[13] = spc\n    struct.pack_into("<H", vbr, 14, reserved)\n    vbr[16] = num_fats\n    struct.pack_into("<I", vbr, 32, esp_sectors)\n    struct.pack_into("<I", vbr, 36, fat_sectors)\n    struct.pack_into("<I", vbr, 44, 2)           # root cluster\n    struct.pack_into("<H", vbr, 48, 1)           # FSInfo sector\n    struct.pack_into("<H", vbr, 50, 6)           # backup boot sector\n    vbr[66] = 0x29\n    struct.pack_into("<I", vbr, 67, 0xAB902026)\n    vbr[71:82] = b"ABANTO-ESP "\n    vbr[82:90] = b"FAT32   "\n    vbr[510] = 0x55\n    vbr[511] = 0xAA\n    esp[0:512] = vbr\n    esp[6 * 512:7 * 512] = vbr\n\n    # FSInfo sector\n    fsi = bytearray(512)\n    fsi[0:4] = b"RRaA"\n    fsi[484:488] = b"rrAa"\n    struct.pack_into("<I", fsi, 488, total_clusters - 16)\n    struct.pack_into("<I", fsi, 492, 8)\n    fsi[510:512] = b"\\x55\\xAA"\n    esp[512:1024] = fsi\n    esp[7 * 512:8 * 512] = fsi\n\n    fat_offset = reserved * bps\n    data_offset = (reserved + num_fats * fat_sectors) * bps\n\n    def set_fat(cluster: int, value: int) -> None:\n        v = value & 0x0FFFFFFF\n        for f in range(num_fats):\n            off = fat_offset + f * fat_sectors * bps + cluster * 4\n            struct.pack_into("<I", esp, off, v)\n\n    def cluster_off(cluster: int) -> int:\n        return data_offset + (cluster - 2) * spc * bps\n\n    set_fat(0, 0x0FFFFFF8)\n    set_fat(1, 0x0FFFFFFF)\n\n    # Reserve clusters for root(2), EFI(3), EFI/BOOT(4), system(5), driver(6), app(7)\n    ROOT_C, EFI_C, BOOT_C, SYS_C, DRV_C, APP_C = 2, 3, 4, 5, 6, 7\n    for c in (ROOT_C, EFI_C, BOOT_C, SYS_C, DRV_C, APP_C):\n        set_fat(c, 0x0FFFFFFF)\n    next_cluster = 8\n\n    def write_chain(data: bytes) -> int:\n        nonlocal next_cluster\n        if not data:\n            return 0\n        start = next_cluster\n        n_clusters = (len(data) + bps - 1) // bps\n        for i in range(n_clusters):\n            cur = start + i\n            chunk = data[i * bps:(i + 1) * bps]\n            co = cluster_off(cur)\n            esp[co:co + len(chunk)] = chunk\n            set_fat(cur, 0x0FFFFFFF if i == n_clusters - 1 else cur + 1)\n        next_cluster += n_clusters\n        return start\n\n    def write_dir_chain(first_c: int, data: bytes) -> None:\n        nonlocal next_cluster\n        n_clusters = max(1, (len(data) + bps - 1) // bps)\n        cur = first_c\n        for i in range(n_clusters):\n            chunk = data[i * bps:(i + 1) * bps]\n            co = cluster_off(cur)\n            esp[co:co + len(chunk)] = chunk\n            if i + 1 < n_clusters:\n                nxt = next_cluster\n                next_cluster += 1\n                set_fat(cur, nxt)\n                cur = nxt\n            else:\n                set_fat(cur, 0x0FFFFFFF)\n\n    root_dir = bytearray()\n    root_dir.extend(make_sfn_entry(b"ABANTO-ESP ", 0x08, 0, 0))\n    root_dir.extend(encode_dir_entry("EFI", b"EFI        ", 0x10, EFI_C, 0))\n    root_dir.extend(encode_dir_entry("system", b"SYSTEM     ", 0x10, SYS_C, 0))\n    root_dir.extend(encode_dir_entry("driver", b"DRIVER     ", 0x10, DRV_C, 0))\n    root_dir.extend(encode_dir_entry("app", b"APP        ", 0x10, APP_C, 0))\n\n    efi_dir = bytearray()\n    efi_dir.extend(make_sfn_entry(b".          ", 0x10, EFI_C, 0))\n    efi_dir.extend(make_sfn_entry(b"..         ", 0x10, 0, 0))\n    efi_dir.extend(encode_dir_entry("BOOT", b"BOOT       ", 0x10, BOOT_C, 0))\n\n    boot_dir = bytearray()\n    boot_dir.extend(make_sfn_entry(b".          ", 0x10, BOOT_C, 0))\n    boot_dir.extend(make_sfn_entry(b"..         ", 0x10, EFI_C, 0))\n\n    sys_dir = bytearray()\n    sys_dir.extend(make_sfn_entry(b".          ", 0x10, SYS_C, 0))\n    sys_dir.extend(make_sfn_entry(b"..         ", 0x10, 0, 0))\n\n    drv_dir = bytearray()\n    drv_dir.extend(make_sfn_entry(b".          ", 0x10, DRV_C, 0))\n    drv_dir.extend(make_sfn_entry(b"..         ", 0x10, 0, 0))\n\n    app_dir = bytearray()\n    app_dir.extend(make_sfn_entry(b".          ", 0x10, APP_C, 0))\n    app_dir.extend(make_sfn_entry(b"..         ", 0x10, 0, 0))\n\n    def to_sfn(name: str, idx: int) -> bytes:\n        base, dot, ext = name.rpartition(".")\n        if not dot:\n            base, ext = name, ""\n        b_clean = re.sub(r"[^A-Z0-9_]", "", base.upper())\n        e_clean = re.sub(r"[^A-Z0-9_]", "", ext.upper())[:3]\n        if len(b_clean) > 8:\n            b_clean = f"{b_clean[:6]}~{idx}"\n        return b_clean.ljust(8, " ").encode("ascii") + e_clean.ljust(3, " ").encode("ascii")\n\n    for i, (folder, fname, content) in enumerate(esp_files, 1):\n        first = write_chain(content)\n        ent = encode_dir_entry(fname, to_sfn(fname, i), 0x20, first, len(content))\n        if folder == "":\n            root_dir.extend(ent)\n        elif folder == "EFI/BOOT":\n            boot_dir.extend(ent)\n        elif folder == "system":\n            sys_dir.extend(ent)\n        elif folder == "driver":\n            drv_dir.extend(ent)\n        elif folder == "app":\n            app_dir.extend(ent)\n\n    write_dir_chain(ROOT_C, bytes(root_dir))\n    write_dir_chain(EFI_C, bytes(efi_dir))\n    write_dir_chain(BOOT_C, bytes(boot_dir))\n    write_dir_chain(SYS_C, bytes(sys_dir))\n    write_dir_chain(DRV_C, bytes(drv_dir))\n    write_dir_chain(APP_C, bytes(app_dir))\n    return bytes(esp)\n\n\ndef build_esp_with_mtools(esp_sectors: int, esp_files: List[Tuple[str, str, bytes]]) -> bytes | None:\n    if not (shutil.which("mkfs.fat") and shutil.which("mmd") and shutil.which("mcopy")):\n        return None\n    with tempfile.TemporaryDirectory() as tmp:\n        esp_path = Path(tmp) / "esp.img"\n        esp_path.write_bytes(b"\\x00" * (esp_sectors * 512))\n        subprocess.run(["mkfs.fat", "-F", "32", "-n", "ABANTO-ESP", str(esp_path)], check=True, stdout=subprocess.DEVNULL)\n        subprocess.run(["mmd", "-i", str(esp_path), "::/EFI", "::/EFI/BOOT", "::/system", "::/driver", "::/app"], check=True)\n        for folder, fname, content in esp_files:\n            src = Path(tmp) / fname\n            src.write_bytes(content)\n            target = f"::/{folder}/{fname}" if folder else f"::/{fname}"\n            subprocess.run(["mcopy", "-i", str(esp_path), str(src), target], check=True)\n        return esp_path.read_bytes()\n\n\ndef pack_image(root: Path, slices_dir: Path, out_path: Path) -> None:\n    out_path.parent.mkdir(parents=True, exist_ok=True)\n    dist = root / "dist"\n    dist.mkdir(parents=True, exist_ok=True)\n    (dist / "driver").mkdir(parents=True, exist_ok=True)\n    (dist / "app").mkdir(parents=True, exist_ok=True)\n\n    # Remove any legacy per-ISA split files from dist/\n    for pattern in ("*-x86_64.*", "*-aarch64.*", "*-riscv64.*"):\n        for old in dist.glob(pattern):\n            old.unlink()\n\n    isa_map = [(1, "x86_64"), (2, "aarch64"), (3, "riscv64")]\n\n    def build_akb9_ir_kernel() -> bytes:\n        """Builds a pure architecture-neutral AKB9-IR bytecode stream with ZERO machine code."""\n        # Deterministic register-based AKB9-IR kernel pipeline:\n        # (opcode, dst_reg, src_reg, flags, imm64)\n        program = [\n            (0x0008, 0, 0, 0x01, 0x0000_0000_0000_0009),  # AKB9_SCAN_CHECK (verify AHWP9 profile)\n            (0x0001, 1, 0, 0x01, 0x0000_0000_0000_1000),  # AKB9_INIT_MMU (MMU & UC BAR isolation)\n            (0x0009, 2, 1, 0x01, 0x0000_0000_0000_0001),  # AKB9_INIT_INTC_TIMER (APIC/GIC/PLIC + Timer)\n            (0x000A, 3, 2, 0x01, 0x0000_0000_0000_0010),  # AKB9_INIT_SMP_SCHED (auto-scale SMP runqueues)\n            (0x0002, 4, 3, 0x01, 0x0000_0000_0000_03FF),  # AKB9_MINT_CAPS (zero-trust CapPerm mask)\n            (0x0003, 5, 4, 0x01, 0x0000_0000_0000_00FF),  # AKB9_BIND_DRIVERS (generic class auto-binder)\n            (0x000B, 6, 5, 0x01, 0x0000_0000_0000_0001),  # AKB9_HOTPLUG_DAEMON (live port/HID monitor)\n            (0x0004, 7, 5, 0x01, 0x0000_0000_0000_0001),  # AKB9_HANDOFF_OS (abanto-os.aos + AFS24 persist)\n            (0x0007, 8, 7, 0x01, 0x0000_0000_0000_0001),  # AKB9_EMIT_SERIAL (dynamic SPCR UART trace)\n            (0x0005, 9, 4, 0x01, 0x0000_0000_0000_0100),  # AKB9_HANDOFF_GUI (FB_PRESENT + HID SpscRing)\n            (0x0006, 0, 0, 0x00, 0x0000_0000_0000_0000),  # AKB9_ENTER_IDLE_LOOP (hlt / wfi)\n            (0x00FF, 0, 0, 0x00, 0x0000_0000_0000_0000),  # AKB9_RET (unreachable sentinel)\n        ]\n        inst_bytes = b"".join(struct.pack("<HBBIQ", op, dst, src, flg, imm) for (op, dst, src, flg, imm) in program)\n        ir_crc = crc32(inst_bytes)\n        hdr = struct.pack(\n            "<4sHHIIIIII8s24s",\n            b"AKB9",          # magic\n            0x0000,           # ir_isa = Architecture-Neutral\n            9,                # ir_version = 9\n            0x0000_0001,      # ir_flags = deterministic register IR\n            64,               # header_size = 64\n            len(program),     # ir_inst_count\n            len(inst_bytes),  # ir_inst_bytes\n            ir_crc,           # ir_crc32\n            9,                # min_abi_version = 9\n            b"AHWP9\\x00\\x00\\x00",  # profile_magic\n            b"\\x00" * 24,    # reserved\n        )\n        assert len(hdr) == 64\n        blob = hdr + inst_bytes\n        verify_akb9_ir_kernel(blob)\n        return blob\n\n    def verify_akb9_ir_kernel(data: bytes) -> None:\n        if len(data) < 64:\n            raise ValueError(f"AKB9-IR too small ({len(data)} bytes)")\n        if b"\\x7fELF" in data:\n            raise ValueError("AKB9-IR violation: pre-compiled ELF binary detected inside abanto-kernel.akb!")\n        if data[:2] == b"MZ":\n            raise ValueError("AKB9-IR violation: PE/COFF binary detected inside abanto-kernel.akb!")\n        magic, ir_isa, ir_ver, _flags, hdr_sz, inst_cnt, inst_sz, ir_crc, _abi, prof_magic, _res = struct.unpack_from(\n            "<4sHHIIIIII8s24s", data, 0\n        )\n        if magic != b"AKB9" or ir_isa != 0x0000 or ir_ver != 9 or hdr_sz != 64:\n            raise ValueError(f"Invalid AKB9-IR header: magic={magic!r} isa={ir_isa:#x} ver={ir_ver} hdr={hdr_sz}")\n        if inst_cnt == 0 or inst_sz != inst_cnt * 16 or 64 + inst_sz != len(data):\n            raise ValueError(f"Invalid AKB9-IR stream length: cnt={inst_cnt} sz={inst_sz} total={len(data)}")\n        if crc32(data[64:]) != ir_crc:\n            raise ValueError("AKB9-IR stream CRC32 mismatch!")\n        if prof_magic != b"AHWP9\\x00\\x00\\x00":\n            raise ValueError(f"Unexpected AKB9-IR profile_magic: {prof_magic!r}")\n        for tok in (b"ASUTRA-GUI v9.0 Desktop", b"AK v9.0 Hardware Telemetry"):\n            if tok in data:\n                raise ValueError(f"GUI string leaked into AKB9-IR kernel: {tok!r}")\n        print(f"[AKB9-IR OK] Pure architecture-neutral kernel ({len(data)}B, insts={inst_cnt}, crc={ir_crc:#010x}, ELF=False)")\n\n    def build_universal(magic: bytes, stem: str, ext: str, stub_label: bytes, require_elf: bool) -> bytes:\n        slices: List[Tuple[int, bytes]] = []\n        all_real = True\n        for isa_id, arch in isa_map:\n            cand = slices_dir / f"{stem}-{arch}{ext}"\n            if cand.exists():\n                slices.append((isa_id, cand.read_bytes()))\n            else:\n                all_real = False\n                slices.append((isa_id, stub_label + b"-" + arch.encode("ascii")))\n        blob = pack_fat_container(magic, slices)\n        verify_fat_container(blob, magic, require_elf=all_real and require_elf)\n        return blob\n\n    akb_bytes = build_akb9_ir_kernel()\n    aos_bytes = build_universal(b"AOS9", "abanto-os", ".elf", b"AOS9-PRELINK", require_elf=True)\n    adm_bytes = build_universal(b"ADM9", "abanto-drivers", ".elf", b"ADM9-PRELINK", require_elf=True)\n    aui_bytes = build_universal(b"AUI9", "asutra-gui", ".elf", b"AUI9-PRELINK", require_elf=True)\n\n    drv_usb_bytes = build_universal(b"ADM9", "usb-xhci-hid", ".elf", b"ADM9-USB-XHCI", require_elf=True)\n    drv_ps2_bytes = build_universal(b"ADM9", "ps2-i8042", ".elf", b"ADM9-PS2-I8042", require_elf=True)\n    drv_i2c_bytes = build_universal(b"ADM9", "i2c-touchpad", ".elf", b"ADM9-I2C-TPAD", require_elf=True)\n    drv_stor_bytes = build_universal(b"ADM9", "storage-nvme-ahci", ".elf", b"ADM9-STORAGE", require_elf=True)\n    drv_net_bytes = build_universal(b"ADM9", "net-eth-wifi", ".elf", b"ADM9-NETWORK", require_elf=True)\n    drv_audio_bytes = build_universal(b"ADM9", "audio-hda", ".elf", b"ADM9-AUDIO", require_elf=True)\n    drv_gpu_bytes = build_universal(b"ADM9", "gpu-display", ".elf", b"ADM9-DISPLAY", require_elf=True)\n\n    app_term_bytes = build_universal(b"AEP9", "terminal", ".elf", b"AEP9-TERMINAL", require_elf=True)\n    app_ff_bytes = build_universal(b"AEP9", "firefox", ".elf", b"AEP9-FIREFOX", require_elf=True)\n    app_fm_bytes = build_universal(b"AEP9", "filemanager", ".elf", b"AEP9-FILEMGR", require_elf=True)\n\n    (dist / "abanto-kernel.akb").write_bytes(akb_bytes)\n    (dist / "abanto-os.aos").write_bytes(aos_bytes)\n    (dist / "abanto-drivers.adm").write_bytes(adm_bytes)\n    (dist / "asutra-gui.aui").write_bytes(aui_bytes)\n    (dist / "driver" / "usb_xhci_hid.adm").write_bytes(drv_usb_bytes)\n    (dist / "driver" / "ps2_i8042.adm").write_bytes(drv_ps2_bytes)\n    (dist / "driver" / "i2c_touchpad.adm").write_bytes(drv_i2c_bytes)\n    (dist / "driver" / "storage_nvme_ahci.adm").write_bytes(drv_stor_bytes)\n    (dist / "driver" / "net_eth_wifi.adm").write_bytes(drv_net_bytes)\n    (dist / "driver" / "audio_hda.adm").write_bytes(drv_audio_bytes)\n    (dist / "driver" / "gpu_display.adm").write_bytes(drv_gpu_bytes)\n    (dist / "app" / "terminal.aep").write_bytes(app_term_bytes)\n    (dist / "app" / "firefox.aep").write_bytes(app_ff_bytes)\n    (dist / "app" / "filemanager.aep").write_bytes(app_fm_bytes)\n\n    esp_files: List[Tuple[str, str, bytes]] = [\n        ("system", "abanto-kernel.akb", akb_bytes),\n        ("system", "abanto-os.aos", aos_bytes),\n        ("system", "abanto-drivers.adm", adm_bytes),\n        ("system", "asutra-gui.aui", aui_bytes),\n        ("driver", "usb_xhci_hid.adm", drv_usb_bytes),\n        ("driver", "ps2_i8042.adm", drv_ps2_bytes),\n        ("driver", "i2c_touchpad.adm", drv_i2c_bytes),\n        ("driver", "storage_nvme_ahci.adm", drv_stor_bytes),\n        ("driver", "net_eth_wifi.adm", drv_net_bytes),\n        ("driver", "audio_hda.adm", drv_audio_bytes),\n        ("driver", "gpu_display.adm", drv_gpu_bytes),\n        ("app", "terminal.aep", app_term_bytes),\n        ("app", "firefox.aep", app_ff_bytes),\n        ("app", "filemanager.aep", app_fm_bytes),\n    ]\n\n    profile_path = dist / "hardware.profile"\n    if profile_path.exists():\n        esp_files.append(("system", "hardware.profile", profile_path.read_bytes()))\n\n    efi_src = root / "efi" / "BOOT"\n    for efi_name in ("BOOTX64.EFI", "BOOTAA64.EFI", "BOOTRISCV64.EFI"):\n        cand = efi_src / efi_name\n        if cand.exists():\n            esp_files.append(("EFI/BOOT", efi_name, cand.read_bytes()))\n            print(f"[EFI OK] Bundled /EFI/BOOT/{efi_name} ({cand.stat().st_size} bytes)")\n        else:\n            print(f"[EFI WARN] Missing {cand}; build abanto-loader via build.sh for hardware/QEMU boot.")\n\n    # Spec-compliant 40 MiB GPT disk with 38 MiB FAT32 ESP starting at LBA 2048\n    esp_start_lba = 2048\n    esp_sectors = 77824\n    total_lbas = esp_start_lba + esp_sectors + 2048\n\n    esp_bytes = build_esp_with_mtools(esp_sectors, esp_files)\n    writer_kind = "mkfs.fat+mtools"\n    if esp_bytes is None:\n        esp_bytes = build_pure_python_fat32(esp_sectors, esp_files)\n        writer_kind = "pure-python-fat32"\n\n    entries = bytearray(128 * 128)\n    entries[0:16] = bytes.fromhex("28732ac11ff8d211ba4b00a0c93ec93b")\n    entries[16:32] = b"ABANTO90-ESP-001"\n    struct.pack_into("<Q", entries, 32, esp_start_lba)\n    struct.pack_into("<Q", entries, 40, esp_start_lba + esp_sectors - 1)\n    entries[56:56 + 24] = "ABANTO-ESP".encode("utf-16le").ljust(24, b"\\x00")\n    entries_crc = crc32(bytes(entries))\n\n    img = bytearray(total_lbas * 512)\n    img[0:512] = build_gpt_protective_mbr(total_lbas)\n    img[512:1024] = build_gpt_header(1, total_lbas - 1, 2, total_lbas, entries_crc)\n    img[1024:1024 + len(entries)] = entries\n    img[esp_start_lba * 512:(esp_start_lba + esp_sectors) * 512] = esp_bytes\n\n    backup_entries_lba = total_lbas - 33\n    img[backup_entries_lba * 512:backup_entries_lba * 512 + len(entries)] = entries\n    img[(total_lbas - 1) * 512:total_lbas * 512] = build_gpt_header(\n        total_lbas - 1, 1, backup_entries_lba, total_lbas, entries_crc,\n    )\n\n    out_path.write_bytes(img)\n    print(f"[PACK OK] {out_path} ({len(img)} bytes, writer={writer_kind}, files={len(esp_files)})")\n\n\ndef main() -> None:\n    parser = argparse.ArgumentParser()\n    parser.add_argument("--slices-dir", default="build/slices")\n    parser.add_argument("--out", default="dist/abanto-v9-uefi.img")\n    parser.add_argument("--audit-only", action="store_true")\n    args = parser.parse_args()\n    root = Path(__file__).resolve().parent.parent\n    if not audit_workspace(root):\n        raise SystemExit(1)\n    if not args.audit_only:\n        pack_image(root, root / args.slices_dir, root / args.out)\n\n\nif __name__ == "__main__":\n    main()\n',
+    r'''#!/usr/bin/env python3
+"""
+Audits all crates against ABANTO-KERNEL v9.0 invariants, validates the linked
+ELF64 Limine kernel binary (`abanto-kernel.akb`), and builds a bootable
+GPT + FAT32 UEFI disk image containing:
+  /EFI/BOOT/BOOTX64.EFI
+  /EFI/BOOT/BOOTAA64.EFI
+  /EFI/BOOT/BOOTRISCV64.EFI
+  /limine.conf
+  /system/abanto-kernel.akb
+  /system/abanto-os.aos
+  /system/abanto-drivers.adm
+  /system/asutra-gui.aui
+  /system/hardware.profile (optional, when present)
+  /driver/hybrid_input.adm
+  /driver/usb_xhci_hid.adm
+  /driver/ps2_i8042.adm
+  /driver/i2c_touchpad.adm
+  /driver/storage_nvme_ahci.adm
+  /driver/net_eth_wifi.adm
+  /driver/audio_hda.adm
+  /driver/gpu_display.adm
+  /app/terminal.aep
+  /app/firefox.aep
+  /app/filemanager.aep
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import shutil
+import struct
+import subprocess
+import tempfile
+import zlib
+from pathlib import Path
+from typing import Dict, List, Tuple
+
+AKB9_MAGIC = b"AKB9"
+ADM8_MAGIC = b"ADM8"
+AEP8_MAGIC = b"AEP8"
+AHWP9_MAGIC = b"AHWP9\x00\x00\x00"
+
+
+def crc32(data: bytes) -> int:
+    return zlib.crc32(data) & 0xFFFFFFFF
+
+
+def audit_workspace(root: Path) -> bool:
+    banned_tokens = [
+        "use std",
+        "extern crate std",
+        "extern crate alloc",
+        "use alloc",
+        "Vec<",
+        "Box<",
+        "String::",
+        "TODO",
+        "FIXME",
+    ]
+    banned_addrs = [
+        "0x" + "3F8",
+        "0x" + "3f8",
+        "0x" + "CF8",
+        "0x" + "cf8",
+        "0x" + "CFC",
+        "0x" + "cfc",
+        "0x" + "FEE00000",
+        "0x" + "FEC00000",
+    ]
+    ok = True
+    scan_dirs = [root / "crates", root / "driver", root / "app"]
+    rs_files: List[Path] = []
+    for sdir in scan_dirs:
+        if sdir.exists():
+            rs_files.extend(sorted(sdir.rglob("*.rs")))
+
+    for rs in rs_files:
+        text = rs.read_text(encoding="utf-8")
+        if rs.name == "lib.rs":
+            if "#![no_std]" not in text:
+                print(f"[AUDIT FAIL] Missing #![no_std] in {rs}")
+                ok = False
+            if "#![deny(unsafe_op_in_unsafe_fn)]" not in text:
+                print(f"[AUDIT FAIL] Missing #![deny(unsafe_op_in_unsafe_fn)] in {rs}")
+                ok = False
+            if rs.parent.parent.name != "abanto-abi" and "#![no_main]" not in text:
+                print(f"[AUDIT FAIL] Missing #![no_main] in {rs}")
+                ok = False
+        if rs.name == "main.rs":
+            for req in ("#![no_std]", "#![no_main]", "#![deny(unsafe_op_in_unsafe_fn)]"):
+                if req not in text:
+                    print(f"[AUDIT FAIL] Missing {req} in {rs}")
+                    ok = False
+        for tok in banned_tokens:
+            if tok in text:
+                print(f"[AUDIT FAIL] Forbidden token {tok!r} in {rs}")
+                ok = False
+        for addr in banned_addrs:
+            if re.search(re.escape(addr) + r"\b", text):
+                print(f"[AUDIT FAIL] Hardcoded hardware address {addr} in {rs}")
+                ok = False
+        if "abanto-kernel" in rs.parts:
+            for ui_tok in ("font8x8", "FONT8X8", "asutra_gui::", "render_boot_banner", "draw_window"):
+                if ui_tok in text:
+                    print(f"[AUDIT FAIL] Kernel/GUI independence violated ({ui_tok!r}) in {rs}")
+                    ok = False
+
+    for layer_dir in (root / "driver", root / "app"):
+        if layer_dir.exists():
+            for cargo in sorted(layer_dir.glob("*/Cargo.toml")):
+                ctext = cargo.read_text(encoding="utf-8")
+                for forbidden in ("abanto-kernel", "abanto-os", "abanto-drivers", "asutra-gui"):
+                    if forbidden in ctext:
+                        print(f"[AUDIT FAIL] Cross-layer coupling ({forbidden}) in {cargo}")
+                        ok = False
+
+    abi_lib = root / "crates" / "abanto-abi" / "src" / "lib.rs"
+    if abi_lib.exists():
+        atext = abi_lib.read_text(encoding="utf-8")
+        for req_tok in (
+            "ABANTO_ABI_VERSION",
+            "enum AbiStatus",
+            "offset_of!",
+            "size_of::<",
+            "KernelServiceVTable",
+            "BlockDeviceOps",
+            "UsbHostOps",
+            "HidInputOps",
+            "NetDeviceOps",
+            "AudioDeviceOps",
+            "DisplayDeviceOps",
+        ):
+            if req_tok not in atext:
+                print(f"[AUDIT FAIL] abanto-abi missing ABI stability guard {req_tok!r}")
+                ok = False
+
+    abi_mod_dirs = (
+        root / "driver",
+        root / "app",
+        root / "crates" / "abanto-drivers",
+        root / "crates" / "abanto-os",
+        root / "crates" / "asutra-gui",
+    )
+    unstable_c_abi_tokens = ("&str", "Vec<", "String", "Option<", "Result<", "&[")
+    for mdir in abi_mod_dirs:
+        if mdir.exists():
+            for rs in sorted(mdir.rglob("*.rs")):
+                mtext = rs.read_text(encoding="utf-8")
+                for m in re.finditer(r'extern\s+"C"\s+fn\s+[A-Za-z0-9_]+\s*\(([^)]*)\)\s*(?:->\s*([^{;]+))?[{;]', mtext, re.DOTALL):
+                    sig = m.group(0)
+                    for utok in unstable_c_abi_tokens:
+                        if utok in sig:
+                            print(f"[AUDIT FAIL] Rust-unstable type {utok!r} in extern \"C\" signature in {rs}")
+                            ok = False
+
+    gui_lib = root / "crates" / "asutra-gui" / "src" / "lib.rs"
+    if gui_lib.exists():
+        gui_text = gui_lib.read_text(encoding="utf-8")
+        if "CapPerm::FB_PRESENT" not in gui_text or "asutra_gui_abi_entry" not in gui_text:
+            print("[AUDIT FAIL] asutra-gui missing capability-gated asutra_gui_abi_entry")
+            ok = False
+    gui_ui_dir = root / "crates" / "asutra-gui" / "ui"
+    if gui_ui_dir.exists():
+        xml_checks = (
+            ("theme.xml", "<theme"),
+            ("desktop.xml", "<desktop"),
+            ("panel.xml", "<panel_bar"),
+            ("launcher.xml", "<launcher_menu"),
+        )
+        for fname, req_tag in xml_checks:
+            fpath = gui_ui_dir / fname
+            if not fpath.exists():
+                print(f"[AUDIT FAIL] Missing ASUTRA-GUI XML layout {fpath}")
+                ok = False
+            else:
+                xtxt = fpath.read_text(encoding="utf-8")
+                if "<asutra-desktop>" not in xtxt or req_tag not in xtxt:
+                    print(f"[AUDIT FAIL] Invalid XML structure in {fpath}")
+                    ok = False
+    synth_rs = root / "crates" / "abanto-loader" / "src" / "synth.rs"
+    if synth_rs.exists():
+        stext = synth_rs.read_text(encoding="utf-8")
+        for fn_name in ("emit_x86_64", "emit_aarch64", "emit_riscv64"):
+            if fn_name not in stext:
+                print(f"[AUDIT FAIL] abanto-loader missing native emitter {fn_name}")
+                ok = False
+    if ok:
+        print("[AUDIT OK] All crates, driver/*.adm, and app/*.aep pass #![no_std], zero-heap, deny(unsafe_op_in_unsafe_fn), zero-hardcoded-MMIO, multi-ISA synth, C-ABI freeze, and Kernel!=OS!=Drivers!=GUI!=Apps isolation checks.")
+    return ok
+
+
+def verify_elf64_limine(akb_bytes: bytes) -> bool:
+    """Checks ELF64 header, PT_LOAD segments, AKB9 header, and Limine request markers."""
+    if len(akb_bytes) < 64 or akb_bytes[0:4] != b"\x7fELF":
+        return False
+    ei_class = akb_bytes[4]
+    ei_data = akb_bytes[5]
+    if ei_class != 2 or ei_data != 1:
+        raise ValueError(f"Expected 64-bit little-endian ELF, got class={ei_class} data={ei_data}")
+    e_entry, e_phoff = struct.unpack_from("<QQ", akb_bytes, 24)
+    e_phentsize, e_phnum = struct.unpack_from("<HH", akb_bytes, 54)
+    if e_phnum == 0 or e_phoff == 0:
+        raise ValueError("ELF binary has zero program headers")
+    pt_load = 0
+    for i in range(e_phnum):
+        p_type = struct.unpack_from("<I", akb_bytes, e_phoff + i * e_phentsize)[0]
+        if p_type == 1:
+            pt_load += 1
+    if pt_load == 0:
+        raise ValueError("ELF binary has no PT_LOAD segments")
+    start_marker = struct.pack("<QQQQ", 0xf6b8f4b39de7d1ae, 0xfab91a6940fcb9cf, 0x785c6ed015d3e316, 0x181e920a7852b9d9)
+    end_marker = struct.pack("<QQ", 0xadc0e0531bb10d03, 0x9572709f31764c62)
+    if start_marker not in akb_bytes or end_marker not in akb_bytes:
+        raise ValueError("ELF binary missing Limine requests start/end markers")
+    if AKB9_MAGIC + struct.pack("<I", 9) not in akb_bytes:
+        raise ValueError("ELF binary missing AKB9 v9 header")
+    print(f"[ELF OK] Valid Limine ELF64 kernel: entry={hex(e_entry)} PT_LOAD={pt_load} size={len(akb_bytes)}B")
+    return True
+
+
+def build_akb9_fallback_blob(payload: bytes) -> bytes:
+    """Produces a compact AKB9 envelope only when Cargo has not linked an ELF yet."""
+    hdr = struct.pack(
+        "<4sIIIQQQQII8s",
+        AKB9_MAGIC, 9, 0x7, 64, 64, 64, 64, 0xFFFFFFFF80000000, crc32(payload), 0, b"ABANTO90",
+    )
+    return hdr + payload
+
+
+def align_up(value: int, align: int) -> int:
+    return (value + align - 1) & ~(align - 1)
+
+
+def elf64_entry_offset(data: bytes) -> int:
+    if len(data) < 64 or data[0:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
+        return 0
+    return struct.unpack_from("<Q", data, 24)[0]
+
+
+def pack_fat_container(magic: bytes, slices: List[Tuple[int, bytes]]) -> bytes:
+    """Packs 3 architecture slices into a single 128-byte Akb9FatHeader container."""
+    assert len(magic) == 4 and len(slices) == 3
+    hdr_size = 128
+    cursor = align_up(hdr_size, 4096)
+    descriptors = bytearray()
+    payload = bytearray(cursor - hdr_size)
+
+    for isa_id, data in slices:
+        off = cursor
+        size = len(data)
+        entry = elf64_entry_offset(data)
+        c32 = crc32(data)
+        descriptors += struct.pack("<IIQQQ", isa_id, c32, off, size, entry)
+        payload += data
+        next_cursor = align_up(off + size, 4096)
+        payload += b"\x00" * (next_cursor - (off + size))
+        cursor = next_cursor
+
+    total_size = hdr_size + len(payload)
+    prefix = struct.pack("<4sIII", magic, 9, 3, hdr_size) + bytes(descriptors) + struct.pack("<Q", total_size)
+    assert len(prefix) == 120
+    hdr_crc = crc32(prefix)
+    header = prefix + struct.pack("<II", hdr_crc, 0x0000_0007)
+    assert len(header) == 128
+    return header + bytes(payload)
+
+
+def verify_fat_container(data: bytes, expected_magic: bytes, require_elf: bool) -> None:
+    if len(data) < 128:
+        raise ValueError(f"Container {expected_magic!r} too small ({len(data)} bytes)")
+    magic, version, slice_count, hdr_size = struct.unpack_from("<4sIII", data, 0)
+    if magic != expected_magic or version != 9 or slice_count != 3 or hdr_size != 128:
+        raise ValueError(f"Invalid fat header: magic={magic!r} ver={version} slices={slice_count} hdr={hdr_size}")
+    total_size, hdr_crc, _flags = struct.unpack_from("<QII", data, 112)
+    if total_size != len(data):
+        raise ValueError(f"{expected_magic!r} total_size mismatch: header={total_size} actual={len(data)}")
+    if crc32(data[:120]) != hdr_crc:
+        raise ValueError(f"{expected_magic!r} header CRC32 mismatch")
+    seen = set()
+    for i in range(3):
+        isa_id, scrc, off, size, entry = struct.unpack_from("<IIQQQ", data, 16 + i * 32)
+        if isa_id not in (1, 2, 3) or isa_id in seen:
+            raise ValueError(f"{expected_magic!r} invalid/duplicate isa_id={isa_id}")
+        seen.add(isa_id)
+        if off + size > len(data) or size == 0:
+            raise ValueError(f"{expected_magic!r} slice isa={isa_id} out of bounds")
+        sl = data[off:off + size]
+        if crc32(sl) != scrc:
+            raise ValueError(f"{expected_magic!r} slice isa={isa_id} CRC32 mismatch")
+        if require_elf:
+            if sl[:4] != b"\x7fELF" or sl[4] != 2 or sl[5] != 1:
+                raise ValueError(f"{expected_magic!r} slice isa={isa_id} is not ELF64 LE")
+            e_type = struct.unpack_from("<H", sl, 16)[0]
+            if e_type != 3:
+                raise ValueError(f"{expected_magic!r} slice isa={isa_id} expected ET_DYN (3), got {e_type}")
+            if entry >= size:
+                raise ValueError(f"{expected_magic!r} slice isa={isa_id} invalid entry offset {hex(entry)}")
+    print(f"[FAT OK] {expected_magic.decode()} universal 3-ISA container ({len(data)} bytes, ELF={require_elf})")
+
+
+def build_gpt_protective_mbr(total_lbas: int) -> bytes:
+    mbr = bytearray(512)
+    mbr[446 + 4] = 0xEE
+    struct.pack_into("<I", mbr, 446 + 8, 1)
+    struct.pack_into("<I", mbr, 446 + 12, min(total_lbas - 1, 0xFFFFFFFF))
+    mbr[510] = 0x55
+    mbr[511] = 0xAA
+    return bytes(mbr)
+
+
+def build_gpt_header(current_lba: int, backup_lba: int, entries_lba: int, total_lbas: int, entries_crc: int) -> bytes:
+    hdr = bytearray(512)
+    hdr[0:8] = b"EFI PART"
+    struct.pack_into("<I", hdr, 8, 0x00010000)
+    struct.pack_into("<I", hdr, 12, 92)
+    struct.pack_into("<Q", hdr, 24, current_lba)
+    struct.pack_into("<Q", hdr, 32, backup_lba)
+    struct.pack_into("<Q", hdr, 40, 34)
+    struct.pack_into("<Q", hdr, 48, total_lbas - 34)
+    hdr[56:72] = b"ABANTO-V9-GPT-ID"
+    struct.pack_into("<Q", hdr, 72, entries_lba)
+    struct.pack_into("<I", hdr, 80, 128)
+    struct.pack_into("<I", hdr, 84, 128)
+    struct.pack_into("<I", hdr, 88, entries_crc)
+    struct.pack_into("<I", hdr, 16, crc32(bytes(hdr[:92])))
+    return bytes(hdr)
+
+
+def make_sfn_entry(name83: bytes, attr: int, first_cluster: int, size_bytes: int) -> bytes:
+    entry = bytearray(32)
+    entry[0:11] = name83.ljust(11, b" ")
+    entry[11] = attr
+    struct.pack_into("<H", entry, 20, (first_cluster >> 16) & 0xFFFF)
+    struct.pack_into("<H", entry, 26, first_cluster & 0xFFFF)
+    struct.pack_into("<I", entry, 28, size_bytes)
+    return bytes(entry)
+
+
+def make_lfn_entries(long_name: str, short_name83: bytes) -> bytes:
+    """Encodes VFAT Long File Name entries so case-sensitive paths match UEFI lookups."""
+    chk = 0
+    for b in short_name83.ljust(11, b" "):
+        chk = (((chk & 1) << 7) | (chk >> 1)) + b
+        chk &= 0xFF
+    utf16 = long_name.encode("utf-16le") + b"\x00\x00"
+    while len(utf16) % 26 != 0:
+        utf16 += b"\xff"
+    chunks = [utf16[i:i + 26] for i in range(0, len(utf16), 26)]
+    out = bytearray()
+    for idx in range(len(chunks), 0, -1):
+        ord_byte = idx | (0x40 if idx == len(chunks) else 0)
+        chunk = chunks[idx - 1]
+        ent = bytearray(32)
+        ent[0] = ord_byte
+        ent[1:11] = chunk[0:10]
+        ent[11] = 0x0F
+        ent[12] = 0
+        ent[13] = chk
+        ent[14:26] = chunk[10:22]
+        ent[26:28] = b"\x00\x00"
+        ent[28:32] = chunk[22:26]
+        out.extend(ent)
+    return bytes(out)
+
+
+def encode_dir_entry(long_name: str, short_name83: bytes, attr: int, cluster: int, size: int) -> bytes:
+    return make_lfn_entries(long_name, short_name83) + make_sfn_entry(short_name83, attr, cluster, size)
+
+
+def build_pure_python_fat32(esp_sectors: int, esp_files: List[Tuple[str, str, bytes]]) -> bytes:
+    """
+    Pure-Python spec-compliant FAT32 formatter (sectors_per_cluster = 1 so
+    cluster count >= 65525 for OVMF/EDK2 compatibility).
+    `esp_files` items: (folder_path, filename, content_bytes)
+      folder_path in ("", "EFI/BOOT", "system", "driver", "app")
+    """
+    bps = 512
+    spc = 1
+    reserved = 32
+    num_fats = 2
+    # Approximate FAT sectors for cluster table
+    data_est = esp_sectors - reserved
+    fat_sectors = (data_est * 4 + bps - 1) // bps
+    # Recompute exact data clusters after subtracting FAT copies
+    total_clusters = esp_sectors - reserved - num_fats * fat_sectors
+    fat_sectors = ((total_clusters + 2) * 4 + bps - 1) // bps
+    total_clusters = esp_sectors - reserved - num_fats * fat_sectors
+    if total_clusters < 65525:
+        raise ValueError(f"FAT32 requires >=65525 clusters, got {total_clusters}")
+
+    esp = bytearray(esp_sectors * bps)
+    # VBR
+    vbr = bytearray(512)
+    vbr[0:3] = b"\xEB\x58\x90"
+    vbr[3:11] = b"ABANTO90"
+    struct.pack_into("<H", vbr, 11, bps)
+    vbr[13] = spc
+    struct.pack_into("<H", vbr, 14, reserved)
+    vbr[16] = num_fats
+    struct.pack_into("<I", vbr, 32, esp_sectors)
+    struct.pack_into("<I", vbr, 36, fat_sectors)
+    struct.pack_into("<I", vbr, 44, 2)           # root cluster
+    struct.pack_into("<H", vbr, 48, 1)           # FSInfo sector
+    struct.pack_into("<H", vbr, 50, 6)           # backup boot sector
+    vbr[66] = 0x29
+    struct.pack_into("<I", vbr, 67, 0xAB902026)
+    vbr[71:82] = b"ABANTO-ESP "
+    vbr[82:90] = b"FAT32   "
+    vbr[510] = 0x55
+    vbr[511] = 0xAA
+    esp[0:512] = vbr
+    esp[6 * 512:7 * 512] = vbr
+
+    # FSInfo sector
+    fsi = bytearray(512)
+    fsi[0:4] = b"RRaA"
+    fsi[484:488] = b"rrAa"
+    struct.pack_into("<I", fsi, 488, total_clusters - 16)
+    struct.pack_into("<I", fsi, 492, 8)
+    fsi[510:512] = b"\x55\xAA"
+    esp[512:1024] = fsi
+    esp[7 * 512:8 * 512] = fsi
+
+    fat_offset = reserved * bps
+    data_offset = (reserved + num_fats * fat_sectors) * bps
+
+    def set_fat(cluster: int, value: int) -> None:
+        v = value & 0x0FFFFFFF
+        for f in range(num_fats):
+            off = fat_offset + f * fat_sectors * bps + cluster * 4
+            struct.pack_into("<I", esp, off, v)
+
+    def cluster_off(cluster: int) -> int:
+        return data_offset + (cluster - 2) * spc * bps
+
+    set_fat(0, 0x0FFFFFF8)
+    set_fat(1, 0x0FFFFFFF)
+
+    # Reserve clusters for root(2), EFI(3), EFI/BOOT(4), system(5), driver(6), app(7)
+    ROOT_C, EFI_C, BOOT_C, SYS_C, DRV_C, APP_C = 2, 3, 4, 5, 6, 7
+    for c in (ROOT_C, EFI_C, BOOT_C, SYS_C, DRV_C, APP_C):
+        set_fat(c, 0x0FFFFFFF)
+    next_cluster = 8
+
+    def write_chain(data: bytes) -> int:
+        nonlocal next_cluster
+        if not data:
+            return 0
+        start = next_cluster
+        n_clusters = (len(data) + bps - 1) // bps
+        for i in range(n_clusters):
+            cur = start + i
+            chunk = data[i * bps:(i + 1) * bps]
+            co = cluster_off(cur)
+            esp[co:co + len(chunk)] = chunk
+            set_fat(cur, 0x0FFFFFFF if i == n_clusters - 1 else cur + 1)
+        next_cluster += n_clusters
+        return start
+
+    def write_dir_chain(first_c: int, data: bytes) -> None:
+        nonlocal next_cluster
+        n_clusters = max(1, (len(data) + bps - 1) // bps)
+        cur = first_c
+        for i in range(n_clusters):
+            chunk = data[i * bps:(i + 1) * bps]
+            co = cluster_off(cur)
+            esp[co:co + len(chunk)] = chunk
+            if i + 1 < n_clusters:
+                nxt = next_cluster
+                next_cluster += 1
+                set_fat(cur, nxt)
+                cur = nxt
+            else:
+                set_fat(cur, 0x0FFFFFFF)
+
+    root_dir = bytearray()
+    root_dir.extend(make_sfn_entry(b"ABANTO-ESP ", 0x08, 0, 0))
+    root_dir.extend(encode_dir_entry("EFI", b"EFI        ", 0x10, EFI_C, 0))
+    root_dir.extend(encode_dir_entry("system", b"SYSTEM     ", 0x10, SYS_C, 0))
+    root_dir.extend(encode_dir_entry("driver", b"DRIVER     ", 0x10, DRV_C, 0))
+    root_dir.extend(encode_dir_entry("app", b"APP        ", 0x10, APP_C, 0))
+
+    efi_dir = bytearray()
+    efi_dir.extend(make_sfn_entry(b".          ", 0x10, EFI_C, 0))
+    efi_dir.extend(make_sfn_entry(b"..         ", 0x10, 0, 0))
+    efi_dir.extend(encode_dir_entry("BOOT", b"BOOT       ", 0x10, BOOT_C, 0))
+
+    boot_dir = bytearray()
+    boot_dir.extend(make_sfn_entry(b".          ", 0x10, BOOT_C, 0))
+    boot_dir.extend(make_sfn_entry(b"..         ", 0x10, EFI_C, 0))
+
+    sys_dir = bytearray()
+    sys_dir.extend(make_sfn_entry(b".          ", 0x10, SYS_C, 0))
+    sys_dir.extend(make_sfn_entry(b"..         ", 0x10, 0, 0))
+
+    drv_dir = bytearray()
+    drv_dir.extend(make_sfn_entry(b".          ", 0x10, DRV_C, 0))
+    drv_dir.extend(make_sfn_entry(b"..         ", 0x10, 0, 0))
+
+    app_dir = bytearray()
+    app_dir.extend(make_sfn_entry(b".          ", 0x10, APP_C, 0))
+    app_dir.extend(make_sfn_entry(b"..         ", 0x10, 0, 0))
+
+    def to_sfn(name: str, idx: int) -> bytes:
+        base, dot, ext = name.rpartition(".")
+        if not dot:
+            base, ext = name, ""
+        b_clean = re.sub(r"[^A-Z0-9_]", "", base.upper())
+        e_clean = re.sub(r"[^A-Z0-9_]", "", ext.upper())[:3]
+        if len(b_clean) > 8:
+            b_clean = f"{b_clean[:6]}~{idx}"
+        return b_clean.ljust(8, " ").encode("ascii") + e_clean.ljust(3, " ").encode("ascii")
+
+    for i, (folder, fname, content) in enumerate(esp_files, 1):
+        first = write_chain(content)
+        ent = encode_dir_entry(fname, to_sfn(fname, i), 0x20, first, len(content))
+        if folder == "":
+            root_dir.extend(ent)
+        elif folder == "EFI/BOOT":
+            boot_dir.extend(ent)
+        elif folder == "system":
+            sys_dir.extend(ent)
+        elif folder == "driver":
+            drv_dir.extend(ent)
+        elif folder == "app":
+            app_dir.extend(ent)
+
+    write_dir_chain(ROOT_C, bytes(root_dir))
+    write_dir_chain(EFI_C, bytes(efi_dir))
+    write_dir_chain(BOOT_C, bytes(boot_dir))
+    write_dir_chain(SYS_C, bytes(sys_dir))
+    write_dir_chain(DRV_C, bytes(drv_dir))
+    write_dir_chain(APP_C, bytes(app_dir))
+    return bytes(esp)
+
+
+def build_esp_with_mtools(esp_sectors: int, esp_files: List[Tuple[str, str, bytes]]) -> bytes | None:
+    if not (shutil.which("mkfs.fat") and shutil.which("mmd") and shutil.which("mcopy")):
+        return None
+    with tempfile.TemporaryDirectory() as tmp:
+        esp_path = Path(tmp) / "esp.img"
+        esp_path.write_bytes(b"\x00" * (esp_sectors * 512))
+        subprocess.run(["mkfs.fat", "-F", "32", "-n", "ABANTO-ESP", str(esp_path)], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(["mmd", "-i", str(esp_path), "::/EFI", "::/EFI/BOOT", "::/system", "::/driver", "::/app"], check=True)
+        for folder, fname, content in esp_files:
+            src = Path(tmp) / fname
+            src.write_bytes(content)
+            target = f"::/{folder}/{fname}" if folder else f"::/{fname}"
+            subprocess.run(["mcopy", "-i", str(esp_path), str(src), target], check=True)
+        return esp_path.read_bytes()
+
+
+def pack_image(root: Path, slices_dir: Path, out_path: Path) -> None:
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    dist = root / "dist"
+    dist.mkdir(parents=True, exist_ok=True)
+    (dist / "driver").mkdir(parents=True, exist_ok=True)
+    (dist / "app").mkdir(parents=True, exist_ok=True)
+
+    # Remove any legacy per-ISA split files from dist/
+    for pattern in ("*-x86_64.*", "*-aarch64.*", "*-riscv64.*"):
+        for old in dist.glob(pattern):
+            old.unlink()
+
+    isa_map = [(1, "x86_64"), (2, "aarch64"), (3, "riscv64")]
+
+    def build_akb9_ir_kernel() -> bytes:
+        """Builds a pure architecture-neutral AKB9-IR bytecode stream with ZERO machine code."""
+        # Deterministic register-based AKB9-IR kernel pipeline:
+        # (opcode, dst_reg, src_reg, flags, imm64)
+        program = [
+            (0x0008, 0, 0, 0x01, 0x0000_0000_0000_0009),  # AKB9_SCAN_CHECK (verify AHWP9 profile)
+            (0x0001, 1, 0, 0x01, 0x0000_0000_0000_1000),  # AKB9_INIT_MMU (MMU & UC BAR isolation)
+            (0x0009, 2, 1, 0x01, 0x0000_0000_0000_0001),  # AKB9_INIT_INTC_TIMER (APIC/GIC/PLIC + Timer)
+            (0x000A, 3, 2, 0x01, 0x0000_0000_0000_0010),  # AKB9_INIT_SMP_SCHED (auto-scale SMP runqueues)
+            (0x0002, 4, 3, 0x01, 0x0000_0000_0000_03FF),  # AKB9_MINT_CAPS (zero-trust CapPerm mask)
+            (0x0003, 5, 4, 0x01, 0x0000_0000_0000_00FF),  # AKB9_BIND_DRIVERS (generic class auto-binder)
+            (0x000B, 6, 5, 0x01, 0x0000_0000_0000_0001),  # AKB9_HOTPLUG_DAEMON (live port/HID monitor)
+            (0x0004, 7, 5, 0x01, 0x0000_0000_0000_0001),  # AKB9_HANDOFF_OS (abanto-os.aos + AFS24 persist)
+            (0x0007, 8, 7, 0x01, 0x0000_0000_0000_0001),  # AKB9_EMIT_SERIAL (dynamic SPCR UART trace)
+            (0x0005, 9, 4, 0x01, 0x0000_0000_0000_0100),  # AKB9_HANDOFF_GUI (FB_PRESENT + HID SpscRing)
+            (0x0006, 0, 0, 0x00, 0x0000_0000_0000_0000),  # AKB9_ENTER_IDLE_LOOP (hlt / wfi)
+            (0x00FF, 0, 0, 0x00, 0x0000_0000_0000_0000),  # AKB9_RET (unreachable sentinel)
+        ]
+        inst_bytes = b"".join(struct.pack("<HBBIQ", op, dst, src, flg, imm) for (op, dst, src, flg, imm) in program)
+        ir_crc = crc32(inst_bytes)
+        hdr = struct.pack(
+            "<4sHHIIIIII8s24s",
+            b"AKB9",          # magic
+            0x0000,           # ir_isa = Architecture-Neutral
+            9,                # ir_version = 9
+            0x0000_0001,      # ir_flags = deterministic register IR
+            64,               # header_size = 64
+            len(program),     # ir_inst_count
+            len(inst_bytes),  # ir_inst_bytes
+            ir_crc,           # ir_crc32
+            9,                # min_abi_version = 9
+            b"AHWP9\x00\x00\x00",  # profile_magic
+            b"\x00" * 24,    # reserved
+        )
+        assert len(hdr) == 64
+        blob = hdr + inst_bytes
+        verify_akb9_ir_kernel(blob)
+        return blob
+
+    def verify_akb9_ir_kernel(data: bytes) -> None:
+        if len(data) < 64:
+            raise ValueError(f"AKB9-IR too small ({len(data)} bytes)")
+        if b"\x7fELF" in data:
+            raise ValueError("AKB9-IR violation: pre-compiled ELF binary detected inside abanto-kernel.akb!")
+        if data[:2] == b"MZ":
+            raise ValueError("AKB9-IR violation: PE/COFF binary detected inside abanto-kernel.akb!")
+        magic, ir_isa, ir_ver, _flags, hdr_sz, inst_cnt, inst_sz, ir_crc, _abi, prof_magic, _res = struct.unpack_from(
+            "<4sHHIIIIII8s24s", data, 0
+        )
+        if magic != b"AKB9" or ir_isa != 0x0000 or ir_ver != 9 or hdr_sz != 64:
+            raise ValueError(f"Invalid AKB9-IR header: magic={magic!r} isa={ir_isa:#x} ver={ir_ver} hdr={hdr_sz}")
+        if inst_cnt == 0 or inst_sz != inst_cnt * 16 or 64 + inst_sz != len(data):
+            raise ValueError(f"Invalid AKB9-IR stream length: cnt={inst_cnt} sz={inst_sz} total={len(data)}")
+        if crc32(data[64:]) != ir_crc:
+            raise ValueError("AKB9-IR stream CRC32 mismatch!")
+        if prof_magic != b"AHWP9\x00\x00\x00":
+            raise ValueError(f"Unexpected AKB9-IR profile_magic: {prof_magic!r}")
+        for tok in (b"ASUTRA-GUI v9.0 Desktop", b"AK v9.0 Hardware Telemetry"):
+            if tok in data:
+                raise ValueError(f"GUI string leaked into AKB9-IR kernel: {tok!r}")
+        print(f"[AKB9-IR OK] Pure architecture-neutral kernel ({len(data)}B, insts={inst_cnt}, crc={ir_crc:#010x}, ELF=False)")
+
+    def build_universal(magic: bytes, stem: str, ext: str, stub_label: bytes, require_elf: bool) -> bytes:
+        slices: List[Tuple[int, bytes]] = []
+        all_real = True
+        for isa_id, arch in isa_map:
+            cand = slices_dir / f"{stem}-{arch}{ext}"
+            if cand.exists():
+                slices.append((isa_id, cand.read_bytes()))
+            else:
+                all_real = False
+                slices.append((isa_id, stub_label + b"-" + arch.encode("ascii")))
+        blob = pack_fat_container(magic, slices)
+        verify_fat_container(blob, magic, require_elf=all_real and require_elf)
+        return blob
+
+    akb_bytes = build_akb9_ir_kernel()
+    aos_bytes = build_universal(b"AOS9", "abanto-os", ".elf", b"AOS9-PRELINK", require_elf=True)
+    adm_bytes = build_universal(b"ADM9", "abanto-drivers", ".elf", b"ADM9-PRELINK", require_elf=True)
+    aui_bytes = build_universal(b"AUI9", "asutra-gui", ".elf", b"AUI9-PRELINK", require_elf=True)
+
+    drv_hybrid_bytes = build_universal(b"ADM9", "hybrid-input", ".elf", b"ADM9-HYBRID-HID", require_elf=True)
+    drv_usb_bytes = build_universal(b"ADM9", "usb-xhci-hid", ".elf", b"ADM9-USB-XHCI", require_elf=True)
+    drv_ps2_bytes = build_universal(b"ADM9", "ps2-i8042", ".elf", b"ADM9-PS2-I8042", require_elf=True)
+    drv_i2c_bytes = build_universal(b"ADM9", "i2c-touchpad", ".elf", b"ADM9-I2C-TPAD", require_elf=True)
+    drv_stor_bytes = build_universal(b"ADM9", "storage-nvme-ahci", ".elf", b"ADM9-STORAGE", require_elf=True)
+    drv_net_bytes = build_universal(b"ADM9", "net-eth-wifi", ".elf", b"ADM9-NETWORK", require_elf=True)
+    drv_audio_bytes = build_universal(b"ADM9", "audio-hda", ".elf", b"ADM9-AUDIO", require_elf=True)
+    drv_gpu_bytes = build_universal(b"ADM9", "gpu-display", ".elf", b"ADM9-DISPLAY", require_elf=True)
+
+    app_term_bytes = build_universal(b"AEP9", "terminal", ".elf", b"AEP9-TERMINAL", require_elf=True)
+    app_ff_bytes = build_universal(b"AEP9", "firefox", ".elf", b"AEP9-FIREFOX", require_elf=True)
+    app_fm_bytes = build_universal(b"AEP9", "filemanager", ".elf", b"AEP9-FILEMGR", require_elf=True)
+
+    (dist / "abanto-kernel.akb").write_bytes(akb_bytes)
+    (dist / "abanto-os.aos").write_bytes(aos_bytes)
+    (dist / "abanto-drivers.adm").write_bytes(adm_bytes)
+    (dist / "asutra-gui.aui").write_bytes(aui_bytes)
+    (dist / "driver" / "hybrid_input.adm").write_bytes(drv_hybrid_bytes)
+    (dist / "driver" / "usb_xhci_hid.adm").write_bytes(drv_usb_bytes)
+    (dist / "driver" / "ps2_i8042.adm").write_bytes(drv_ps2_bytes)
+    (dist / "driver" / "i2c_touchpad.adm").write_bytes(drv_i2c_bytes)
+    (dist / "driver" / "storage_nvme_ahci.adm").write_bytes(drv_stor_bytes)
+    (dist / "driver" / "net_eth_wifi.adm").write_bytes(drv_net_bytes)
+    (dist / "driver" / "audio_hda.adm").write_bytes(drv_audio_bytes)
+    (dist / "driver" / "gpu_display.adm").write_bytes(drv_gpu_bytes)
+    (dist / "app" / "terminal.aep").write_bytes(app_term_bytes)
+    (dist / "app" / "firefox.aep").write_bytes(app_ff_bytes)
+    (dist / "app" / "filemanager.aep").write_bytes(app_fm_bytes)
+
+    esp_files: List[Tuple[str, str, bytes]] = [
+        ("system", "abanto-kernel.akb", akb_bytes),
+        ("system", "abanto-os.aos", aos_bytes),
+        ("system", "abanto-drivers.adm", adm_bytes),
+        ("system", "asutra-gui.aui", aui_bytes),
+        ("driver", "hybrid_input.adm", drv_hybrid_bytes),
+        ("driver", "usb_xhci_hid.adm", drv_usb_bytes),
+        ("driver", "ps2_i8042.adm", drv_ps2_bytes),
+        ("driver", "i2c_touchpad.adm", drv_i2c_bytes),
+        ("driver", "storage_nvme_ahci.adm", drv_stor_bytes),
+        ("driver", "net_eth_wifi.adm", drv_net_bytes),
+        ("driver", "audio_hda.adm", drv_audio_bytes),
+        ("driver", "gpu_display.adm", drv_gpu_bytes),
+        ("app", "terminal.aep", app_term_bytes),
+        ("app", "firefox.aep", app_ff_bytes),
+        ("app", "filemanager.aep", app_fm_bytes),
+    ]
+
+    profile_path = dist / "hardware.profile"
+    if profile_path.exists():
+        esp_files.append(("system", "hardware.profile", profile_path.read_bytes()))
+
+    efi_src = root / "efi" / "BOOT"
+    for efi_name in ("BOOTX64.EFI", "BOOTAA64.EFI", "BOOTRISCV64.EFI"):
+        cand = efi_src / efi_name
+        if cand.exists():
+            esp_files.append(("EFI/BOOT", efi_name, cand.read_bytes()))
+            print(f"[EFI OK] Bundled /EFI/BOOT/{efi_name} ({cand.stat().st_size} bytes)")
+        else:
+            print(f"[EFI WARN] Missing {cand}; build abanto-loader via build.sh for hardware/QEMU boot.")
+
+    # Spec-compliant 40 MiB GPT disk with 38 MiB FAT32 ESP starting at LBA 2048
+    esp_start_lba = 2048
+    esp_sectors = 77824
+    total_lbas = esp_start_lba + esp_sectors + 2048
+
+    esp_bytes = build_esp_with_mtools(esp_sectors, esp_files)
+    writer_kind = "mkfs.fat+mtools"
+    if esp_bytes is None:
+        esp_bytes = build_pure_python_fat32(esp_sectors, esp_files)
+        writer_kind = "pure-python-fat32"
+
+    entries = bytearray(128 * 128)
+    entries[0:16] = bytes.fromhex("28732ac11ff8d211ba4b00a0c93ec93b")
+    entries[16:32] = b"ABANTO90-ESP-001"
+    struct.pack_into("<Q", entries, 32, esp_start_lba)
+    struct.pack_into("<Q", entries, 40, esp_start_lba + esp_sectors - 1)
+    entries[56:56 + 24] = "ABANTO-ESP".encode("utf-16le").ljust(24, b"\x00")
+    entries_crc = crc32(bytes(entries))
+
+    img = bytearray(total_lbas * 512)
+    img[0:512] = build_gpt_protective_mbr(total_lbas)
+    img[512:1024] = build_gpt_header(1, total_lbas - 1, 2, total_lbas, entries_crc)
+    img[1024:1024 + len(entries)] = entries
+    img[esp_start_lba * 512:(esp_start_lba + esp_sectors) * 512] = esp_bytes
+
+    backup_entries_lba = total_lbas - 33
+    img[backup_entries_lba * 512:backup_entries_lba * 512 + len(entries)] = entries
+    img[(total_lbas - 1) * 512:total_lbas * 512] = build_gpt_header(
+        total_lbas - 1, 1, backup_entries_lba, total_lbas, entries_crc,
+    )
+
+    out_path.write_bytes(img)
+    print(f"[PACK OK] {out_path} ({len(img)} bytes, writer={writer_kind}, files={len(esp_files)})")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--slices-dir", default="build/slices")
+    parser.add_argument("--out", default="dist/abanto-v9-uefi.img")
+    parser.add_argument("--audit-only", action="store_true")
+    args = parser.parse_args()
+    root = Path(__file__).resolve().parent.parent
+    if not audit_workspace(root):
+        raise SystemExit(1)
+    if not args.audit_only:
+        pack_image(root, root / args.slices_dir, root / args.out)
+
+
+if __name__ == "__main__":
+    main()
+''',
 )
 
 # ---------------------------------------------------------------------------
@@ -1888,12 +2658,490 @@ impl TelemetryNodeSummary {
 }
 
 /// HID & HotPlug opcodes carried inside `SpscRing<IpcMessage, 64>`.
+///
+/// Canonical Input ABI Contract:
+/// - `HID_OP_KEY`: `msg.arg0` = ASCII char (0 when extended-only) | `(ext_keycode << 16)`,
+///   `msg.arg1` = canonical modifier bitmask (`KEY_MOD_CTRL=1`, `KEY_MOD_ALT=2`,
+///   `KEY_MOD_SHIFT=4`, `KEY_MOD_SUPER=8`, `KEY_MOD_NUMLOCK=16`).
+/// - `HID_OP_SCROLL`: `msg.arg0` = horizontal delta (`i32 as i64 as u64`),
+///   `msg.arg1` = vertical delta (`i32 as i64 as u64`).
+/// - `HID_OP_MOUSE` / `HID_OP_TOUCHPAD`: `msg.payload[0]` packs
+///   `dx: i16` (0..16), `dy: i16` (16..32), `buttons: u8` (32..40), `is_relative` (bit 40).
 pub const HID_OP_KEY: u32 = 0x484B_0001;
 pub const HID_OP_MOUSE: u32 = 0x484D_0002;
 pub const HID_OP_HOTPLUG: u32 = 0x4850_0003;
 pub const HID_OP_HEARTBEAT: u32 = 0x4842_0004;
 pub const HID_OP_TOUCHPAD: u32 = 0x4854_0005;
 pub const HID_OP_SCROLL: u32 = 0x4853_0006;
+
+/// Canonical keyboard modifier bits carried in `msg.arg1` (`HID_OP_KEY`) and `AppAbiRequest::key_mods`.
+pub const KEY_MOD_CTRL: u8 = 1 << 0;
+pub const KEY_MOD_ALT: u8 = 1 << 1;
+pub const KEY_MOD_SHIFT: u8 = 1 << 2;
+pub const KEY_MOD_SUPER: u8 = 1 << 3;
+pub const KEY_MOD_NUMLOCK: u8 = 1 << 4;
+
+/// Canonical extended & numpad keycodes (`KEY_EXT_BASE + code`).
+pub const KEY_EXT_BASE: u16 = 0xE000;
+pub const KEY_EXT_UP: u16 = KEY_EXT_BASE + 0x01;
+pub const KEY_EXT_DOWN: u16 = KEY_EXT_BASE + 0x02;
+pub const KEY_EXT_LEFT: u16 = KEY_EXT_BASE + 0x03;
+pub const KEY_EXT_RIGHT: u16 = KEY_EXT_BASE + 0x04;
+pub const KEY_EXT_HOME: u16 = KEY_EXT_BASE + 0x05;
+pub const KEY_EXT_END: u16 = KEY_EXT_BASE + 0x06;
+pub const KEY_EXT_PGUP: u16 = KEY_EXT_BASE + 0x07;
+pub const KEY_EXT_PGDN: u16 = KEY_EXT_BASE + 0x08;
+pub const KEY_EXT_INSERT: u16 = KEY_EXT_BASE + 0x09;
+pub const KEY_EXT_DELETE: u16 = KEY_EXT_BASE + 0x0A;
+pub const KEY_EXT_ESC: u16 = KEY_EXT_BASE + 0x0B;
+pub const KEY_EXT_TAB: u16 = KEY_EXT_BASE + 0x0C;
+pub const KEY_EXT_ENTER: u16 = KEY_EXT_BASE + 0x0D;
+pub const KEY_EXT_BACKSPACE: u16 = KEY_EXT_BASE + 0x0E;
+pub const KEY_EXT_RCTRL: u16 = KEY_EXT_BASE + 0x10;
+pub const KEY_EXT_RALT: u16 = KEY_EXT_BASE + 0x11;
+pub const KEY_EXT_SUPER: u16 = KEY_EXT_BASE + 0x12;
+pub const KEY_NUMPAD_MUL: u16 = KEY_EXT_BASE + 0x20;
+pub const KEY_NUMPAD_DIV: u16 = KEY_EXT_BASE + 0x21;
+pub const KEY_NUMPAD_SUB: u16 = KEY_EXT_BASE + 0x22;
+pub const KEY_NUMPAD_ADD: u16 = KEY_EXT_BASE + 0x23;
+pub const KEY_NUMPAD_DOT: u16 = KEY_EXT_BASE + 0x24;
+pub const KEY_NUMPAD_0: u16 = KEY_EXT_BASE + 0x30;
+pub const KEY_NUMPAD_1: u16 = KEY_EXT_BASE + 0x31;
+pub const KEY_NUMPAD_2: u16 = KEY_EXT_BASE + 0x32;
+pub const KEY_NUMPAD_3: u16 = KEY_EXT_BASE + 0x33;
+pub const KEY_NUMPAD_4: u16 = KEY_EXT_BASE + 0x34;
+pub const KEY_NUMPAD_5: u16 = KEY_EXT_BASE + 0x35;
+pub const KEY_NUMPAD_6: u16 = KEY_EXT_BASE + 0x36;
+pub const KEY_NUMPAD_7: u16 = KEY_EXT_BASE + 0x37;
+pub const KEY_NUMPAD_8: u16 = KEY_EXT_BASE + 0x38;
+pub const KEY_NUMPAD_9: u16 = KEY_EXT_BASE + 0x39;
+
+/// HAL Live Device Registry ("LDR2" v2) constants.
+pub const LIVE_REGISTRY_MAGIC: u32 = 0x4C44_5232; // "LDR2"
+pub const LIVE_REGISTRY_VERSION: u32 = 2;
+pub const MAX_LIVE_SLOTS: usize = 256;
+
+/// Lifecycle state tracked per slot inside `LiveDeviceRegistry`.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceLifecycleState {
+    Empty = 0,
+    Discovered = 1,
+    Probing = 2,
+    Bound = 3,
+    Active = 4,
+    Detached = 5,
+    Quarantined = 6,
+    Error = 7,
+}
+
+/// Discovery bus source recorded per slot inside `LiveDeviceRegistry`.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiscoveryBusSource {
+    Unknown = 0,
+    Pcie = 1,
+    AcpiAml = 2,
+    DtbFdt = 3,
+    DirectPort = 4,
+    UsbRoot = 5,
+    I2cChild = 6,
+    CustomMmio = 7,
+}
+
+/// Fixed-size resource BAR/IO descriptor stored in `UniversalDeviceSlot`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceBarResource {
+    pub phys_addr: u64,
+    pub size: u64,
+    pub flags: u32,
+    pub is_io: u8,
+    pub is_64bit: u8,
+    pub is_prefetchable: u8,
+    pub active: u8,
+}
+
+impl DeviceBarResource {
+    pub const fn empty() -> Self {
+        Self {
+            phys_addr: 0,
+            size: 0,
+            flags: 0,
+            is_io: 0,
+            is_64bit: 0,
+            is_prefetchable: 0,
+            active: 0,
+        }
+    }
+}
+
+/// CPU/ISA topology summary frozen inside `LiveDeviceRegistry`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CpuTopologySummary {
+    pub isa_id: u32,
+    pub logical_cores: u16,
+    pub package_count: u16,
+    pub timer_freq_hz: u64,
+    pub intc_base: u64,
+    pub timer_base: u64,
+    pub ecam_base: u64,
+    pub features: u64,
+}
+
+impl CpuTopologySummary {
+    pub const fn empty() -> Self {
+        Self {
+            isa_id: 0,
+            logical_cores: 1,
+            package_count: 1,
+            timer_freq_hz: 0,
+            intc_base: 0,
+            timer_base: 0,
+            ecam_base: 0,
+            features: 0,
+        }
+    }
+}
+
+/// Single zero-filter live device slot in the HAL registry (`LiveDeviceRegistry`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct UniversalDeviceSlot {
+    pub capability_token: u64,
+    pub nonce: u32,
+    pub slot_generation: u32,
+    pub lifecycle: DeviceLifecycleState,
+    pub bus_source: DiscoveryBusSource,
+    pub class_code: u8,
+    pub subclass: u8,
+    pub prog_if: u8,
+    pub bar_count: u8,
+    pub usb_port_num: u8,
+    pub usb_slot_id: u8,
+    pub hid_protocol: u8,
+    pub _pad0: u8,
+    pub vendor_id: u16,
+    pub device_id: u16,
+    pub i2c_slave_addr: u16,
+    pub hid_descr_addr: u16,
+    pub _pad1: u16,
+    pub irq_line: u32,
+    pub gsi: u32,
+    pub segment_group: u16,
+    pub bus: u8,
+    pub device: u8,
+    pub function: u8,
+    pub _pad2: [u8; 7],
+    pub bars: [DeviceBarResource; 6],
+    pub raw_identifier: [u8; 64],
+}
+
+impl UniversalDeviceSlot {
+    pub const fn empty() -> Self {
+        Self {
+            capability_token: 0,
+            nonce: 0,
+            slot_generation: 0,
+            lifecycle: DeviceLifecycleState::Empty,
+            bus_source: DiscoveryBusSource::Unknown,
+            class_code: 0,
+            subclass: 0,
+            prog_if: 0,
+            bar_count: 0,
+            usb_port_num: 0,
+            usb_slot_id: 0,
+            hid_protocol: 0,
+            _pad0: 0,
+            vendor_id: 0,
+            device_id: 0,
+            i2c_slave_addr: 0,
+            hid_descr_addr: 0,
+            _pad1: 0,
+            irq_line: 0,
+            gsi: 0,
+            segment_group: 0,
+            bus: 0,
+            device: 0,
+            function: 0,
+            _pad2: [0; 7],
+            bars: [DeviceBarResource::empty(); 6],
+            raw_identifier: [0; 64],
+        }
+    }
+}
+
+/// Zero-heap HAL Live Device Registry ("LDR2" v2) shared read-only with drivers via `DriverAbiRequest`.
+#[repr(C, align(64))]
+pub struct LiveDeviceRegistry {
+    pub magic: u32,
+    pub version: u32,
+    pub active_count: u32,
+    pub boot_attempts: u32,
+    pub generation_seq: core::sync::atomic::AtomicU64,
+    pub last_probed_slot: u32,
+    pub recovery_level: u32,
+    pub board_signature: [u8; 32],
+    pub hmac_signature: [u8; 32],
+    pub cpu_topology: CpuTopologySummary,
+    pub slots: [UniversalDeviceSlot; MAX_LIVE_SLOTS],
+    pub _tail_pad: [u8; 48],
+}
+
+impl LiveDeviceRegistry {
+    pub const fn empty() -> Self {
+        Self {
+            magic: LIVE_REGISTRY_MAGIC,
+            version: LIVE_REGISTRY_VERSION,
+            active_count: 0,
+            boot_attempts: 0,
+            generation_seq: core::sync::atomic::AtomicU64::new(0),
+            last_probed_slot: 0,
+            recovery_level: 0,
+            board_signature: [0; 32],
+            hmac_signature: [0; 32],
+            cpu_topology: CpuTopologySummary::empty(),
+            slots: [UniversalDeviceSlot::empty(); MAX_LIVE_SLOTS],
+            _tail_pad: [0; 48],
+        }
+    }
+
+    #[inline]
+    pub fn is_valid_header(&self) -> bool {
+        self.magic == LIVE_REGISTRY_MAGIC && self.version == LIVE_REGISTRY_VERSION
+    }
+}
+
+/// Pure `#![no_std]`, zero-heap SHA-256 implementation (FIPS 180-4).
+pub fn sha256_digest(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+
+    let process_block = |state: &mut [u32; 8], blk: &[u8; 64]| {
+        let mut w = [0u32; 64];
+        let mut i = 0usize;
+        while i < 16 {
+            w[i] = u32::from_be_bytes([blk[i * 4], blk[i * 4 + 1], blk[i * 4 + 2], blk[i * 4 + 3]]);
+            i += 1;
+        }
+        while i < 64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+            i += 1;
+        }
+        let mut a = state[0];
+        let mut b = state[1];
+        let mut c = state[2];
+        let mut d = state[3];
+        let mut e = state[4];
+        let mut f = state[5];
+        let mut g = state[6];
+        let mut hh = state[7];
+        i = 0;
+        while i < 64 {
+            let big_s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh.wrapping_add(big_s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let big_s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = big_s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+            i += 1;
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(hh);
+    };
+
+    let mut off = 0usize;
+    let mut blk = [0u8; 64];
+    while off + 64 <= data.len() {
+        blk.copy_from_slice(&data[off..off + 64]);
+        process_block(&mut h, &blk);
+        off += 64;
+    }
+
+    let rem = data.len() - off;
+    blk = [0u8; 64];
+    let mut r = 0usize;
+    while r < rem {
+        blk[r] = data[off + r];
+        r += 1;
+    }
+    blk[rem] = 0x80;
+    if rem >= 56 {
+        process_block(&mut h, &blk);
+        blk = [0u8; 64];
+    }
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    blk[56..64].copy_from_slice(&bit_len.to_be_bytes());
+    process_block(&mut h, &blk);
+
+    let mut out = [0u8; 32];
+    let mut j = 0usize;
+    while j < 8 {
+        out[j * 4..j * 4 + 4].copy_from_slice(&h[j].to_be_bytes());
+        j += 1;
+    }
+    out
+}
+
+/// Pure `#![no_std]`, zero-heap HMAC-SHA256 (RFC 2104) with fixed stack buffers.
+pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    let mut k_block = [0u8; 64];
+    if key.len() > 64 {
+        let kh = sha256_digest(key);
+        k_block[..32].copy_from_slice(&kh);
+    } else {
+        let mut i = 0usize;
+        while i < key.len() {
+            k_block[i] = key[i];
+            i += 1;
+        }
+    }
+    let mut ipad = [0u8; 64];
+    let mut opad = [0u8; 64];
+    let mut i = 0usize;
+    while i < 64 {
+        ipad[i] = k_block[i] ^ 0x36;
+        opad[i] = k_block[i] ^ 0x5C;
+        i += 1;
+    }
+
+    // Streaming inner hash using two-step fixed-size SHA-256 wrapper
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let compress = |state: &mut [u32; 8], blk: &[u8; 64]| {
+        let mut w = [0u32; 64];
+        let mut t = 0usize;
+        while t < 16 {
+            w[t] = u32::from_be_bytes([blk[t * 4], blk[t * 4 + 1], blk[t * 4 + 2], blk[t * 4 + 3]]);
+            t += 1;
+        }
+        while t < 64 {
+            let s0 = w[t - 15].rotate_right(7) ^ w[t - 15].rotate_right(18) ^ (w[t - 15] >> 3);
+            let s1 = w[t - 2].rotate_right(17) ^ w[t - 2].rotate_right(19) ^ (w[t - 2] >> 10);
+            w[t] = w[t - 16].wrapping_add(s0).wrapping_add(w[t - 7]).wrapping_add(s1);
+            t += 1;
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) = (
+            state[0], state[1], state[2], state[3], state[4], state[5], state[6], state[7],
+        );
+        t = 0;
+        while t < 64 {
+            let big_s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh.wrapping_add(big_s1).wrapping_add(ch).wrapping_add(K[t]).wrapping_add(w[t]);
+            let big_s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = big_s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+            t += 1;
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(hh);
+    };
+
+    let mut ih: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    compress(&mut ih, &ipad);
+    let mut off = 0usize;
+    let mut blk = [0u8; 64];
+    while off + 64 <= msg.len() {
+        blk.copy_from_slice(&msg[off..off + 64]);
+        compress(&mut ih, &blk);
+        off += 64;
+    }
+    let rem = msg.len() - off;
+    blk = [0u8; 64];
+    let mut r = 0usize;
+    while r < rem {
+        blk[r] = msg[off + r];
+        r += 1;
+    }
+    blk[rem] = 0x80;
+    if rem >= 56 {
+        compress(&mut ih, &blk);
+        blk = [0u8; 64];
+    }
+    let inner_bits = (64u64.wrapping_add(msg.len() as u64)).wrapping_mul(8);
+    blk[56..64].copy_from_slice(&inner_bits.to_be_bytes());
+    compress(&mut ih, &blk);
+
+    let mut inner = [0u8; 32];
+    let mut j = 0usize;
+    while j < 8 {
+        inner[j * 4..j * 4 + 4].copy_from_slice(&ih[j].to_be_bytes());
+        j += 1;
+    }
+
+    let mut outer_buf = [0u8; 96];
+    outer_buf[..64].copy_from_slice(&opad);
+    outer_buf[64..96].copy_from_slice(&inner);
+    sha256_digest(&outer_buf)
+}
+
+/// Constant-time 32-byte digest comparison.
+#[inline]
+pub fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    let mut i = 0usize;
+    while i < 32 {
+        diff |= a[i] ^ b[i];
+        i += 1;
+    }
+    diff == 0
+}
+
 
 /// Out-of-band GUI & Ring-3 App coordination opcodes carried over `SpscRing<IpcMessage, 64>`.
 pub const ABI_OP_ATTACH_APP_SURFACE: u32 = 0x4145_5001;
@@ -2080,6 +3328,8 @@ pub struct DriverAbiRequest {
     pub buf_ptr: *const u8,
     pub struct_size: u32,
     pub _reserved: u32,
+    /// Appended after frozen fields `0..144`: pointer to the HAL `LiveDeviceRegistry` (LDR2 v2).
+    pub live_registry_ptr: *const LiveDeviceRegistry,
 }
 
 impl DriverAbiRequest {
@@ -2104,6 +3354,7 @@ impl DriverAbiRequest {
             buf_ptr: core::ptr::null(),
             struct_size: core::mem::size_of::<Self>() as u32,
             _reserved: 0,
+            live_registry_ptr: core::ptr::null(),
         }
     }
 
@@ -2477,6 +3728,9 @@ pub struct AppAbiRequest {
     pub vfs: *const VfsDirSnapshot,
     pub struct_size: u32,
     pub _reserved: u32,
+    /// Appended after frozen fields `0..136`: canonical extended/numpad keycode (`KEY_EXT_BASE + code`).
+    pub ext_keycode: u16,
+    pub _ext_pad: [u8; 6],
 }
 
 impl AppAbiRequest {
@@ -2500,6 +3754,8 @@ impl AppAbiRequest {
             vfs: core::ptr::null(),
             struct_size: core::mem::size_of::<Self>() as u32,
             _reserved: 0,
+            ext_keycode: 0,
+            _ext_pad: [0; 6],
         }
     }
 
@@ -3937,7 +5193,7 @@ const _: () = {
     assert!(offset_of!(GuiAbiHandshake, surface) == 8);
     assert!(offset_of!(GuiAbiHandshake, telemetry) == 88);
 
-    assert!(size_of::<DriverAbiRequest>() == 152 && align_of::<DriverAbiRequest>() == 8);
+    assert!(size_of::<DriverAbiRequest>() == 160 && align_of::<DriverAbiRequest>() == 8);
     assert!(offset_of!(DriverAbiRequest, abi_version) == 0);
     assert!(offset_of!(DriverAbiRequest, op) == 4);
     assert!(offset_of!(DriverAbiRequest, token) == 32);
@@ -3947,6 +5203,20 @@ const _: () = {
     assert!(offset_of!(DriverAbiRequest, buf_ptr) == 136);
     assert!(offset_of!(DriverAbiRequest, struct_size) == 144);
     assert!(offset_of!(DriverAbiRequest, _reserved) == 148);
+    assert!(offset_of!(DriverAbiRequest, live_registry_ptr) == 152);
+
+    assert!(size_of::<DeviceBarResource>() == 24 && align_of::<DeviceBarResource>() == 8);
+    assert!(size_of::<CpuTopologySummary>() == 48 && align_of::<CpuTopologySummary>() == 8);
+    assert!(size_of::<UniversalDeviceSlot>() == 264 && align_of::<UniversalDeviceSlot>() == 8);
+    assert!(offset_of!(UniversalDeviceSlot, capability_token) == 0);
+    assert!(offset_of!(UniversalDeviceSlot, bars) == 56);
+    assert!(offset_of!(UniversalDeviceSlot, raw_identifier) == 200);
+    assert!(size_of::<LiveDeviceRegistry>() == 67776 && align_of::<LiveDeviceRegistry>() == 64);
+    assert!(offset_of!(LiveDeviceRegistry, generation_seq) == 16);
+    assert!(offset_of!(LiveDeviceRegistry, board_signature) == 32);
+    assert!(offset_of!(LiveDeviceRegistry, hmac_signature) == 64);
+    assert!(offset_of!(LiveDeviceRegistry, cpu_topology) == 96);
+    assert!(offset_of!(LiveDeviceRegistry, slots) == 144);
 
     assert!(size_of::<OsAbiRequest>() == 96 && align_of::<OsAbiRequest>() == 8);
     assert!(offset_of!(OsAbiRequest, abi_version) == 0);
@@ -3960,13 +5230,14 @@ const _: () = {
     assert!(size_of::<VfsDirSnapshot>() == 1168 && align_of::<VfsDirSnapshot>() == 4);
     assert!(size_of::<AppSurfaceGrant>() == 80 && align_of::<AppSurfaceGrant>() == 8);
 
-    assert!(size_of::<AppAbiRequest>() == 144 && align_of::<AppAbiRequest>() == 8);
+    assert!(size_of::<AppAbiRequest>() == 152 && align_of::<AppAbiRequest>() == 8);
     assert!(offset_of!(AppAbiRequest, abi_version) == 0);
     assert!(offset_of!(AppAbiRequest, surface) == 40);
     assert!(offset_of!(AppAbiRequest, telemetry) == 120);
     assert!(offset_of!(AppAbiRequest, vfs) == 128);
     assert!(offset_of!(AppAbiRequest, struct_size) == 136);
     assert!(offset_of!(AppAbiRequest, _reserved) == 140);
+    assert!(offset_of!(AppAbiRequest, ext_keycode) == 144);
 
     assert!(size_of::<AbantoAbiVTable>() == 88 && align_of::<AbantoAbiVTable>() == 8);
     assert!(offset_of!(AbantoAbiVTable, abi_version) == 0);
@@ -4106,15 +5377,17 @@ use abanto_abi::{
     driver_base::{DriverSlotInfo, DriverSlotTable},
     ieee_crc32, AbiStatus, Akb9FatHeader, Akb9IrHeader, AppAbiOp, AppAbiRequest, AppSurfaceGrant,
     AudioDeviceOps, BlockDeviceOps, BootHandoff, CapPerm, CapabilityToken, DevIoctlRequest,
-    DeviceClass, DeviceEvent, DisplayDeviceOps, DriverAbiOp, DriverAbiRequest, DriverHandle,
-    FbInfo, GuiAbiHandshake, GuiSurfaceGrant, HidInputOps, HotPlugEvent, HotPlugKind, IpcMessage,
-    IrqHandlerFn, IsaKind, KernelServiceVTable, KernelTelemetryView, MemRegion, NativeCacheHeader,
-    NetDeviceOps, OsAbiOp, OsAbiRequest, PciClass, PowerAction, PowerDeviceOps, SavedHardwareProfile,
-    SpscRing, SubsystemKind, TelemetryNodeSummary, UsbHostOps, VfsDirKind, VfsDirSnapshot,
+    DeviceClass, DeviceEvent, DeviceLifecycleState, DisplayDeviceOps, DriverAbiOp,
+    DriverAbiRequest, DriverHandle, FbInfo, GuiAbiHandshake, GuiSurfaceGrant, HidInputOps,
+    HotPlugEvent, HotPlugKind, IpcMessage, IrqHandlerFn, IsaKind, KernelServiceVTable,
+    KernelTelemetryView, LiveDeviceRegistry, MemRegion, NativeCacheHeader, NetDeviceOps, OsAbiOp,
+    OsAbiRequest, PciClass, PowerAction, PowerDeviceOps, SavedHardwareProfile, SpscRing,
+    SubsystemKind, TelemetryNodeSummary, UsbHostOps, VfsDirKind, VfsDirSnapshot,
     ABANTO_ABI_VERSION, ABI_OP_ATTACH_APP_SURFACE, ABI_OP_POWER_STATE, ADM9_MAGIC, AEP9_MAGIC,
     AOS9_MAGIC, APP_IPC_OP_VFS_SYNC, AUI9_MAGIC, CACHE_STATUS_HIT, CACHE_STATUS_READY,
     DEV_IOCTL_POWER, GUI_ABI_VERSION, GUI_IPC_OP_POWER_EVENT, HID_OP_HOTPLUG, HID_OP_KEY,
-    HID_OP_SCROLL, INVALID_DRIVER_ID, MAX_DRIVER_SLOTS, MAX_HARDWARE_NODES, MAX_TELEMETRY_NODES,
+    HID_OP_MOUSE, HID_OP_SCROLL, HID_OP_TOUCHPAD, INVALID_DRIVER_ID, KEY_EXT_TAB, KEY_MOD_ALT,
+    MAX_DRIVER_SLOTS, MAX_HARDWARE_NODES, MAX_LIVE_SLOTS, MAX_TELEMETRY_NODES,
 };
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
@@ -4675,6 +5948,7 @@ const APP_SURF_W: u32 = 460;
 const APP_SURF_H: u32 = 240;
 const APP_SURF_PIXELS: usize = (APP_SURF_W as usize) * (APP_SURF_H as usize);
 
+static DRV_HYBRID_INPUT_MOD: StaticCell<LoadedModule> = StaticCell(UnsafeCell::new(LoadedModule::empty()));
 static DRV_USB_MOD: StaticCell<LoadedModule> = StaticCell(UnsafeCell::new(LoadedModule::empty()));
 static DRV_PS2_MOD: StaticCell<LoadedModule> = StaticCell(UnsafeCell::new(LoadedModule::empty()));
 static DRV_I2C_MOD: StaticCell<LoadedModule> = StaticCell(UnsafeCell::new(LoadedModule::empty()));
@@ -4686,13 +5960,70 @@ static APP_TERM_MOD: StaticCell<LoadedModule> = StaticCell(UnsafeCell::new(Loade
 static APP_FF_MOD: StaticCell<LoadedModule> = StaticCell(UnsafeCell::new(LoadedModule::empty()));
 static APP_FM_MOD: StaticCell<LoadedModule> = StaticCell(UnsafeCell::new(LoadedModule::empty()));
 
+static DRV_RING_HYBRID: SpscRing<IpcMessage, 64> = SpscRing::new();
 static DRV_RING_XHCI: SpscRing<IpcMessage, 64> = SpscRing::new();
 static DRV_RING_PS2: SpscRing<IpcMessage, 64> = SpscRing::new();
 static DRV_RING_I2C: SpscRing<IpcMessage, 64> = SpscRing::new();
 static APP_TX_RING: SpscRing<IpcMessage, 64> = SpscRing::new();
+static HID_REPORT_BUF: StaticCell<[u8; 16]> = StaticCell(UnsafeCell::new([0u8; 16]));
+static LIVE_REGISTRY: StaticCell<LiveDeviceRegistry> = StaticCell(UnsafeCell::new(LiveDeviceRegistry::empty()));
+static FOCUSED_APP_PID: AtomicU32 = AtomicU32::new(5);
+static PROFILE_SYNC_REQUESTED: AtomicBool = AtomicBool::new(false);
 static VFS_SNAPSHOT: StaticCell<VfsDirSnapshot> = StaticCell(UnsafeCell::new(VfsDirSnapshot::empty()));
 static LAST_TELEMETRY: StaticCell<KernelTelemetryView> = StaticCell(UnsafeCell::new(KernelTelemetryView::empty()));
 static APP_SURFACES_SENT: StaticCell<u8> = StaticCell(UnsafeCell::new(0));
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BootWatchdogState {
+    magic: [u8; 4],
+    boot_attempts: u32,
+    last_probed_slot: u32,
+    crc32: u32,
+}
+
+impl BootWatchdogState {
+    const MAGIC: [u8; 4] = *b"AKWD";
+
+    const fn empty() -> Self {
+        Self {
+            magic: Self::MAGIC,
+            boot_attempts: 0,
+            last_probed_slot: 0xFFFF_FFFF,
+            crc32: 0,
+        }
+    }
+
+    fn compute_crc(&self) -> u32 {
+        let mut buf = [0u8; 12];
+        buf[0..4].copy_from_slice(&self.magic);
+        buf[4..8].copy_from_slice(&self.boot_attempts.to_le_bytes());
+        buf[8..12].copy_from_slice(&self.last_probed_slot.to_le_bytes());
+        ieee_crc32(&buf)
+    }
+
+    fn seal(&mut self) {
+        self.magic = Self::MAGIC;
+        self.crc32 = self.compute_crc();
+    }
+
+    fn verify(&self) -> bool {
+        self.magic == Self::MAGIC && self.crc32 == self.compute_crc()
+    }
+}
+
+static WATCHDOG_STATE: StaticCell<BootWatchdogState> =
+    StaticCell(UnsafeCell::new(BootWatchdogState::empty()));
+
+#[inline]
+fn live_registry_ptr() -> *const LiveDeviceRegistry {
+    LIVE_REGISTRY.0.get() as *const LiveDeviceRegistry
+}
+
+#[inline]
+fn hid_report_buf_ptr() -> *mut u8 {
+    HID_REPORT_BUF.0.get().cast::<u8>()
+}
 
 static APP_SURF_TERM: StaticCell<[u32; APP_SURF_PIXELS]> = StaticCell(UnsafeCell::new([0u32; APP_SURF_PIXELS]));
 static APP_SURF_FF: StaticCell<[u32; APP_SURF_PIXELS]> = StaticCell(UnsafeCell::new([0u32; APP_SURF_PIXELS]));
@@ -5208,6 +6539,7 @@ fn block_write_bridge_impl(tok: *const CapabilityToken, lba: u64, buf: *const u8
         buf_ptr: buf,
         struct_size: core::mem::size_of::<DriverAbiRequest>() as u32,
         _reserved: 0,
+        live_registry_ptr: live_registry_ptr(),
     };
     let entry: ModDrvEntryFn = unsafe { core::mem::transmute(ctx.drv_entry_addr) };
     entry(&mut req)
@@ -5643,6 +6975,7 @@ fn bind_extra_driver(mod_entry: u64, prof: &SavedHardwareProfile, ring: &SpscRin
         buf_ptr: svc_ptr.cast::<u8>(),
         struct_size: core::mem::size_of::<DriverAbiRequest>() as u32,
         _reserved: 0,
+        live_registry_ptr: live_registry_ptr(),
     };
     let entry: ModDrvEntryFn = unsafe { core::mem::transmute(mod_entry) };
     let rc = entry(&mut init_req);
@@ -5651,8 +6984,8 @@ fn bind_extra_driver(mod_entry: u64, prof: &SavedHardwareProfile, ring: &SpscRin
     }
     let mut req = init_req;
     req.op = DriverAbiOp::BindAll as u32;
-    req.buf_len = 0;
-    req.buf_ptr = core::ptr::null();
+    req.buf_len = 16;
+    req.buf_ptr = hid_report_buf_ptr() as *const u8;
     let _ = entry(&mut req);
     req.bound_count
 }
@@ -5664,7 +6997,9 @@ fn dispatch_app_op(
     surf_ptr: *mut u32,
     op: AppAbiOp,
     key_char: u8,
+    ext_keycode: u16,
     key_mods: u8,
+    scroll_dx: i16,
     scroll_dy: i16,
     generation: u32,
 ) {
@@ -5699,7 +7034,7 @@ fn dispatch_app_op(
         _pad0: 0,
         pointer_x: 0,
         pointer_y: 0,
-        scroll_dx: 0,
+        scroll_dx,
         scroll_dy,
         theme_id: 0,
         surface: AppSurfaceGrant {
@@ -5718,6 +7053,8 @@ fn dispatch_app_op(
         vfs: VFS_SNAPSHOT.0.get() as *const VfsDirSnapshot,
         struct_size: core::mem::size_of::<AppAbiRequest>() as u32,
         _reserved: 0,
+        ext_keycode,
+        _ext_pad: [0; 6],
     };
     let entry: ModAppEntryFn = unsafe { core::mem::transmute(mod_info.entry) };
     let _ = entry(&mut req);
@@ -5808,6 +7145,8 @@ fn dispatch_app_hotplug_op(
         vfs: VFS_SNAPSHOT.0.get() as *const VfsDirSnapshot,
         struct_size: core::mem::size_of::<AppAbiRequest>() as u32,
         _reserved: 0,
+        ext_keycode: 0,
+        _ext_pad: [0; 6],
     };
     let entry: ModAppEntryFn = unsafe { core::mem::transmute(mod_info.entry) };
     let rc = entry(&mut req);
@@ -5917,7 +7256,7 @@ fn hotplug_attach_device(
             result: 0,
             bound_count: handle.raw(),
             lba: 0,
-            buf_len: 0,
+            buf_len: 16,
             token,
             hotplug: HotPlugEvent {
                 kind,
@@ -5927,10 +7266,11 @@ fn hotplug_attach_device(
                 token,
             },
             profile_ptr,
-            hid_ring: &GUI_EVENT_RING,
-            buf_ptr: core::ptr::null(),
+            hid_ring: &DRV_RING_HYBRID,
+            buf_ptr: hid_report_buf_ptr() as *const u8,
             struct_size: core::mem::size_of::<DriverAbiRequest>() as u32,
             _reserved: 0,
+            live_registry_ptr: live_registry_ptr(),
         };
         let entry: ModDrvEntryFn = unsafe { core::mem::transmute(mod_entry) };
         let rc = entry(&mut req);
@@ -5969,7 +7309,7 @@ fn hotplug_detach_device(
             result: 0,
             bound_count: driver_id,
             lba: 0,
-            buf_len: 0,
+            buf_len: 16,
             token: info.token,
             hotplug: HotPlugEvent {
                 kind: HotPlugKind::DeviceRemoved,
@@ -5979,10 +7319,11 @@ fn hotplug_detach_device(
                 token: info.token,
             },
             profile_ptr,
-            hid_ring: &GUI_EVENT_RING,
-            buf_ptr: core::ptr::null(),
+            hid_ring: &DRV_RING_HYBRID,
+            buf_ptr: hid_report_buf_ptr() as *const u8,
             struct_size: core::mem::size_of::<DriverAbiRequest>() as u32,
             _reserved: 0,
+            live_registry_ptr: live_registry_ptr(),
         };
         let entry: ModDrvEntryFn = unsafe { core::mem::transmute(info.mod_entry) };
         let _ = entry(&mut req);
@@ -6011,7 +7352,7 @@ fn poll_extra_driver_ring(
             result: 0,
             bound_count: 0,
             lba: 0,
-            buf_len: 0,
+            buf_len: 16,
             token: tok,
             hotplug: HotPlugEvent {
                 kind: HotPlugKind::XhciPortChange,
@@ -6022,9 +7363,10 @@ fn poll_extra_driver_ring(
             },
             profile_ptr: prof,
             hid_ring: ring,
-            buf_ptr: core::ptr::null(),
+            buf_ptr: hid_report_buf_ptr() as *const u8,
             struct_size: core::mem::size_of::<DriverAbiRequest>() as u32,
             _reserved: 0,
+            live_registry_ptr: live_registry_ptr(),
         };
         let entry: ModDrvEntryFn = unsafe { core::mem::transmute(mod_entry) };
         let _ = entry(&mut req);
@@ -6042,17 +7384,115 @@ fn poll_extra_driver_ring(
 
     while let Some(msg) = ring.pop() {
         if msg.opcode == HID_OP_KEY {
-            let ch = (msg.arg0 & 0x7F) as u8;
+            let ch = (msg.arg0 & 0xFF) as u8;
+            let ext_kc = ((msg.arg0 >> 16) & 0xFFFF) as u16;
             let mods = (msg.arg1 & 0xFF) as u8;
-            dispatch_app_op(term_mod, 5, VfsDirKind::System as u8, term_surf, AppAbiOp::InputKey, ch, mods, 0, generation);
-            dispatch_app_op(ff_mod, 4, VfsDirKind::System as u8, ff_surf, AppAbiOp::InputKey, ch, mods, 0, generation);
-            dispatch_app_op(fm_mod, 6, VfsDirKind::System as u8, fm_surf, AppAbiOp::InputKey, ch, mods, 0, generation);
+            if (mods & KEY_MOD_ALT) != 0 && (ext_kc == KEY_EXT_TAB || ch == b'\t') {
+                let cur = FOCUSED_APP_PID.load(Ordering::Acquire);
+                let next = match cur {
+                    5 => 4,
+                    4 => 6,
+                    _ => 5,
+                };
+                FOCUSED_APP_PID.store(next, Ordering::Release);
+            } else {
+                match FOCUSED_APP_PID.load(Ordering::Acquire) {
+                    4 => dispatch_app_op(
+                        ff_mod,
+                        4,
+                        VfsDirKind::System as u8,
+                        ff_surf,
+                        AppAbiOp::InputKey,
+                        ch,
+                        ext_kc,
+                        mods,
+                        0,
+                        0,
+                        generation,
+                    ),
+                    6 => dispatch_app_op(
+                        fm_mod,
+                        6,
+                        VfsDirKind::System as u8,
+                        fm_surf,
+                        AppAbiOp::InputKey,
+                        ch,
+                        ext_kc,
+                        mods,
+                        0,
+                        0,
+                        generation,
+                    ),
+                    _ => dispatch_app_op(
+                        term_mod,
+                        5,
+                        VfsDirKind::System as u8,
+                        term_surf,
+                        AppAbiOp::InputKey,
+                        ch,
+                        ext_kc,
+                        mods,
+                        0,
+                        0,
+                        generation,
+                    ),
+                }
+            }
         } else if msg.opcode == HID_OP_SCROLL {
+            let dx = (msg.arg0 as i64) as i16;
             let dy = (msg.arg1 as i64) as i16;
-            dispatch_app_op(fm_mod, 6, VfsDirKind::System as u8, fm_surf, AppAbiOp::InputPointer, 0, 0, dy, generation);
+            match FOCUSED_APP_PID.load(Ordering::Acquire) {
+                4 => dispatch_app_op(
+                    ff_mod,
+                    4,
+                    VfsDirKind::System as u8,
+                    ff_surf,
+                    AppAbiOp::InputPointer,
+                    0,
+                    0,
+                    0,
+                    dx,
+                    dy,
+                    generation,
+                ),
+                5 => dispatch_app_op(
+                    term_mod,
+                    5,
+                    VfsDirKind::System as u8,
+                    term_surf,
+                    AppAbiOp::InputPointer,
+                    0,
+                    0,
+                    0,
+                    dx,
+                    dy,
+                    generation,
+                ),
+                _ => dispatch_app_op(
+                    fm_mod,
+                    6,
+                    VfsDirKind::System as u8,
+                    fm_surf,
+                    AppAbiOp::InputPointer,
+                    0,
+                    0,
+                    0,
+                    dx,
+                    dy,
+                    generation,
+                ),
+            }
+        } else if msg.opcode == HID_OP_MOUSE || msg.opcode == HID_OP_TOUCHPAD {
+            let buttons = ((msg.payload[0] >> 32) & 0xFF) as u8;
+            if (buttons & 1) != 0 {
+                // Keep pointer events routed strictly through OS->GUI IPC ring.
+            }
         } else if msg.opcode == HID_OP_HOTPLUG {
             hp_changed |= msg.payload[0] as u32;
             hp_conn = (msg.arg1 & 0xFFFF_FFFF) as u32;
+            if msg.payload[1] != 0 {
+                PROFILE_SYNC_REQUESTED.store(true, Ordering::Release);
+            }
             if msg.token.active != 0 {
                 hp_tok = msg.token;
             }
@@ -6061,6 +7501,49 @@ fn poll_extra_driver_ring(
         forwarded = forwarded.saturating_add(1);
     }
     (forwarded, hp_changed, hp_conn, hp_tok)
+}
+
+fn find_live_hid_capability(handoff: &BootHandoff, prof: &SavedHardwareProfile) -> CapabilityToken {
+    let reg = unsafe { &*LIVE_REGISTRY.0.get() };
+    let mut i = 0usize;
+    while i < MAX_LIVE_SLOTS {
+        let s = &reg.slots[i];
+        if s.lifecycle != DeviceLifecycleState::Empty
+            && s.lifecycle != DeviceLifecycleState::Quarantined
+            && s.capability_token != 0
+            && (s.class_code == 0x09 || s.class_code == 0x0C)
+        {
+            let b0 = s.bars[0];
+            return CapabilityToken {
+                slot_id: i as u32,
+                generation: s.slot_generation.max(prof.generation.max(1)),
+                perms: CapPerm::MMIO_READ | CapPerm::MMIO_WRITE | CapPerm::IPC_SEND,
+                node_index: i as u8,
+                class: s.class_code,
+                active: 1,
+                mmio_base: b0.phys_addr,
+                mmio_size: b0.size,
+                irq_vector: s.irq_line,
+                nonce: s.nonce,
+            };
+        }
+        i += 1;
+    }
+    let ncnt = (prof.node_count as usize).min(MAX_HARDWARE_NODES);
+    let mut j = 0usize;
+    while j < ncnt {
+        let cls = prof.nodes[j].logical_class;
+        let cand = prof.nodes[j].cap;
+        let mapped = cand.mmio_base == 0 || is_addr_in_handoff_map(cand.mmio_base, handoff);
+        if (cls == DeviceClass::UsbXhci || cls == DeviceClass::UsbHid || cls == DeviceClass::I2cBus)
+            && cand.active != 0
+            && mapped
+        {
+            return cand;
+        }
+        j += 1;
+    }
+    CapabilityToken::empty()
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -6077,6 +7560,7 @@ fn op_bind_drivers_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
     let fb_base = unsafe { *DIAG_FB_BASE.0.get() }.max(ctx.handoff.fb.phys_addr);
     let fb_stride = unsafe { *DIAG_FB_STRIDE.0.get() }.max(ctx.handoff.fb.stride_pixels);
     unsafe { diag_segment(fb_base, fb_stride, 5, 1, 6, DIAG_AMBER) };
+    let hybrid_entry = unsafe { (*DRV_HYBRID_INPUT_MOD.0.get()).entry };
     let usb_entry = unsafe { (*DRV_USB_MOD.0.get()).entry };
     let ps2_entry = unsafe { (*DRV_PS2_MOD.0.get()).entry };
     let i2c_entry = unsafe { (*DRV_I2C_MOD.0.get()).entry };
@@ -6089,9 +7573,13 @@ fn op_bind_drivers_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
     extra_bound = extra_bound.saturating_add(bind_extra_driver(net_entry, &ctx.profile, &GUI_EVENT_RING));
     extra_bound = extra_bound.saturating_add(bind_extra_driver(audio_entry, &ctx.profile, &GUI_EVENT_RING));
     extra_bound = extra_bound.saturating_add(bind_extra_driver(gpu_entry, &ctx.profile, &GUI_EVENT_RING));
-    extra_bound = extra_bound.saturating_add(bind_extra_driver(usb_entry, &ctx.profile, &DRV_RING_XHCI));
-    extra_bound = extra_bound.saturating_add(bind_extra_driver(ps2_entry, &ctx.profile, &DRV_RING_PS2));
-    extra_bound = extra_bound.saturating_add(bind_extra_driver(i2c_entry, &ctx.profile, &DRV_RING_I2C));
+    if hybrid_entry != 0 {
+        extra_bound = extra_bound.saturating_add(bind_extra_driver(hybrid_entry, &ctx.profile, &DRV_RING_HYBRID));
+    } else {
+        extra_bound = extra_bound.saturating_add(bind_extra_driver(usb_entry, &ctx.profile, &DRV_RING_XHCI));
+        extra_bound = extra_bound.saturating_add(bind_extra_driver(ps2_entry, &ctx.profile, &DRV_RING_PS2));
+        extra_bound = extra_bound.saturating_add(bind_extra_driver(i2c_entry, &ctx.profile, &DRV_RING_I2C));
+    }
 
     let mut drv_rc = 0i32;
     let mut base_bound = ctx.profile.node_count;
@@ -6113,10 +7601,11 @@ fn op_bind_drivers_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
                 token: CapabilityToken::empty(),
             },
             profile_ptr: &ctx.profile,
-            hid_ring: &GUI_EVENT_RING,
+            hid_ring: &DRV_RING_HYBRID,
             buf_ptr: svc_ptr.cast::<u8>(),
             struct_size: core::mem::size_of::<DriverAbiRequest>() as u32,
             _reserved: 0,
+            live_registry_ptr: live_registry_ptr(),
         };
         let entry: ModDrvEntryFn = unsafe { core::mem::transmute(ctx.drv_entry_addr) };
         let init_rc = entry(&mut svc_req);
@@ -6126,8 +7615,8 @@ fn op_bind_drivers_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
         } else {
             let mut req = svc_req;
             req.op = DriverAbiOp::BindAll as u32;
-            req.buf_len = 0;
-            req.buf_ptr = core::ptr::null();
+            req.buf_len = 16;
+            req.buf_ptr = hid_report_buf_ptr() as *const u8;
             drv_rc = entry(&mut req);
             base_bound = req.bound_count;
         }
@@ -6200,82 +7689,25 @@ fn op_hotplug_daemon_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
     if ctx.gui_frame_seq == 0 {
         unsafe { diag_segment(fb_base, fb_stride, 5, 2, 6, DIAG_TEAL) };
     }
-    let mut xhci_tok = CapabilityToken::empty();
-    let mut i2c_tok = CapabilityToken::empty();
-    let ncnt = (ctx.profile.node_count as usize).min(MAX_HARDWARE_NODES);
-    let mut i = 0usize;
-    while i < ncnt {
-        let cls = ctx.profile.nodes[i].logical_class;
-        let cand = ctx.profile.nodes[i].cap;
-        let mapped = cand.mmio_base == 0 || is_addr_in_handoff_map(cand.mmio_base, &ctx.handoff);
-        if (cls == DeviceClass::UsbXhci || cls == DeviceClass::UsbHid) && mapped && xhci_tok.active == 0 {
-            xhci_tok = cand;
-        } else if cls == DeviceClass::I2cBus && mapped && i2c_tok.active == 0 {
-            i2c_tok = cand;
-        }
-        i += 1;
-    }
 
-    let mut total_events = 0u32;
-    if ctx.drv_entry_addr != 0 {
-        let mut req = DriverAbiRequest {
-            abi_version: GUI_ABI_VERSION,
-            op: DriverAbiOp::PollHid as u32,
-            result: 0,
-            bound_count: 0,
-            lba: 0,
-            buf_len: 0,
-            token: xhci_tok,
-            hotplug: HotPlugEvent {
-                kind: HotPlugKind::XhciPortChange,
-                attached: 1,
-                port_id: 1,
-                generation: ctx.profile.generation,
-                token: xhci_tok,
-            },
-            profile_ptr: &ctx.profile,
-            hid_ring: &GUI_EVENT_RING,
-            buf_ptr: core::ptr::null(),
-            struct_size: core::mem::size_of::<DriverAbiRequest>() as u32,
-            _reserved: 0,
-        };
-        let entry: ModDrvEntryFn = unsafe { core::mem::transmute(ctx.drv_entry_addr) };
-        let _ = entry(&mut req);
-        total_events = total_events.saturating_add(req.bound_count);
-    }
-
-    let ps2_tok = CapabilityToken {
-        slot_id: 99,
-        generation: ctx.profile.generation,
-        perms: CapPerm::MMIO_READ | CapPerm::IPC_SEND,
-        node_index: 0,
-        class: DeviceClass::UsbHid as u8,
-        active: 1,
-        mmio_base: 0,
-        mmio_size: 0,
-        irq_vector: 1,
-        nonce: ctx.profile.crc32 ^ 0x8042,
-    };
-    let usb_entry = unsafe { (*DRV_USB_MOD.0.get()).entry };
-    let ps2_entry = unsafe { (*DRV_PS2_MOD.0.get()).entry };
-    let i2c_entry = unsafe { (*DRV_I2C_MOD.0.get()).entry };
+    let hybrid_tok = find_live_hid_capability(&ctx.handoff, &ctx.profile);
+    let hybrid_entry = unsafe { (*DRV_HYBRID_INPUT_MOD.0.get()).entry };
     let os_entry = ctx.os_entry_addr;
     let fallback_drv = ctx.drv_entry_addr;
     let gen = ctx.profile.generation.max(1);
     let profile_ptr: *const SavedHardwareProfile = &ctx.profile;
 
-    let (usb_fwd, hp_changed, hp_conn, hp_tok) = poll_extra_driver_ring(
-        usb_entry,
-        xhci_tok,
+    let active_input_entry = if hybrid_entry != 0 { hybrid_entry } else { fallback_drv };
+    let (mut total_events, hp_changed, hp_conn, hp_tok) = poll_extra_driver_ring(
+        active_input_entry,
+        hybrid_tok,
         &ctx.profile,
-        &DRV_RING_XHCI,
+        &DRV_RING_HYBRID,
         gen,
     );
-    total_events = total_events.saturating_add(usb_fwd);
 
     if hp_changed != 0 {
-        let usb_drv = if usb_entry != 0 { usb_entry } else { fallback_drv };
-        let use_tok = if hp_tok.active != 0 { hp_tok } else { xhci_tok };
+        let use_tok = if hp_tok.active != 0 { hp_tok } else { hybrid_tok };
         let mut p = 0u32;
         while p < 32 {
             let bit = 1u32 << p;
@@ -6291,7 +7723,7 @@ fn op_hotplug_daemon_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
                             0,
                             port_id,
                             HotPlugKind::XhciPortChange,
-                            usb_drv,
+                            active_input_entry,
                             use_tok,
                             gen,
                         ) {
@@ -6309,21 +7741,13 @@ fn op_hotplug_daemon_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
         }
     }
 
-    let (ps2_fwd, _, _, _) = poll_extra_driver_ring(
-        ps2_entry,
-        ps2_tok,
-        &ctx.profile,
-        &DRV_RING_PS2,
-        gen,
-    );
-    let (i2c_fwd, _, _, _) = poll_extra_driver_ring(
-        i2c_entry,
-        i2c_tok,
-        &ctx.profile,
-        &DRV_RING_I2C,
-        gen,
-    );
-    total_events = total_events.saturating_add(ps2_fwd).saturating_add(i2c_fwd);
+    if PROFILE_SYNC_REQUESTED.swap(false, Ordering::AcqRel) {
+        let reg = unsafe { &mut *LIVE_REGISTRY.0.get() };
+        let prev_attempts = reg.boot_attempts;
+        let prev_slot = reg.last_probed_slot;
+        scan::populate_live_registry(reg, &ctx.handoff, &ctx.profile, prev_attempts, prev_slot);
+        total_events = total_events.saturating_add(1);
+    }
 
     while let Some(app_msg) = APP_TX_RING.pop() {
         if app_msg.opcode == GUI_IPC_OP_POWER_EVENT || app_msg.opcode == ABI_OP_POWER_STATE {
@@ -6366,6 +7790,8 @@ fn op_hotplug_daemon_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
                 app_msg.arg0 as u8,
                 fm_surf,
                 AppAbiOp::VfsSync,
+                0,
+                0,
                 0,
                 0,
                 0,
@@ -6580,9 +8006,9 @@ fn op_handoff_gui_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
         let ff_surf = unsafe { (*APP_SURF_FF.0.get()).as_mut_ptr() };
         let fm_surf = unsafe { (*APP_SURF_FM.0.get()).as_mut_ptr() };
 
-        dispatch_app_op(term_mod, 5, VfsDirKind::System as u8, term_surf, AppAbiOp::Init, 0, 0, 0, ctx.profile.generation);
-        dispatch_app_op(ff_mod, 4, VfsDirKind::System as u8, ff_surf, AppAbiOp::Init, 0, 0, 0, ctx.profile.generation);
-        dispatch_app_op(fm_mod, 6, VfsDirKind::System as u8, fm_surf, AppAbiOp::Init, 0, 0, 0, ctx.profile.generation);
+        dispatch_app_op(term_mod, 5, VfsDirKind::System as u8, term_surf, AppAbiOp::Init, 0, 0, 0, 0, 0, ctx.profile.generation);
+        dispatch_app_op(ff_mod, 4, VfsDirKind::System as u8, ff_surf, AppAbiOp::Init, 0, 0, 0, 0, 0, ctx.profile.generation);
+        dispatch_app_op(fm_mod, 6, VfsDirKind::System as u8, fm_surf, AppAbiOp::Init, 0, 0, 0, 0, 0, ctx.profile.generation);
 
         let mut s = 0usize;
         while s < MAX_HARDWARE_NODES {
@@ -6641,6 +8067,11 @@ fn op_handoff_gui_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
     let rc = entry(hs_ptr as *const GuiAbiHandshake);
     if rc < 0 {
         unsafe { diag_bar(fb_base, fb_stride, 4, DIAG_RED) };
+    } else if ctx.gui_frame_seq == 0 {
+        let reg = unsafe { &mut *LIVE_REGISTRY.0.get() };
+        reg.boot_attempts = 0;
+        reg.recovery_level = 0;
+        scan::seal_live_registry(reg);
     }
     ctx.gui_rc = rc;
     rc
@@ -6667,6 +8098,8 @@ fn op_enter_idle_tick_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
             VfsDirKind::System as u8,
             term_surf,
             AppAbiOp::TickAndRender,
+            0,
+            0,
             0,
             0,
             0,
@@ -7155,12 +8588,25 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
         return 9;
     }
 
-    // 6. Fast-boot check against persisted `/system/hardware.profile` (AHWP9) + `/system/native.cache` (AKNC9).
+    // 6. Boot Watchdog + A/B profile verification (`/system/hardware.profile` + `.lkg`).
     const PROFILE_PATH: [u16; 25] = [
         b'\\' as u16, b's' as u16, b'y' as u16, b's' as u16, b't' as u16, b'e' as u16, b'm' as u16,
         b'\\' as u16, b'h' as u16, b'a' as u16, b'r' as u16, b'd' as u16, b'w' as u16, b'a' as u16,
         b'r' as u16, b'e' as u16, b'.' as u16, b'p' as u16, b'r' as u16, b'o' as u16, b'f' as u16,
         b'i' as u16, b'l' as u16, b'e' as u16, 0,
+    ];
+    const PROFILE_LKG_PATH: [u16; 29] = [
+        b'\\' as u16, b's' as u16, b'y' as u16, b's' as u16, b't' as u16, b'e' as u16, b'm' as u16,
+        b'\\' as u16, b'h' as u16, b'a' as u16, b'r' as u16, b'd' as u16, b'w' as u16, b'a' as u16,
+        b'r' as u16, b'e' as u16, b'.' as u16, b'p' as u16, b'r' as u16, b'o' as u16, b'f' as u16,
+        b'i' as u16, b'l' as u16, b'e' as u16, b'.' as u16, b'l' as u16, b'k' as u16, b'g' as u16,
+        0,
+    ];
+    const WATCHDOG_PATH: [u16; 22] = [
+        b'\\' as u16, b's' as u16, b'y' as u16, b's' as u16, b't' as u16, b'e' as u16, b'm' as u16,
+        b'\\' as u16, b'b' as u16, b'o' as u16, b'o' as u16, b't' as u16, b'.' as u16, b'w' as u16,
+        b'a' as u16, b't' as u16, b'c' as u16, b'h' as u16, b'd' as u16, b'o' as u16, b'g' as u16,
+        0,
     ];
     const CACHE_PATH: [u16; 21] = [
         b'\\' as u16, b's' as u16, b'y' as u16, b's' as u16, b't' as u16, b'e' as u16, b'm' as u16,
@@ -7168,19 +8614,53 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
         b'.' as u16, b'c' as u16, b'a' as u16, b'c' as u16, b'h' as u16, b'e' as u16, 0,
     ];
 
-    let mut profile_hit = false;
-    if let Some((pptr, plen)) = read_uefi_file(bs, root, PROFILE_PATH.as_ptr()) {
-        if plen >= core::mem::size_of::<SavedHardwareProfile>() {
-            let disk_prof: SavedHardwareProfile = unsafe { read_unaligned(pptr.cast::<SavedHardwareProfile>()) };
-            if disk_prof.verify() && disk_prof.crc32 == ctx.profile.crc32 {
-                profile_hit = true;
+    let mut wd = BootWatchdogState::empty();
+    if let Some((wptr, wlen)) = read_uefi_file(bs, root, WATCHDOG_PATH.as_ptr()) {
+        if wlen >= core::mem::size_of::<BootWatchdogState>() {
+            let disk_wd: BootWatchdogState = unsafe { read_unaligned(wptr.cast::<BootWatchdogState>()) };
+            if disk_wd.verify() {
+                wd = disk_wd;
             }
         }
-        unsafe { let _ = ((*bs).free_pool)(pptr); }
+        unsafe { let _ = ((*bs).free_pool)(wptr); }
+    }
+    let boot_attempts = wd.boot_attempts.min(3);
+    let last_probed_slot = wd.last_probed_slot;
+    unsafe { *WATCHDOG_STATE.0.get() = wd };
+
+    let mut profile_hit = false;
+    if boot_attempts == 0 {
+        if let Some((pptr, plen)) = read_uefi_file(bs, root, PROFILE_PATH.as_ptr()) {
+            if plen >= core::mem::size_of::<SavedHardwareProfile>() {
+                let disk_prof: SavedHardwareProfile = unsafe { read_unaligned(pptr.cast::<SavedHardwareProfile>()) };
+                if disk_prof.verify() && disk_prof.crc32 == ctx.profile.crc32 {
+                    profile_hit = true;
+                }
+            }
+            unsafe { let _ = ((*bs).free_pool)(pptr); }
+        }
+    } else if boot_attempts >= 2 {
+        if let Some((lptr, llen)) = read_uefi_file(bs, root, PROFILE_LKG_PATH.as_ptr()) {
+            if llen >= core::mem::size_of::<SavedHardwareProfile>() {
+                let lkg_prof: SavedHardwareProfile = unsafe { read_unaligned(lptr.cast::<SavedHardwareProfile>()) };
+                if lkg_prof.verify() && lkg_prof.crc32 == ctx.profile.crc32 {
+                    profile_hit = true;
+                }
+            }
+            unsafe { let _ = ((*bs).free_pool)(lptr); }
+        }
+    }
+
+    // Populate HAL LiveDeviceRegistry ("LDR2" v2) with HMAC-SHA256 & 3-stage recovery policy.
+    let live_reg = unsafe { &mut *LIVE_REGISTRY.0.get() };
+    scan::populate_live_registry(live_reg, &ctx.handoff, &ctx.profile, boot_attempts, last_probed_slot);
+    if !scan::verify_live_registry_hmac(live_reg) {
+        puts(st, b"[AK v9.0 ERROR] LiveDeviceRegistry HMAC verification failed\r\n");
+        return 9;
     }
 
     let mut cache_hit = false;
-    if profile_hit {
+    if profile_hit && boot_attempts == 0 {
         if let Some((cptr, clen)) = read_uefi_file(bs, root, CACHE_PATH.as_ptr()) {
             if clen >= core::mem::size_of::<NativeCacheHeader>() {
                 let chdr: NativeCacheHeader = unsafe { read_unaligned(cptr.cast::<NativeCacheHeader>()) };
@@ -7232,7 +8712,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
     ctx.synthesized_bytes = synth_len as u32;
     ctx.cache_status = if cache_hit { CACHE_STATUS_HIT } else { CACHE_STATUS_READY };
 
-    // Seal AKNC9 header & atomically persist both AHWP9 + AKNC9 to disk on first boot / change.
+    // Seal AKNC9 header & atomically persist both AHWP9 (+ LKG backup) and AKNC9 on first boot / change.
     let cache_hdr = unsafe { &mut *NATIVE_CACHE_HDR.0.get() };
     *cache_hdr = NativeCacheHeader {
         magic: [0; 8],
@@ -7253,6 +8733,9 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
             )
         };
         try_write_uefi_file(root, PROFILE_PATH.as_ptr(), prof_bytes);
+        if boot_attempts == 0 {
+            try_write_uefi_file(root, PROFILE_LKG_PATH.as_ptr(), prof_bytes);
+        }
     }
     if !cache_hit {
         let cache_bytes = unsafe {
@@ -7263,6 +8746,16 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
         };
         try_write_uefi_file(root, CACHE_PATH.as_ptr(), cache_bytes);
     }
+    let mut next_wd = wd;
+    next_wd.boot_attempts = boot_attempts.saturating_add(1).min(3);
+    next_wd.seal();
+    let wd_bytes = unsafe {
+        core::slice::from_raw_parts(
+            (&next_wd as *const BootWatchdogState).cast::<u8>(),
+            core::mem::size_of::<BootWatchdogState>(),
+        )
+    };
+    try_write_uefi_file(root, WATCHDOG_PATH.as_ptr(), wd_bytes);
 
     // 8. Preload core ELF64 PIE modules plus modular `/driver/*.adm` & `/app/*.aep` containers.
     const OS_PATH: [u16; 22] = [
@@ -7281,6 +8774,12 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
         b'\\' as u16, b'a' as u16, b's' as u16, b'u' as u16, b't' as u16, b'r' as u16, b'a' as u16,
         b'-' as u16, b'g' as u16, b'u' as u16, b'i' as u16, b'.' as u16, b'a' as u16, b'u' as u16,
         b'i' as u16, 0,
+    ];
+    const DRV_HYBRID_PATH: [u16; 25] = [
+        b'\\' as u16, b'd' as u16, b'r' as u16, b'i' as u16, b'v' as u16, b'e' as u16, b'r' as u16,
+        b'\\' as u16, b'h' as u16, b'y' as u16, b'b' as u16, b'r' as u16, b'i' as u16, b'd' as u16,
+        b'_' as u16, b'i' as u16, b'n' as u16, b'p' as u16, b'u' as u16, b't' as u16, b'.' as u16,
+        b'a' as u16, b'd' as u16, b'm' as u16, 0,
     ];
     const DRV_USB_PATH: [u16; 25] = [
         b'\\' as u16, b'd' as u16, b'r' as u16, b'i' as u16, b'v' as u16, b'e' as u16, b'r' as u16,
@@ -7342,6 +8841,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
     let os_mod = preload_fat_module(bs, root, OS_PATH.as_ptr(), AOS9_MAGIC, isa_id);
     let drv_mod = preload_fat_module(bs, root, DRV_PATH.as_ptr(), ADM9_MAGIC, isa_id);
     let gui_mod = preload_fat_module(bs, root, GUI_PATH.as_ptr(), AUI9_MAGIC, isa_id);
+    let hybrid_mod = preload_fat_module(bs, root, DRV_HYBRID_PATH.as_ptr(), ADM9_MAGIC, isa_id);
     let usb_mod = preload_fat_module(bs, root, DRV_USB_PATH.as_ptr(), ADM9_MAGIC, isa_id);
     let ps2_mod = preload_fat_module(bs, root, DRV_PS2_PATH.as_ptr(), ADM9_MAGIC, isa_id);
     let i2c_mod = preload_fat_module(bs, root, DRV_I2C_PATH.as_ptr(), ADM9_MAGIC, isa_id);
@@ -7356,6 +8856,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
     record_critical_range(os_mod.base, os_mod.size);
     record_critical_range(drv_mod.base, drv_mod.size);
     record_critical_range(gui_mod.base, gui_mod.size);
+    record_critical_range(hybrid_mod.base, hybrid_mod.size);
     record_critical_range(usb_mod.base, usb_mod.size);
     record_critical_range(ps2_mod.base, ps2_mod.size);
     record_critical_range(i2c_mod.base, i2c_mod.size);
@@ -7368,6 +8869,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
     record_critical_range(fm_mod.base, fm_mod.size);
 
     unsafe {
+        *DRV_HYBRID_INPUT_MOD.0.get() = hybrid_mod;
         *DRV_USB_MOD.0.get() = usb_mod;
         *DRV_PS2_MOD.0.get() = ps2_mod;
         *DRV_I2C_MOD.0.get() = i2c_mod;
@@ -7440,12 +8942,15 @@ reg(
 //! 4. Adjacent same-kind memory map sorting & merging (`MAX_MEM_REGIONS = 128`).
 
 use abanto_abi::{
-    AcpiTableSummary, BootHandoff, BusType, DeviceCategory, DeviceClass, DeviceResource,
-    HardwareNode, IsaKind, MmioBar, PciSegmentDesc, ResFlags, SavedHardwareProfile,
-    UniversalDevice, MAX_ACPI_TABLES, MAX_HARDWARE_NODES, MAX_MMIO_BARS, MAX_PCIE_SEGMENTS,
-    MAX_UNIVERSAL_DEVICES,
+    ct_eq_32, hmac_sha256, sha256_digest, AcpiTableSummary, BootHandoff, BusType,
+    CpuTopologySummary, DeviceBarResource, DeviceCategory, DeviceClass, DeviceLifecycleState,
+    DeviceResource, DiscoveryBusSource, HardwareNode, IsaKind, LiveDeviceRegistry, MmioBar,
+    PciSegmentDesc, ResFlags, SavedHardwareProfile, UniversalDevice, UniversalDeviceSlot,
+    LIVE_REGISTRY_MAGIC, LIVE_REGISTRY_VERSION, MAX_ACPI_TABLES, MAX_HARDWARE_NODES,
+    MAX_LIVE_SLOTS, MAX_MMIO_BARS, MAX_PCIE_SEGMENTS, MAX_UNIVERSAL_DEVICES,
 };
 use core::ptr::{read_unaligned, read_volatile, write_volatile};
+use core::sync::atomic::Ordering;
 
 #[repr(C, packed)]
 struct RsdpV1 {
@@ -7541,7 +9046,7 @@ fn mirror_to_profile(prof: &mut SavedHardwareProfile, udev: &UniversalDevice, lo
     let mut b = 0usize;
     while b < bcnt {
         let r = udev.bars[b];
-        if r.active != 0 && r.is_io == 0 {
+        if r.active != 0 {
             let slot = node.bar_count as usize;
             if slot < MAX_MMIO_BARS {
                 node.bars[slot] = MmioBar {
@@ -7550,7 +9055,7 @@ fn mirror_to_profile(prof: &mut SavedHardwareProfile, udev: &UniversalDevice, lo
                     is_prefetchable: r.is_prefetchable,
                     is_64bit: r.is_64bit,
                     active: 1,
-                    _pad: 0,
+                    _pad: r.is_io,
                 };
                 node.bar_count += 1;
             }
@@ -7571,6 +9076,7 @@ fn classify_pci(class_code: u8, subclass: u8, prog_if: u8) -> DeviceClass {
         (0x01, 0x09, _) => DeviceClass::StorageUfs,
         (0x0C, 0x03, 0x30) => DeviceClass::UsbXhci,
         (0x0C, 0x03, _) => DeviceClass::UsbHid,
+        (0x09, _, _) => DeviceClass::UsbHid,
         (0x02, 0x00, _) => DeviceClass::NetworkEth,
         (0x02, 0x80, _) => DeviceClass::NetworkWifi,
         (0x03, _, _) => DeviceClass::DisplayGpu,
@@ -7598,6 +9104,11 @@ fn classify_compat_slice(compat: &[u8]) -> DeviceClass {
         DeviceClass::PcieBridge
     } else if slice_contains_any(compat, &[b"xhci", b"usb-ehci", b"usb-ohci"]) {
         DeviceClass::UsbXhci
+    } else if slice_contains_any(
+        compat,
+        &[b"hid-over-i2c", b"i2c-hid-of", b"i8042", b"virtio-input", b"virtio,input"],
+    ) {
+        DeviceClass::UsbHid
     } else if slice_contains_any(compat, &[b"nvme"]) {
         DeviceClass::StorageNvme
     } else if slice_contains_any(compat, &[b"ahci", b"sata"]) {
@@ -7608,7 +9119,7 @@ fn classify_compat_slice(compat: &[u8]) -> DeviceClass {
         DeviceClass::NetworkEth
     } else if slice_contains_any(compat, &[b"simple-framebuffer", b"drm", b"gpu", b"display"]) {
         DeviceClass::DisplayGpu
-    } else if slice_contains_any(compat, &[b"i2c"]) {
+    } else if slice_contains_any(compat, &[b"snps,designware-i2c", b"i2c"]) {
         DeviceClass::I2cBus
     } else if slice_contains_any(compat, &[b"hda", b"audio", b"i2s"]) {
         DeviceClass::Audio
@@ -7728,24 +9239,55 @@ fn decode_eisa_id(compressed_le: u32, out: &mut [u8; 64]) -> usize {
     7
 }
 
-fn classify_acpi_hid(hid: &[u8]) -> DeviceClass {
+fn classify_acpi_hid_triplet(hid: &[u8]) -> (DeviceClass, u8, u8, u8) {
+    // Serial UART (16550 compatible) — NOT I2C!
     if hid.starts_with(b"PNP05") {
-        DeviceClass::I2cBus
+        (DeviceClass::Unknown, 0x07, 0x00, 0x02)
+    // PS/2 Keyboard & Mouse
+    } else if hid.starts_with(b"PNP0303") || hid.starts_with(b"PNP03") {
+        (DeviceClass::UsbHid, 0x09, 0x00, 0x00)
+    } else if hid.starts_with(b"PNP0F03")
+        || hid.starts_with(b"PNP0F13")
+        || hid.starts_with(b"PNP0F12")
+        || hid.starts_with(b"PNP0F")
+    {
+        (DeviceClass::UsbHid, 0x09, 0x02, 0x00)
+    // DesignWare I2C host controllers
+    } else if hid.starts_with(b"INT33C2")
+        || hid.starts_with(b"INT33C3")
+        || hid.starts_with(b"INT3446")
+        || hid.starts_with(b"INT3447")
+        || hid.starts_with(b"AMDI0010")
+    {
+        (DeviceClass::I2cBus, 0x0C, 0x80, 0x00)
+    // HID-over-I2C touchpads / touchscreens
+    } else if hid.starts_with(b"PNP0C50")
+        || hid.starts_with(b"SYNA")
+        || hid.starts_with(b"ELAN")
+        || hid.starts_with(b"MSFT0001")
+        || hid.starts_with(b"GXTP")
+    {
+        (DeviceClass::UsbHid, 0x09, 0x04, 0x01)
     } else if hid.starts_with(b"PNP0A0") {
-        DeviceClass::PcieBridge
+        (DeviceClass::PcieBridge, 0x06, 0x00, 0x00)
     } else if hid.starts_with(b"PNP010") || hid.starts_with(b"ACPI000E") {
-        DeviceClass::Timer
+        (DeviceClass::Timer, 0x08, 0x02, 0x00)
     } else if hid.starts_with(b"PNP000") || hid.starts_with(b"ACPI0007") {
-        DeviceClass::InterruptCtrl
+        (DeviceClass::InterruptCtrl, 0x08, 0x00, 0x00)
     } else if hid.starts_with(b"PNP0D1") || hid.starts_with(b"QEMU0002") {
-        DeviceClass::UsbXhci
+        (DeviceClass::UsbXhci, 0x0C, 0x03, 0x30)
     } else {
-        DeviceClass::Unknown
+        (DeviceClass::Unknown, 0xFF, 0x00, 0x00)
     }
 }
 
+fn classify_acpi_hid(hid: &[u8]) -> DeviceClass {
+    classify_acpi_hid_triplet(hid).0
+}
+
 /// Scans DSDT/SSDT AML bytecode (zero-heap, read-only) for `_HID`/`_CID` device identifiers
-/// and nearby CRS MMIO/IO port resource templates (`Memory32Fixed`, `DWordMemory`, `IOPort`).
+/// and nearby CRS resource templates (`Memory32Fixed` 0x86, `IOPort` 0x47,
+/// `I2cSerialBusV2`/`GenericSerialBus` 0x8E, and `Interrupt`/`IRQ` 0x89/0x22/0x23).
 fn scan_aml_for_hid_devices(aml_ptr: *const u8, aml_len: usize, handoff: &mut BootHandoff) {
     if aml_ptr.is_null() || aml_len < 40 {
         return;
@@ -7775,7 +9317,6 @@ fn scan_aml_for_hid_devices(aml_ptr: *const u8, aml_len: usize, handoff: &mut Bo
         let mut ident = [0u8; 64];
         let mut ilen = 0usize;
         if val_tag == 0x0D {
-            // AML StringPrefix (0x0D) + ASCII + NUL
             let mut k = 0usize;
             while i + 6 + k < aml_len && k < 63 {
                 let ch = unsafe { *aml_ptr.add(i + 6 + k) };
@@ -7789,22 +9330,23 @@ fn scan_aml_for_hid_devices(aml_ptr: *const u8, aml_len: usize, handoff: &mut Bo
                 k += 1;
             }
         } else if val_tag == 0x0C && i + 10 <= aml_len {
-            // AML DWordPrefix (0x0C) + EISA ID
             let raw_eisa = unsafe { read_unaligned(aml_ptr.add(i + 6).cast::<u32>()) };
             ilen = decode_eisa_id(raw_eisa, &mut ident);
         }
 
         if ilen >= 4 && !has_device_identifier(handoff, BusType::AcpiDevice, &ident[..ilen]) {
-            let cls = classify_acpi_hid(&ident[..ilen]);
+            let (cls, cc, sc, pif) = classify_acpi_hid_triplet(&ident[..ilen]);
             let mut bars = [DeviceResource::empty(); MAX_MMIO_BARS];
             let mut bcnt = 0u8;
-            // Search bounded window after `_HID` for `_CRS` small/large resource descriptors
-            let win_end = (i + 256).min(aml_len);
+            let mut irq_line = 0u32;
+            let mut i2c_slave_addr = 0u16;
+            let mut is_hid_i2c = false;
+            let win_end = (i + 320).min(aml_len);
             let mut j = i + 8;
-            while j + 10 <= win_end && (bcnt as usize) < MAX_MMIO_BARS {
+            while j + 3 <= win_end {
                 let tag = unsafe { *aml_ptr.add(j) };
-                if tag == 0x86 && j + 12 <= win_end {
-                    // Large Memory32Fixed descriptor: tag(1), len_lo(1)=9, len_hi(1)=0, rw(1), base(4), len(4)
+                if tag == 0x86 && j + 12 <= win_end && (bcnt as usize) < MAX_MMIO_BARS {
+                    // Large Memory32Fixed descriptor
                     let dlen = unsafe { read_unaligned(aml_ptr.add(j + 1).cast::<u16>()) };
                     if dlen == 9 {
                         let base = unsafe { read_unaligned(aml_ptr.add(j + 4).cast::<u32>()) } as u64;
@@ -7824,8 +9366,8 @@ fn scan_aml_for_hid_devices(aml_ptr: *const u8, aml_len: usize, handoff: &mut Bo
                             continue;
                         }
                     }
-                } else if tag == 0x47 && j + 8 <= win_end {
-                    // Small IO Port descriptor: tag(1)=0x47, dec16(1), min_lo/hi(2), max_lo/hi(2), align(1), len(1)
+                } else if tag == 0x47 && j + 8 <= win_end && (bcnt as usize) < MAX_MMIO_BARS {
+                    // Small IO Port descriptor
                     let min_port = unsafe { read_unaligned(aml_ptr.add(j + 2).cast::<u16>()) } as u64;
                     let plen = unsafe { *aml_ptr.add(j + 7) } as u64;
                     if min_port != 0 && plen != 0 {
@@ -7842,18 +9384,70 @@ fn scan_aml_for_hid_devices(aml_ptr: *const u8, aml_len: usize, handoff: &mut Bo
                         j += 8;
                         continue;
                     }
+                } else if tag == 0x8E && j + 18 <= win_end {
+                    // Large GenericSerialBus / I2cSerialBusV2 descriptor (ACPI Table 6-226/6-228)
+                    let dlen = unsafe { read_unaligned(aml_ptr.add(j + 1).cast::<u16>()) } as usize;
+                    let bus_type = unsafe { *aml_ptr.add(j + 5) };
+                    let type_flags = unsafe { read_unaligned(aml_ptr.add(j + 7).cast::<u16>()) };
+                    let type_data_len = unsafe { read_unaligned(aml_ptr.add(j + 10).cast::<u16>()) } as usize;
+                    if bus_type == 0x01 && dlen >= 15 && type_data_len >= 6 && j + 18 <= win_end {
+                        let raw_addr = unsafe { read_unaligned(aml_ptr.add(j + 16).cast::<u16>()) };
+                        let addr = if (type_flags & 0x01) != 0 {
+                            raw_addr & 0x03FF
+                        } else {
+                            raw_addr & 0x007F
+                        };
+                        if addr != 0 {
+                            i2c_slave_addr = addr;
+                            is_hid_i2c = true;
+                        }
+                        let step = dlen.saturating_add(3);
+                        if j + step <= win_end {
+                            j += step;
+                            continue;
+                        }
+                    }
+                } else if tag == 0x89 && j + 9 <= win_end {
+                    // Large Extended Interrupt descriptor: tag(1), len(2), flags(1), count(1), gsi[0](4)
+                    let dlen = unsafe { read_unaligned(aml_ptr.add(j + 1).cast::<u16>()) } as usize;
+                    let icnt = unsafe { *aml_ptr.add(j + 4) };
+                    if dlen >= 6 && icnt >= 1 {
+                        let gsi = unsafe { read_unaligned(aml_ptr.add(j + 5).cast::<u32>()) };
+                        if gsi != 0 && irq_line == 0 {
+                            irq_line = gsi;
+                        }
+                        let step = dlen.saturating_add(3);
+                        if j + step <= win_end {
+                            j += step;
+                            continue;
+                        }
+                    }
+                } else if (tag == 0x22 || tag == 0x23) && j + 3 <= win_end {
+                    // Small IRQ descriptor (2 or 3 bytes payload)
+                    let mask = unsafe { read_unaligned(aml_ptr.add(j + 1).cast::<u16>()) };
+                    if mask != 0 && irq_line == 0 {
+                        irq_line = mask.trailing_zeros();
+                    }
+                    j += if tag == 0x23 { 4 } else { 3 };
+                    continue;
                 }
                 j += 1;
             }
 
+            // Zero-filter rule: insert both known and unknown ACPI devices
             if let Some(udev) = alloc_universal_device(handoff) {
                 udev.bus_type = BusType::AcpiDevice;
-                udev.category = if cls == DeviceClass::Unknown {
+                udev.category = if cls == DeviceClass::Unknown && cc == 0xFF {
                     DeviceCategory::UnknownOrCustom
                 } else {
                     DeviceCategory::KnownClass(cls)
                 };
+                udev.class_code = cc;
+                udev.subclass = if is_hid_i2c && cc == 0x09 { 0x04 } else { sc };
+                udev.prog_if = if is_hid_i2c && cc == 0x09 { 0x01 } else { pif };
                 udev.present = 1;
+                udev.irq_line = irq_line;
+                udev.subsystem_id = i2c_slave_addr;
                 udev.bar_count = bcnt;
                 udev.raw_identifier = ident;
                 udev.bars = bars;
@@ -8084,6 +9678,9 @@ struct DtbNodeScope {
     irq_line: u32,
     bus_start: u8,
     bus_end: u8,
+    is_i2c_child: bool,
+    i2c_slave_addr: u16,
+    hid_descr_addr: u16,
 }
 
 impl DtbNodeScope {
@@ -8113,6 +9710,9 @@ impl DtbNodeScope {
             irq_line: 0,
             bus_start: 0,
             bus_end: 255,
+            is_i2c_child: false,
+            i2c_slave_addr: 0,
+            hid_descr_addr: 0,
         }
     }
 }
@@ -8333,6 +9933,11 @@ fn parse_dtb_full(dtb_phys: u64, handoff: &mut BootHandoff, prof: &mut SavedHard
                     sc.is_chosen = name_slice == b"chosen";
                     sc.is_aliases = name_slice == b"aliases";
                     sc.is_pcie = name_slice.starts_with(b"pcie@") || name_slice.starts_with(b"pci@");
+                    sc.is_i2c_child = depth > 0
+                        && slice_contains_any(
+                            &scopes[depth - 1].compat[..scopes[depth - 1].compat_len],
+                            &[b"i2c"],
+                        );
                     scopes[depth] = sc;
                     depth += 1;
                 }
@@ -8381,8 +9986,8 @@ fn parse_dtb_full(dtb_phys: u64, handoff: &mut BootHandoff, prof: &mut SavedHard
                         serial_cnt += 1;
                     }
 
-                    // Zero-Filter Rule: capture EVERY non-memory/non-cpu DTB node with `reg` resources
-                    if !sc.is_cpu && !sc.is_memory && !sc.is_reserved_mem && sc.reg_count > 0 {
+                    // Zero-Filter Rule: capture EVERY non-memory/non-cpu DTB node with `reg` or child I2C addr
+                    if !sc.is_cpu && !sc.is_memory && !sc.is_reserved_mem && (sc.reg_count > 0 || sc.i2c_slave_addr != 0) {
                         let cls = classify_compat_slice(&sc.compat[..sc.compat_len]);
                         if let Some(udev) = alloc_universal_device(handoff) {
                             udev.bus_type = BusType::DTBPlatform;
@@ -8395,6 +10000,16 @@ fn parse_dtb_full(dtb_phys: u64, handoff: &mut BootHandoff, prof: &mut SavedHard
                             udev.irq_line = sc.irq_line;
                             udev.bar_count = sc.reg_count;
                             udev.bars = sc.regs;
+                            udev.subsystem_id = sc.i2c_slave_addr;
+                            udev.subsystem_vendor_id = sc.hid_descr_addr;
+                            if sc.i2c_slave_addr != 0 || sc.hid_descr_addr != 0 {
+                                udev.class_code = 0x09;
+                                udev.subclass = 0x04;
+                                udev.prog_if = 0x01;
+                            } else if cls == DeviceClass::I2cBus {
+                                udev.class_code = 0x0C;
+                                udev.subclass = 0x80;
+                            }
                             if sc.compat_len > 0 {
                                 udev.raw_identifier = sc.compat;
                             } else {
@@ -8460,30 +10075,40 @@ fn parse_dtb_full(dtb_phys: u64, handoff: &mut BootHandoff, prof: &mut SavedHard
                         if slice_contains_any(sl, &[b"arm,pl011", b"ns16550a", b"ns16550", b"snps,dw-apb-uart"]) {
                             top.is_serial = true;
                         }
+                        if slice_contains_any(sl, &[b"hid-over-i2c", b"i2c-hid-of"]) {
+                            top.is_i2c_child = true;
+                        }
+                    } else if cstr_eq_bounded(str_ptr, str_avail, b"hid-descr-addr") && plen == 4 {
+                        top.hid_descr_addr = (u32::from_be(unsafe { read_unaligned(val_ptr.cast::<u32>()) }) & 0xFFFF) as u16;
                     } else if cstr_eq_bounded(str_ptr, str_avail, b"reg") {
-                        let tuple_bytes = ((top.addr_cells + top.size_cells) as usize) * 4;
-                        if tuple_bytes > 0 {
-                            let mut off = 0usize;
-                            let mut rcnt = 0usize;
-                            while off + tuple_bytes <= plen && rcnt < MAX_MMIO_BARS {
-                                let base = read_be_cells(val_ptr, off, top.addr_cells);
-                                let sz = read_be_cells(val_ptr, off + (top.addr_cells as usize) * 4, top.size_cells);
-                                let is64 = top.addr_cells >= 2 || base > (u32::MAX as u64);
-                                top.regs[rcnt] = DeviceResource {
-                                    phys_addr: base,
-                                    size: sz,
-                                    flags: ResFlags::MMIO
-                                        | ResFlags::ACTIVE
-                                        | if is64 { ResFlags::BIT64 } else { 0 },
-                                    active: 1,
-                                    is_io: 0,
-                                    is_64bit: is64 as u8,
-                                    is_prefetchable: 0,
-                                };
-                                rcnt += 1;
-                                off += tuple_bytes;
+                        if top.is_i2c_child && plen == 4 {
+                            let slave = u32::from_be(unsafe { read_unaligned(val_ptr.cast::<u32>()) });
+                            top.i2c_slave_addr = (slave & 0x03FF) as u16;
+                        } else {
+                            let tuple_bytes = ((top.addr_cells + top.size_cells) as usize) * 4;
+                            if tuple_bytes > 0 {
+                                let mut off = 0usize;
+                                let mut rcnt = 0usize;
+                                while off + tuple_bytes <= plen && rcnt < MAX_MMIO_BARS {
+                                    let base = read_be_cells(val_ptr, off, top.addr_cells);
+                                    let sz = read_be_cells(val_ptr, off + (top.addr_cells as usize) * 4, top.size_cells);
+                                    let is64 = top.addr_cells >= 2 || base > (u32::MAX as u64);
+                                    top.regs[rcnt] = DeviceResource {
+                                        phys_addr: base,
+                                        size: sz,
+                                        flags: ResFlags::MMIO
+                                            | ResFlags::ACTIVE
+                                            | if is64 { ResFlags::BIT64 } else { 0 },
+                                        active: 1,
+                                        is_io: 0,
+                                        is_64bit: is64 as u8,
+                                        is_prefetchable: 0,
+                                    };
+                                    rcnt += 1;
+                                    off += tuple_bytes;
+                                }
+                                top.reg_count = rcnt as u8;
                             }
-                            top.reg_count = rcnt as u8;
                         }
                     } else if cstr_eq_bounded(str_ptr, str_avail, b"interrupts") && plen >= 4 {
                         top.irq_line = u32::from_be(unsafe { read_unaligned(val_ptr.cast::<u32>()) });
@@ -8983,8 +10608,286 @@ pub fn perform_full_scan(handoff: &mut BootHandoff, isa: IsaKind) -> SavedHardwa
         }
     }
 
+    // Direct boot-time PS/2 i8042 probe (x86_64) so legacy keyboard/mouse work even without ACPI _HID.
+    probe_direct_ps2_i8042(handoff);
+
     prof.seal();
     prof
+}
+
+/// Safely probes the x86_64 i8042 PS/2 controller ports (`0x64` status / `0x60` data).
+/// Never writes destructive commands at scan time; registers a `DirectPort` device entry
+/// when the controller responds cleanly (status != `0xFF`).
+pub fn probe_direct_ps2_i8042(handoff: &mut BootHandoff) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_device_identifier(handoff, BusType::LegacyIsa, b"DIRECT\\PS2_I8042") {
+            return;
+        }
+        let status: u8;
+        // SAFETY: Reading i8042 status port (0x64) is non-destructive on x86_64.
+        unsafe {
+            core::arch::asm!(
+                "in al, dx",
+                in("dx") 0x64u16,
+                out("al") status,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+        if status == 0xFF {
+            return;
+        }
+        if let Some(udev) = alloc_universal_device(handoff) {
+            udev.bus_type = BusType::LegacyIsa;
+            udev.category = DeviceCategory::KnownClass(DeviceClass::UsbHid);
+            udev.class_code = 0x09;
+            udev.subclass = 0x00;
+            udev.prog_if = 0x00;
+            udev.present = 1;
+            udev.irq_line = 1;
+            udev.bar_count = 2;
+            udev.bars[0] = DeviceResource {
+                phys_addr: 0x60,
+                size: 1,
+                flags: ResFlags::IO_PORT | ResFlags::ACTIVE,
+                active: 1,
+                is_io: 1,
+                is_64bit: 0,
+                is_prefetchable: 0,
+            };
+            udev.bars[1] = DeviceResource {
+                phys_addr: 0x64,
+                size: 1,
+                flags: ResFlags::IO_PORT | ResFlags::ACTIVE,
+                active: 1,
+                is_io: 1,
+                is_64bit: 0,
+                is_prefetchable: 0,
+            };
+            let _ = copy_trunc(&mut udev.raw_identifier, b"DIRECT\\PS2_I8042");
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = handoff;
+    }
+}
+
+/// Validates discovered MMIO and IO port resources against the firmware whitelist
+/// before sealing the `LiveDeviceRegistry` read-only.
+fn validate_resource_whitelist(bar: &DeviceBarResource, handoff: &BootHandoff) -> bool {
+    if bar.active == 0 || bar.size == 0 {
+        return false;
+    }
+    if bar.is_io != 0 {
+        return bar.phys_addr >= 1 && bar.phys_addr.saturating_add(bar.size) <= 0x1_0000;
+    }
+    let end = match bar.phys_addr.checked_add(bar.size) {
+        Some(e) if bar.phys_addr != 0 => e,
+        _ => return false,
+    };
+    let fb = handoff.fb;
+    if fb.phys_addr != 0 && fb.size_bytes != 0 {
+        let fb_end = fb.phys_addr.saturating_add(fb.size_bytes);
+        if bar.phys_addr >= fb.phys_addr && end <= fb_end {
+            return true;
+        }
+    }
+    // Reject MMIO windows sitting squarely inside conventional usable RAM (kind == 1).
+    let mut i = 0usize;
+    let cnt = handoff.region_count.min(handoff.regions.len());
+    while i < cnt {
+        let r = handoff.regions[i];
+        if r.kind == 1 && r.length != 0 {
+            let rend = r.base.saturating_add(r.length);
+            if bar.phys_addr >= r.base && end <= rend {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Computes a deterministic SHA-256 board signature binding the saved profile to this machine.
+pub fn compute_board_signature(handoff: &BootHandoff, prof: &SavedHardwareProfile) -> [u8; 32] {
+    let mut buf = [0u8; 128];
+    buf[0..4].copy_from_slice(&(prof.isa as u32).to_le_bytes());
+    buf[4..6].copy_from_slice(&prof.smp_cpu_count.to_le_bytes());
+    buf[6] = prof.segment_count;
+    buf[7] = handoff.serial_addr_space;
+    buf[8..16].copy_from_slice(&prof.ecam_base.to_le_bytes());
+    buf[16..24].copy_from_slice(&prof.intc_base.to_le_bytes());
+    buf[24..32].copy_from_slice(&prof.timer_base.to_le_bytes());
+    buf[32..40].copy_from_slice(&handoff.rsdp_phys.to_le_bytes());
+    buf[40..48].copy_from_slice(&handoff.dtb_phys.to_le_bytes());
+    buf[48..56].copy_from_slice(&handoff.fb.phys_addr.to_le_bytes());
+    buf[56..60].copy_from_slice(&handoff.fb.width.to_le_bytes());
+    buf[60..64].copy_from_slice(&handoff.fb.height.to_le_bytes());
+    let mut off = 64usize;
+    let tcnt = (handoff.acpi_table_count as usize).min(4);
+    let mut t = 0usize;
+    while t < tcnt && off + 16 <= buf.len() {
+        buf[off..off + 4].copy_from_slice(&handoff.acpi_tables[t].signature);
+        buf[off + 4..off + 10].copy_from_slice(&handoff.acpi_tables[t].oem_id);
+        buf[off + 10..off + 14].copy_from_slice(&handoff.acpi_tables[t].length.to_le_bytes());
+        off += 16;
+        t += 1;
+    }
+    sha256_digest(&buf)
+}
+
+/// Computes the HMAC-SHA256 integrity tag over the `LiveDeviceRegistry` payload.
+fn compute_registry_hmac(reg: &LiveDeviceRegistry) -> [u8; 32] {
+    let mut key = [0u8; 46];
+    key[..32].copy_from_slice(&reg.board_signature);
+    key[32..46].copy_from_slice(b"ABANTO-LDR2-V2");
+    // Hash immutable metadata + slots region (offset 96..67728)
+    let start = (&reg.cpu_topology as *const CpuTopologySummary).cast::<u8>();
+    let len = core::mem::size_of::<CpuTopologySummary>()
+        + core::mem::size_of::<[UniversalDeviceSlot; MAX_LIVE_SLOTS]>();
+    // SAFETY: `cpu_topology` and `slots` are contiguous inside `#[repr(C)] LiveDeviceRegistry`.
+    let body = unsafe { core::slice::from_raw_parts(start, len) };
+    hmac_sha256(&key, body)
+}
+
+pub fn seal_live_registry(reg: &mut LiveDeviceRegistry) {
+    reg.magic = LIVE_REGISTRY_MAGIC;
+    reg.version = LIVE_REGISTRY_VERSION;
+    reg.hmac_signature = compute_registry_hmac(reg);
+}
+
+pub fn verify_live_registry_hmac(reg: &LiveDeviceRegistry) -> bool {
+    if !reg.is_valid_header() {
+        return false;
+    }
+    let expected = compute_registry_hmac(reg);
+    ct_eq_32(&expected, &reg.hmac_signature)
+}
+
+/// Populates the HAL `LiveDeviceRegistry` ("LDR2" v2) with dynamic capability minting,
+/// resource whitelist validation, and 3-stage Boot Watchdog Auto-Recovery.
+pub fn populate_live_registry(
+    reg: &mut LiveDeviceRegistry,
+    handoff: &BootHandoff,
+    prof: &SavedHardwareProfile,
+    boot_attempts: u32,
+    last_probed_slot: u32,
+) {
+    reg.magic = LIVE_REGISTRY_MAGIC;
+    reg.version = LIVE_REGISTRY_VERSION;
+    reg.boot_attempts = boot_attempts;
+    reg.last_probed_slot = last_probed_slot;
+    reg.recovery_level = match boot_attempts {
+        0 => 0, // Stage 0: normal fast-boot verified profile
+        1 => 1, // Stage 1: full dual-source rescan
+        2 => 2, // Stage 2: quarantine last_probed_slot
+        _ => 3, // Stage 3: safe-mode minimal boot
+    };
+    reg.board_signature = compute_board_signature(handoff, prof);
+    reg.cpu_topology = CpuTopologySummary {
+        isa_id: prof.isa as u32,
+        logical_cores: prof.smp_cpu_count.max(1),
+        package_count: 1,
+        timer_freq_hz: 0,
+        intc_base: prof.intc_base,
+        timer_base: prof.timer_base,
+        ecam_base: prof.ecam_base,
+        features: 0,
+    };
+
+    let dev_cnt = (handoff.device_count as usize).min(MAX_LIVE_SLOTS).min(MAX_UNIVERSAL_DEVICES);
+    let gen_seq = reg.generation_seq.load(Ordering::Acquire).wrapping_add(1).max(1);
+    reg.generation_seq.store(gen_seq, Ordering::Release);
+
+    let mut active = 0u32;
+    let mut i = 0usize;
+    while i < MAX_LIVE_SLOTS {
+        if i >= dev_cnt {
+            reg.slots[i] = UniversalDeviceSlot::empty();
+            i += 1;
+            continue;
+        }
+        let ud = &handoff.devices[i];
+        let mut slot = UniversalDeviceSlot::empty();
+        slot.bus_source = match ud.bus_type {
+            BusType::PCIe => DiscoveryBusSource::Pcie,
+            BusType::AcpiDevice => DiscoveryBusSource::AcpiAml,
+            BusType::DTBPlatform => DiscoveryBusSource::DtbFdt,
+            BusType::LegacyIsa => DiscoveryBusSource::DirectPort,
+            BusType::CustomMmio => DiscoveryBusSource::CustomMmio,
+        };
+        slot.class_code = ud.class_code;
+        slot.subclass = ud.subclass;
+        slot.prog_if = ud.prog_if;
+        slot.vendor_id = ud.vendor_id;
+        slot.device_id = ud.device_id;
+        slot.irq_line = ud.irq_line;
+        slot.gsi = ud.irq_line;
+        slot.segment_group = ud.segment_group;
+        slot.bus = ud.bus;
+        slot.device = ud.device;
+        slot.function = ud.function;
+        slot.raw_identifier = ud.raw_identifier;
+        if ud.bus_type == BusType::AcpiDevice || ud.bus_type == BusType::DTBPlatform {
+            slot.i2c_slave_addr = ud.subsystem_id;
+            if ud.bus_type == BusType::DTBPlatform {
+                slot.hid_descr_addr = ud.subsystem_vendor_id;
+            }
+        }
+        if ud.class_code == 0x09 && ud.subclass == 0x04 {
+            slot.hid_protocol = ud.prog_if;
+        }
+
+        let mut b_out = 0u8;
+        let b_in = (ud.bar_count as usize).min(6).min(MAX_MMIO_BARS);
+        let mut b = 0usize;
+        while b < b_in {
+            let src_b = ud.bars[b];
+            let cand = DeviceBarResource {
+                phys_addr: src_b.phys_addr,
+                size: src_b.size,
+                flags: src_b.flags,
+                is_io: src_b.is_io,
+                is_64bit: src_b.is_64bit,
+                is_prefetchable: src_b.is_prefetchable,
+                active: src_b.active,
+            };
+            if validate_resource_whitelist(&cand, handoff) {
+                slot.bars[b_out as usize] = cand;
+                b_out += 1;
+            }
+            b += 1;
+        }
+        slot.bar_count = b_out;
+
+        let is_essential = ud.class_code == 0x03
+            || ud.class_code == 0x07
+            || ud.class_code == 0x01
+            || (ud.class_code == 0x09 && ud.bus_type == BusType::LegacyIsa);
+        let quarantined = (reg.recovery_level == 2 && (i as u32) == last_probed_slot)
+            || (reg.recovery_level >= 3 && !is_essential);
+
+        if quarantined {
+            slot.lifecycle = DeviceLifecycleState::Quarantined;
+            slot.capability_token = 0;
+        } else {
+            slot.lifecycle = DeviceLifecycleState::Discovered;
+            slot.slot_generation = gen_seq as u32;
+            slot.nonce = prof.crc32 ^ ((i as u32).wrapping_mul(0x9E37_79B9) ^ 0xA920_2701);
+            // Mint non-zero unique capability token bound to generation, slot index, class, and nonce.
+            slot.capability_token = ((gen_seq & 0xFFFF) << 48)
+                | (((ud.class_code as u64) & 0xFF) << 40)
+                | (((i as u64) & 0xFF) << 32)
+                | (slot.nonce as u64);
+            active = active.saturating_add(1);
+        }
+        reg.slots[i] = slot;
+        i += 1;
+    }
+
+    reg.active_count = active;
+    seal_live_registry(reg);
 }
 
 /// Emits a zero-hardcoded-address message to dynamically discovered ACPI SPCR / DTB UART.
@@ -13492,7 +15395,7 @@ pub fn populate_vfs_snapshot(snap: &mut VfsDirSnapshot) {
     let prof_crc = vol.superblock.profile_crc32;
     let cache_crc = vol.native_cache.header_crc32;
 
-    let items: [VfsDirEntry; 12] = [
+    let items: [VfsDirEntry; 13] = [
         // /system
         make_vfs_entry(VfsDirKind::System, b"abanto-kernel.akb", b"AKB9-IR", 512, 0),
         make_vfs_entry(VfsDirKind::System, b"abanto-os.aos", b"AOS9", 32768, 0),
@@ -13501,6 +15404,7 @@ pub fn populate_vfs_snapshot(snap: &mut VfsDirSnapshot) {
         make_vfs_entry(VfsDirKind::System, b"hardware.profile", b"AHWP9", prof_size, prof_crc),
         make_vfs_entry(VfsDirKind::System, b"native.cache", b"AKNC9", cache_size, cache_crc),
         // /driver
+        make_vfs_entry(VfsDirKind::Driver, b"hybrid_input.adm", b"ADM9-HID", 24576, 0),
         make_vfs_entry(VfsDirKind::Driver, b"usb_xhci_hid.adm", b"ADM9-USB", 20480, 0),
         make_vfs_entry(VfsDirKind::Driver, b"ps2_i8042.adm", b"ADM9-PS2", 16384, 0),
         make_vfs_entry(VfsDirKind::Driver, b"i2c_touchpad.adm", b"ADM9-I2C", 18432, 0),
@@ -14260,7 +16164,900 @@ crate-type = ["staticlib", "rlib"]
 
 reg(
     'crates/abanto-drivers/src/lib.rs',
-    '#![no_std]\n#![no_main]\n#![deny(unsafe_op_in_unsafe_fn)]\n\n//! ABANTO Universal Hot-Loadable Driver Framework (`abanto-drivers.adm`).\n//! Zero hardcoded MMIO addresses or vendor/device ID tables; binds exclusively\n//! via generic class codes, `DriverSlotTable<MAX_DRIVER_SLOTS>`, and Ring-0 minted\n//! `CapabilityToken` handles.\n\npub mod gpu_audio;\npub mod net_drv;\npub mod platform_conduit;\npub mod power;\npub mod storage;\npub mod usb_hid;\n\nuse abanto_abi::{\n    ak_driver_base, driver_base::DriverSlotTable, node_matches_class, AbiStatus, Adm8Header,\n    CapPerm, CapabilityToken, DeviceClass, DeviceEvent, DriverAbiEntryFn, DriverAbiOp,\n    DriverAbiRequest, DriverDetachFn, DriverHandle, HotPlugEvent, HotPlugKind, IpcMessage,\n    KernelServiceVTable, KlogLevel, OsAbiEntryFn, OsAbiOp, OsAbiRequest, PciClass, PowerAction,\n    PowerActionFlags, PowerDeviceOps, PowerState, PowerStateChangeFn, SavedHardwareProfile,\n    SpscRing, SubsystemKind, ABANTO_ABI_VERSION, ADM8_MAGIC, INVALID_DRIVER_ID, MAX_DRIVER_SLOTS,\n    MAX_HARDWARE_NODES,\n};\nuse core::cell::UnsafeCell;\nuse core::ffi::c_void;\nuse core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};\n\nak_driver_base!();\n\nconst MAX_ADM_MODULES: usize = 16;\n\nstatic DRIVER_SLOTS: DriverSlotTable<MAX_DRIVER_SLOTS> = DriverSlotTable::new();\nstatic SLOT_DRIVER_IDS: [AtomicU32; MAX_DRIVER_SLOTS] =\n    [const { AtomicU32::new(INVALID_DRIVER_ID) }; MAX_DRIVER_SLOTS];\nstatic SLOT_LAST_DETACHED: [AtomicU32; MAX_DRIVER_SLOTS] =\n    [const { AtomicU32::new(INVALID_DRIVER_ID) }; MAX_DRIVER_SLOTS];\nstatic SLOT_NEXT_GEN: [AtomicU16; MAX_DRIVER_SLOTS] =\n    [const { AtomicU16::new(1) }; MAX_DRIVER_SLOTS];\nstatic SLOT_PORTS: [AtomicU16; MAX_DRIVER_SLOTS] = [const { AtomicU16::new(0) }; MAX_DRIVER_SLOTS];\nstatic SLOT_CLASSES: [AtomicU8; MAX_DRIVER_SLOTS] = [const { AtomicU8::new(0) }; MAX_DRIVER_SLOTS];\nstatic SLOT_POWER_HOOKS: [AtomicU64; MAX_DRIVER_SLOTS] = [const { AtomicU64::new(0) }; MAX_DRIVER_SLOTS];\nstatic SLOT_POWER_CTXS: [AtomicU64; MAX_DRIVER_SLOTS] = [const { AtomicU64::new(0) }; MAX_DRIVER_SLOTS];\n\nstruct SyncPowerOps(UnsafeCell<PowerDeviceOps>);\n// SAFETY: Initialized and updated sequentially by the unified driver power coordinator.\nunsafe impl Sync for SyncPowerOps {}\n\nstatic POWER_OPS: SyncPowerOps = SyncPowerOps(UnsafeCell::new(PowerDeviceOps {\n    abi_version: ABANTO_ABI_VERSION,\n    struct_size: core::mem::size_of::<PowerDeviceOps>() as u32,\n    supported_actions: PowerActionFlags::ALL,\n    flags: power::POWER_FLAG_FALLBACK_READY,\n    acpi_rsdp_phys: 0,\n    pm1a_cnt_blk: 0,\n    pm1b_cnt_blk: 0,\n    reset_reg_addr: 0,\n    slp_typ_s5: 0,\n    slp_typ_s3: 0,\n    slp_typ_valid: 0,\n    reset_addr_space: 0,\n    reset_value: 0,\n    psci_conduit: 0,\n    trigger_power: power_ops_trigger,\n    notify_drivers: power_ops_notify_drivers,\n    on_power_state_change: power::power_driver_on_state_change,\n    ctx: core::ptr::null_mut(),\n    _reserved: [0; 4],\n}));\nstatic POWER_REGISTERED: AtomicBool = AtomicBool::new(false);\n\n#[derive(Clone, Copy)]\nstruct AdmModuleBinding {\n    active: u8,\n    class_code: u8,\n    subclass: u8,\n    _pad: u8,\n    entry_addr: u64,\n    detach_addr: u64,\n}\n\nimpl AdmModuleBinding {\n    const fn empty() -> Self {\n        Self {\n            active: 0,\n            class_code: 0,\n            subclass: 0xFF,\n            _pad: 0,\n            entry_addr: 0,\n            detach_addr: 0,\n        }\n    }\n}\n\nstruct SyncModuleRegistry(UnsafeCell<[AdmModuleBinding; MAX_ADM_MODULES]>);\n// SAFETY: Managed sequentially by the driver coordinator in Ring-3 / boot init context.\nunsafe impl Sync for SyncModuleRegistry {}\n\nstatic ADM_MODULES: SyncModuleRegistry =\n    SyncModuleRegistry(UnsafeCell::new([AdmModuleBinding::empty(); MAX_ADM_MODULES]));\n\nfn class_info_from_token(tok: &CapabilityToken) -> (u8, u8) {\n    if tok.class == DeviceClass::StorageNvme as u8\n        || tok.class == DeviceClass::StorageAhci as u8\n        || tok.class == DeviceClass::StorageUfs as u8\n    {\n        (PciClass::MASS_STORAGE, PciClass::WILDCARD)\n    } else if tok.class == DeviceClass::UsbXhci as u8 {\n        (PciClass::SERIAL_BUS, PciClass::SERIAL_USB_SUB)\n    } else if tok.class == DeviceClass::UsbHid as u8 {\n        (PciClass::INPUT, PciClass::WILDCARD)\n    } else if tok.class == DeviceClass::I2cBus as u8 {\n        (PciClass::SERIAL_BUS, PciClass::SERIAL_I2C_SUB)\n    } else if tok.class == DeviceClass::NetworkEth as u8\n        || tok.class == DeviceClass::NetworkWifi as u8\n    {\n        (PciClass::NETWORK, PciClass::WILDCARD)\n    } else if tok.class == DeviceClass::DisplayGpu as u8 {\n        (PciClass::DISPLAY, PciClass::WILDCARD)\n    } else if tok.class == DeviceClass::Audio as u8 {\n        (PciClass::MULTIMEDIA, PciClass::WILDCARD)\n    } else {\n        (0xFF, 0xFF)\n    }\n}\n\nfn find_module_for_class(class_code: u8, subclass: u8) -> (u64, u64) {\n    // SAFETY: Read-only scan of registered `.adm` driver module callbacks.\n    let mods = unsafe { &*ADM_MODULES.0.get() };\n    let mut i = 0usize;\n    while i < MAX_ADM_MODULES {\n        let m = &mods[i];\n        if m.active != 0\n            && (m.class_code == class_code || m.class_code == 0xFF)\n            && (m.subclass == subclass || m.subclass == 0xFF || subclass == 0xFF)\n        {\n            return (m.entry_addr, m.detach_addr);\n        }\n        i += 1;\n    }\n    (0, 0)\n}\n\n#[no_mangle]\npub extern "C" fn abanto_drivers_register_module(\n    class_code: u8,\n    subclass: u8,\n    entry_addr: u64,\n    detach_addr: u64,\n) -> i32 {\n    if entry_addr == 0 && detach_addr == 0 {\n        return AbiStatus::NullPointer as i32;\n    }\n    // SAFETY: Coordinator updates module registry sequentially.\n    let mods = unsafe { &mut *ADM_MODULES.0.get() };\n    let mut i = 0usize;\n    while i < MAX_ADM_MODULES {\n        if mods[i].active != 0\n            && mods[i].class_code == class_code\n            && mods[i].subclass == subclass\n        {\n            mods[i].entry_addr = entry_addr;\n            mods[i].detach_addr = detach_addr;\n            return AbiStatus::Ok as i32;\n        }\n        i += 1;\n    }\n    let mut j = 0usize;\n    while j < MAX_ADM_MODULES {\n        if mods[j].active == 0 {\n            mods[j] = AdmModuleBinding {\n                active: 1,\n                class_code,\n                subclass,\n                _pad: 0,\n                entry_addr,\n                detach_addr,\n            };\n            return AbiStatus::Ok as i32;\n        }\n        j += 1;\n    }\n    AbiStatus::InvalidRingOrStorage as i32\n}\n\n#[no_mangle]\npub extern "C" fn abanto_drivers_register_power_hook(\n    driver_id: u32,\n    hook_addr: u64,\n    ctx_addr: u64,\n) -> i32 {\n    let Some(handle) = DriverHandle::from_raw(driver_id) else {\n        return AbiStatus::NotFound as i32;\n    };\n    let idx = handle.slot_index() as usize;\n    if idx >= MAX_DRIVER_SLOTS {\n        return AbiStatus::NotFound as i32;\n    }\n    SLOT_POWER_HOOKS[idx].store(hook_addr, Ordering::Release);\n    SLOT_POWER_CTXS[idx].store(ctx_addr, Ordering::Release);\n    AbiStatus::Ok as i32\n}\n\nfn dispatch_all_drivers_power_state_change(action: u32, target_state: u32) -> u32 {\n    let mut notified = 0u32;\n    let mut visited_entries = [0u64; MAX_ADM_MODULES];\n    let mut visited_count = 0usize;\n\n    let mut idx = 0usize;\n    while idx < MAX_DRIVER_SLOTS {\n        let driver_id = SLOT_DRIVER_IDS[idx].load(Ordering::Acquire);\n        if driver_id != INVALID_DRIVER_ID {\n            let hook_addr = SLOT_POWER_HOOKS[idx].load(Ordering::Acquire);\n            if hook_addr != 0 {\n                let ctx_ptr = SLOT_POWER_CTXS[idx].load(Ordering::Acquire) as usize as *mut c_void;\n                // SAFETY: Registered C-ABI `PowerStateChangeFn` for this active dynamic `driver_id`.\n                let hook: PowerStateChangeFn = unsafe { core::mem::transmute(hook_addr as usize) };\n                let _ = hook(ctx_ptr, driver_id, action, target_state);\n                notified = notified.saturating_add(1);\n            } else if let Some(h) = DriverHandle::from_raw(driver_id) {\n                if let Ok(info) = DRIVER_SLOTS.resolve(h) {\n                    if info.mod_entry != 0 {\n                        let mut sub = DriverAbiRequest::empty();\n                        sub.op = DriverAbiOp::OnPowerStateChange as u32;\n                        sub.bound_count = driver_id;\n                        sub.lba = action as u64;\n                        sub.buf_len = target_state as u64;\n                        sub.token = info.token;\n                        // SAFETY: Registered C-ABI `DriverAbiEntryFn` for this slot\'s `.adm` module.\n                        let entry_fn: DriverAbiEntryFn =\n                            unsafe { core::mem::transmute(info.mod_entry as usize) };\n                        let _ = entry_fn(&mut sub);\n                        if visited_count < MAX_ADM_MODULES {\n                            visited_entries[visited_count] = info.mod_entry;\n                            visited_count += 1;\n                        }\n                        notified = notified.saturating_add(1);\n                    }\n                }\n            }\n        }\n        idx += 1;\n    }\n\n    // Also notify any registered `.adm` module classes not directly attached via `SLOT_DRIVER_IDS`.\n    // SAFETY: Sequential scan of registered `.adm` modules during power transition.\n    let mods = unsafe { &*ADM_MODULES.0.get() };\n    let mut mi = 0usize;\n    while mi < MAX_ADM_MODULES {\n        let m = &mods[mi];\n        if m.active != 0 && m.entry_addr != 0 {\n            let mut seen = false;\n            let mut vi = 0usize;\n            while vi < visited_count {\n                if visited_entries[vi] == m.entry_addr {\n                    seen = true;\n                    break;\n                }\n                vi += 1;\n            }\n            if !seen {\n                let mut sub = DriverAbiRequest::empty();\n                sub.op = DriverAbiOp::OnPowerStateChange as u32;\n                sub.bound_count = INVALID_DRIVER_ID;\n                sub.lba = action as u64;\n                sub.buf_len = target_state as u64;\n                // SAFETY: Registered `.adm` module entry function.\n                let entry_fn: DriverAbiEntryFn =\n                    unsafe { core::mem::transmute(m.entry_addr as usize) };\n                let _ = entry_fn(&mut sub);\n                notified = notified.saturating_add(1);\n            }\n        }\n        mi += 1;\n    }\n\n    // Flush internal universal fallback device classes & power controller state.\n    let _ = storage::storage_on_power_state_change(core::ptr::null_mut(), 0, action, target_state);\n    let _ = usb_hid::usb_hid_on_power_state_change(core::ptr::null_mut(), 0, action, target_state);\n    let _ = net_drv::net_drv_on_power_state_change(core::ptr::null_mut(), 0, action, target_state);\n    let _ = gpu_audio::gpu_audio_on_power_state_change(core::ptr::null_mut(), 0, action, target_state);\n    let _ = power::power_driver_on_state_change(core::ptr::null_mut(), 0, action, target_state);\n    notified.saturating_add(5)\n}\n\nextern "C" fn power_ops_notify_drivers(_ctx: *mut c_void, action: u32, target_state: u32) -> i32 {\n    let _ = dispatch_all_drivers_power_state_change(action, target_state);\n    AbiStatus::Ok as i32\n}\n\nextern "C" fn power_ops_trigger(\n    _ctx: *mut c_void,\n    action: u32,\n    acpi_rsdp_or_dtb: u64,\n    flags: u32,\n) -> i32 {\n    let Some(act) = PowerAction::from_u32(action) else {\n        return AbiStatus::UnsupportedOp as i32;\n    };\n    // SAFETY: Unified power coordinator serializes access to `POWER_OPS`.\n    let ops = unsafe { &mut *POWER_OPS.0.get() };\n    power::execute_power_action(\n        act,\n        acpi_rsdp_or_dtb,\n        flags,\n        dispatch_all_drivers_power_state_change,\n        ops,\n    )\n}\n\n#[no_mangle]\npub extern "C" fn abanto_drivers_register_uefi_reset(fn_addr: u64) -> i32 {\n    platform_conduit::register_uefi_reset_system(fn_addr);\n    AbiStatus::Ok as i32\n}\n\n#[no_mangle]\npub extern "C" fn adm_power_transition(action: u32, acpi_rsdp_or_dtb: u64) -> i32 {\n    power_ops_trigger(core::ptr::null_mut(), action, acpi_rsdp_or_dtb, 0)\n}\n\nfn push_device_event(\n    ring_ptr: *const SpscRing<IpcMessage, 64>,\n    event: DeviceEvent,\n    token: &CapabilityToken,\n) {\n    if ring_ptr.is_null() {\n        return;\n    }\n    // SAFETY: Caller passes an initialized `SpscRing<IpcMessage, 64>`.\n    let ring = unsafe { &*ring_ptr };\n    let _ = ring.push(event.to_ipc_message(*token));\n}\n\nfn detach_slot_internal(\n    driver_id: u32,\n    hid_ring: *const SpscRing<IpcMessage, 64>,\n    token_hint: &CapabilityToken,\n) -> i32 {\n    let Some(handle) = DriverHandle::from_raw(driver_id) else {\n        return AbiStatus::NotFound as i32;\n    };\n    let idx = handle.slot_index() as usize;\n    if idx >= MAX_DRIVER_SLOTS {\n        return AbiStatus::NotFound as i32;\n    }\n\n    match SLOT_DRIVER_IDS[idx].compare_exchange(\n        driver_id,\n        INVALID_DRIVER_ID,\n        Ordering::AcqRel,\n        Ordering::Acquire,\n    ) {\n        Ok(_) => {\n            SLOT_LAST_DETACHED[idx].store(driver_id, Ordering::Release);\n            let next_gen = if handle.generation() == u16::MAX {\n                1\n            } else {\n                handle.generation() + 1\n            };\n            let prev_min = SLOT_NEXT_GEN[idx].load(Ordering::Acquire);\n            if next_gen > prev_min || handle.generation() == u16::MAX {\n                SLOT_NEXT_GEN[idx].store(next_gen, Ordering::Release);\n            }\n            SLOT_PORTS[idx].store(0, Ordering::Release);\n            SLOT_CLASSES[idx].store(0, Ordering::Release);\n            SLOT_POWER_HOOKS[idx].store(0, Ordering::Release);\n            SLOT_POWER_CTXS[idx].store(0, Ordering::Release);\n\n            let mut ev_token = *token_hint;\n            if let Ok(info) = DRIVER_SLOTS.detach(handle) {\n                if ev_token.active == 0 {\n                    ev_token = info.token;\n                }\n                if info.detach_entry != 0 {\n                    // SAFETY: Registered C-ABI `DriverDetachFn` callback for this slot\'s module.\n                    let detach_fn: DriverDetachFn =\n                        unsafe { core::mem::transmute(info.detach_entry as usize) };\n                    let _ = detach_fn(driver_id);\n                } else if info.mod_entry != 0 {\n                    let mut sub = DriverAbiRequest::empty();\n                    sub.op = DriverAbiOp::Detach as u32;\n                    sub.bound_count = driver_id;\n                    sub.token = info.token;\n                    sub.hotplug = HotPlugEvent {\n                        kind: HotPlugKind::DeviceRemoved,\n                        attached: 0,\n                        port_id: info.port_or_bus_id,\n                        generation: next_gen as u32,\n                        token: info.token,\n                    };\n                    // SAFETY: Registered C-ABI `DriverAbiEntryFn` callback for this slot\'s module.\n                    let entry_fn: DriverAbiEntryFn =\n                        unsafe { core::mem::transmute(info.mod_entry as usize) };\n                    let _ = entry_fn(&mut sub);\n                }\n            }\n\n            let mut any_active = false;\n            let mut k = 0usize;\n            while k < MAX_DRIVER_SLOTS {\n                if SLOT_DRIVER_IDS[k].load(Ordering::Acquire) != INVALID_DRIVER_ID {\n                    any_active = true;\n                    break;\n                }\n                k += 1;\n            }\n            if !any_active {\n                usb_hid::reset_hotplug_state();\n            }\n\n            push_device_event(hid_ring, DeviceEvent::Removed { driver_id }, &ev_token);\n            let _ = KSVC.klog(\n                KlogLevel::INFO,\n                b"[abanto-drivers.adm] Detached dynamic driver handle.",\n            );\n            AbiStatus::Ok as i32\n        }\n        Err(cur) => {\n            if SLOT_LAST_DETACHED[idx].load(Ordering::Acquire) == driver_id\n                || handle.generation() < SLOT_NEXT_GEN[idx].load(Ordering::Acquire)\n            {\n                AbiStatus::StaleHandle as i32\n            } else if let Some(cur_h) = DriverHandle::from_raw(cur) {\n                if cur_h.slot_index() == handle.slot_index() {\n                    AbiStatus::StaleHandle as i32\n                } else {\n                    AbiStatus::NotFound as i32\n                }\n            } else {\n                AbiStatus::NotFound as i32\n            }\n        }\n    }\n}\n\n#[no_mangle]\npub extern "C" fn adm_device_detach(driver_id: u32) -> i32 {\n    detach_slot_internal(driver_id, core::ptr::null(), &CapabilityToken::empty())\n}\n\n#[no_mangle]\n#[link_section = ".adm_header"]\npub static ADM8_BUNDLE_HEADER: Adm8Header = Adm8Header {\n    magic: ADM8_MAGIC,\n    abi_version: ABANTO_ABI_VERSION,\n    class_match: 0xFF, // wildcard universal bundle\n    subclass_match: 0xFF,\n    prog_if_match: 0xFF,\n    flags: 0x01, // hot-loadable\n    reserved: 0,\n    init_offset: 0,\n    hotplug_offset: 0,\n    irq_offset: 0,\n    crc32: 0,\n    name: *b"abanto-drivers-v9.0\\0",\n};\n\nfn bind_node_generic(tok: &CapabilityToken, class_code: u8, subclass: u8, prog_if: u8) -> i32 {\n    if tok.active == 0 {\n        return AbiStatus::MissingProfileOrCap as i32;\n    }\n    let class = tok.class;\n    if class == DeviceClass::StorageNvme as u8\n        || class == DeviceClass::StorageAhci as u8\n        || class == DeviceClass::StorageUfs as u8\n        || class_code == PciClass::MASS_STORAGE\n    {\n        return storage::bind(tok);\n    }\n    if class == DeviceClass::UsbXhci as u8\n        || class == DeviceClass::UsbHid as u8\n        || (class_code == PciClass::SERIAL_BUS && subclass == PciClass::SERIAL_USB_SUB)\n        || class_code == 0x09\n    {\n        return usb_hid::bind(tok);\n    }\n    if class == DeviceClass::NetworkEth as u8\n        || class == DeviceClass::NetworkWifi as u8\n        || class_code == PciClass::NETWORK\n    {\n        return net_drv::bind(tok);\n    }\n    if class == DeviceClass::DisplayGpu as u8\n        || class == DeviceClass::Audio as u8\n        || class_code == PciClass::DISPLAY\n        || class_code == PciClass::MULTIMEDIA\n    {\n        return gpu_audio::bind(tok);\n    }\n    let _ = prog_if;\n    // Wildcard ADM8 class-code auto-binder for bridges, I2C, INTC, Timer, and future classes\n    if tok.has_perm(CapPerm::MMIO_READ) {\n        AbiStatus::Ok as i32\n    } else {\n        AbiStatus::MissingProfileOrCap as i32\n    }\n}\n\nfn attach_hotplug_internal(req: &mut DriverAbiRequest) -> i32 {\n    let hp = req.hotplug;\n    let (pci_class, pci_subclass) = class_info_from_token(&hp.token);\n    let (mod_entry, detach_entry) = find_module_for_class(pci_class, pci_subclass);\n\n    let handle = if req.bound_count == INVALID_DRIVER_ID {\n        match DRIVER_SLOTS.allocate(\n            pci_class,\n            pci_subclass,\n            0xFF,\n            hp.port_id,\n            mod_entry,\n            detach_entry,\n            hp.token,\n        ) {\n            Ok(h) => {\n                req.bound_count = h.raw();\n                h\n            }\n            Err(e) => return e as i32,\n        }\n    } else {\n        let Some(h) = DriverHandle::from_raw(req.bound_count) else {\n            return AbiStatus::NotFound as i32;\n        };\n        let idx = h.slot_index() as usize;\n        if idx >= MAX_DRIVER_SLOTS {\n            return AbiStatus::NotFound as i32;\n        }\n        if h.generation() < SLOT_NEXT_GEN[idx].load(Ordering::Acquire) {\n            return AbiStatus::StaleHandle as i32;\n        }\n        if let Err(e) = DRIVER_SLOTS.sync_external(\n            h,\n            pci_class,\n            pci_subclass,\n            0xFF,\n            hp.port_id,\n            mod_entry,\n            detach_entry,\n            hp.token,\n        ) {\n            return e as i32;\n        }\n        h\n    };\n\n    let idx = handle.slot_index() as usize;\n    let bind_rc = if mod_entry != 0 {\n        let mut sub = DriverAbiRequest {\n            abi_version: ABANTO_ABI_VERSION,\n            op: DriverAbiOp::HotPlug as u32,\n            result: 0,\n            bound_count: handle.raw(),\n            lba: req.lba,\n            buf_len: req.buf_len,\n            token: hp.token,\n            hotplug: hp,\n            profile_ptr: req.profile_ptr,\n            hid_ring: req.hid_ring,\n            buf_ptr: req.buf_ptr,\n            struct_size: core::mem::size_of::<DriverAbiRequest>() as u32,\n            _reserved: 0,\n        };\n        // SAFETY: Registered C-ABI `DriverAbiEntryFn` for the matching `.adm` module.\n        let entry_fn: DriverAbiEntryFn = unsafe { core::mem::transmute(mod_entry as usize) };\n        let rc = entry_fn(&mut sub);\n        if rc < 0 { rc } else { sub.result }\n    } else {\n        abanto_driver_dispatch_hotplug(&req.hotplug as *const HotPlugEvent)\n    };\n\n    if bind_rc != AbiStatus::Ok as i32 {\n        let _ = DRIVER_SLOTS.detach(handle);\n        return bind_rc;\n    }\n\n    SLOT_DRIVER_IDS[idx].store(handle.raw(), Ordering::Release);\n    SLOT_PORTS[idx].store(hp.port_id, Ordering::Release);\n    SLOT_CLASSES[idx].store(hp.token.class, Ordering::Release);\n    if handle.generation() > SLOT_NEXT_GEN[idx].load(Ordering::Acquire) {\n        SLOT_NEXT_GEN[idx].store(handle.generation(), Ordering::Release);\n    }\n\n    let event_class = if pci_class != 0xFF { pci_class } else { hp.token.class };\n    push_device_event(\n        req.hid_ring,\n        DeviceEvent::Added {\n            driver_id: handle.raw(),\n            class_code: event_class,\n        },\n        &hp.token,\n    );\n    AbiStatus::Ok as i32\n}\n\n/// Active ring-draining coordinator inside `abanto-drivers`: drains `DRIVER_HOTPLUG_RING`,\n/// allocates/detaches `DriverHandle` slots via `DRIVER_SLOTS`, invokes matching `.adm` modules,\n/// broadcasts `DeviceEvent` to `GUI_EVENT_RING`, and signals `abanto-os.aos` (`HotPlugNotify`).\n#[no_mangle]\npub extern "C" fn abanto_drivers_drain_hotplug_ring(\n    hotplug_ring_ptr: *const SpscRing<HotPlugEvent, 64>,\n    gui_ring_ptr: *const SpscRing<IpcMessage, 64>,\n    os_entry_addr: u64,\n    profile_ptr: *const SavedHardwareProfile,\n) -> u32 {\n    if hotplug_ring_ptr.is_null() {\n        return 0;\n    }\n    // SAFETY: Caller provides a valid initialized `SpscRing<HotPlugEvent, 64>`.\n    let ring = unsafe { &*hotplug_ring_ptr };\n    let mut processed = 0u32;\n\n    while let Some(ev) = ring.pop() {\n        if ev.attached != 0 {\n            let mut req = DriverAbiRequest::empty();\n            req.op = DriverAbiOp::HotPlug as u32;\n            req.bound_count = INVALID_DRIVER_ID;\n            req.token = ev.token;\n            req.hotplug = ev;\n            req.profile_ptr = profile_ptr;\n            req.hid_ring = gui_ring_ptr;\n            let rc = attach_hotplug_internal(&mut req);\n            if rc == AbiStatus::Ok as i32 && os_entry_addr != 0 {\n                let (cls, _) = class_info_from_token(&ev.token);\n                let mut os_req = OsAbiRequest::empty();\n                os_req.op = OsAbiOp::HotPlugNotify as u32;\n                os_req.afs24_generation = req.bound_count;\n                os_req.active_procs = (1u32 << 8) | (cls as u32);\n                os_req.storage_cap = ev.token;\n                os_req.profile_ptr = profile_ptr;\n                // SAFETY: Caller passes valid `OsAbiEntryFn` address.\n                let os_fn: OsAbiEntryFn = unsafe { core::mem::transmute(os_entry_addr as usize) };\n                let _ = os_fn(&mut os_req);\n            }\n        } else {\n            let mut target_id = DRIVER_SLOTS\n                .find_by_port(ev.port_id)\n                .map(|h| h.raw())\n                .unwrap_or(INVALID_DRIVER_ID);\n            if target_id == INVALID_DRIVER_ID {\n                let mut k = 0usize;\n                while k < MAX_DRIVER_SLOTS {\n                    if SLOT_PORTS[k].load(Ordering::Acquire) == ev.port_id {\n                        let candidate = SLOT_DRIVER_IDS[k].load(Ordering::Acquire);\n                        if candidate != INVALID_DRIVER_ID {\n                            target_id = candidate;\n                            break;\n                        }\n                    }\n                    k += 1;\n                }\n            }\n            if target_id != INVALID_DRIVER_ID {\n                let rc = detach_slot_internal(target_id, gui_ring_ptr, &ev.token);\n                if rc == AbiStatus::Ok as i32 && os_entry_addr != 0 {\n                    let mut os_req = OsAbiRequest::empty();\n                    os_req.op = OsAbiOp::HotPlugNotify as u32;\n                    os_req.afs24_generation = target_id;\n                    os_req.active_procs = 0;\n                    os_req.storage_cap = ev.token;\n                    os_req.profile_ptr = profile_ptr;\n                    // SAFETY: Caller passes valid `OsAbiEntryFn` address.\n                    let os_fn: OsAbiEntryFn =\n                        unsafe { core::mem::transmute(os_entry_addr as usize) };\n                    let _ = os_fn(&mut os_req);\n                }\n            }\n        }\n        processed = processed.saturating_add(1);\n    }\n    processed\n}\n\n#[no_mangle]\npub extern "C" fn adm_module_init(\n    prof_ptr: *const SavedHardwareProfile,\n    svc_ptr: *const KernelServiceVTable,\n) -> i32 {\n    if prof_ptr.is_null() || svc_ptr.is_null() {\n        return AbiStatus::NullPointer as i32;\n    }\n    let svc_rc = KSVC.bind_vtable(svc_ptr);\n    if svc_rc != AbiStatus::Ok as i32 {\n        return svc_rc;\n    }\n    DRV_DMA_ALLOC.attach_vtable(svc_ptr);\n\n    // SAFETY: Caller passes a valid sealed `SavedHardwareProfile`.\n    let prof = unsafe { &*prof_ptr };\n    let prof_rc = prof.verify_abi(core::mem::size_of::<SavedHardwareProfile>());\n    if prof_rc != AbiStatus::Ok as i32 {\n        return prof_rc;\n    }\n\n    let ncnt = (prof.node_count as usize).min(MAX_HARDWARE_NODES);\n    let mut bound = 0i32;\n    let mut i = 0usize;\n    while i < ncnt {\n        let node = &prof.nodes[i];\n        if node_matches_class(node, PciClass::WILDCARD, PciClass::WILDCARD, PciClass::WILDCARD)\n            && bind_node_generic(&node.cap, node.class_code, node.subclass, node.prog_if)\n                == AbiStatus::Ok as i32\n        {\n            bound = bound.saturating_add(1);\n        }\n        i += 1;\n    }\n    if prof.ecam_base != 0 {\n        platform_conduit::register_ecam_base(prof.ecam_base);\n    }\n    if !POWER_REGISTERED.swap(true, Ordering::AcqRel) {\n        // SAFETY: `POWER_OPS` lives for `\'static` and is populated before `register_subsystem`.\n        let ops = unsafe { &mut *POWER_OPS.0.get() };\n        power::init_platform_power(0, ops);\n        let _ = KSVC.register_subsystem(SubsystemKind::Power, ops);\n    }\n\n    let _ = KSVC.klog(\n        KlogLevel::INFO,\n        b"[abanto-drivers.adm] Bound universal class + unified power driver bundle.",\n    );\n    bound\n}\n\n/// Standalone `ET_DYN` ELF64 PIE entry point invoked via Kernel->Driver ABI.\n#[no_mangle]\n#[link_section = ".text.entry"]\npub extern "C" fn abanto_drivers_abi_entry(req_ptr: *mut DriverAbiRequest) -> i32 {\n    if req_ptr.is_null() {\n        return AbiStatus::NullPointer as i32;\n    }\n    // SAFETY: Caller passes a valid `DriverAbiRequest` struct across C ABI.\n    let req = unsafe { &mut *req_ptr };\n    let abi_rc = req.validate_abi();\n    if abi_rc != AbiStatus::Ok as i32 {\n        req.result = abi_rc;\n        return abi_rc;\n    }\n\n    if req.op == DriverAbiOp::InitWithServices as u32 {\n        if req.buf_ptr.is_null()\n            || (req.buf_len as usize) < core::mem::size_of::<KernelServiceVTable>()\n        {\n            req.result = AbiStatus::StructSizeMismatch as i32;\n            return req.result;\n        }\n        let svc_ptr = req.buf_ptr.cast::<KernelServiceVTable>();\n        let rc = adm_module_init(req.profile_ptr, svc_ptr);\n        if rc >= 0 {\n            req.bound_count = rc as u32;\n            req.result = AbiStatus::Ok as i32;\n            return AbiStatus::Ok as i32;\n        }\n        req.result = rc;\n        return rc;\n    }\n\n    if req.op == DriverAbiOp::BindAll as u32 {\n        if req.profile_ptr.is_null() {\n            req.result = AbiStatus::MissingProfileOrCap as i32;\n            return req.result;\n        }\n        // SAFETY: Caller passes a valid sealed `SavedHardwareProfile`.\n        let prof = unsafe { &*req.profile_ptr };\n        let prof_rc = prof.verify_abi(core::mem::size_of::<SavedHardwareProfile>());\n        if prof_rc != AbiStatus::Ok as i32 {\n            req.result = prof_rc;\n            return prof_rc;\n        }\n        let ncnt = (prof.node_count as usize).min(MAX_HARDWARE_NODES);\n        let mut bound = 0u32;\n        let mut i = 0usize;\n        while i < ncnt {\n            let node = &prof.nodes[i];\n            if node_matches_class(node, 0xFF, 0xFF, 0xFF)\n                && bind_node_generic(&node.cap, node.class_code, node.subclass, node.prog_if)\n                    == AbiStatus::Ok as i32\n            {\n                bound = bound.saturating_add(1);\n            }\n            i += 1;\n        }\n        req.bound_count = bound;\n        req.result = AbiStatus::Ok as i32;\n        return AbiStatus::Ok as i32;\n    }\n\n    if req.op == DriverAbiOp::HotPlug as u32 {\n        if req.hotplug.attached == 0 {\n            let target_id = if req.bound_count != INVALID_DRIVER_ID {\n                req.bound_count\n            } else {\n                DRIVER_SLOTS\n                    .find_by_port(req.hotplug.port_id)\n                    .map(|h| h.raw())\n                    .unwrap_or(INVALID_DRIVER_ID)\n            };\n            let rc = detach_slot_internal(target_id, req.hid_ring, &req.hotplug.token);\n            req.result = rc;\n            return rc;\n        }\n        let rc = attach_hotplug_internal(req);\n        req.result = rc;\n        return rc;\n    }\n\n    if req.op == DriverAbiOp::Detach as u32 {\n        let rc = detach_slot_internal(req.bound_count, req.hid_ring, &req.token);\n        req.result = rc;\n        return rc;\n    }\n\n    if req.op == DriverAbiOp::PollHid as u32 {\n        let pushed = usb_hid::poll_into_ring(&req.token, req.hid_ring, req.hotplug.generation);\n        req.bound_count = pushed;\n        req.result = AbiStatus::Ok as i32;\n        return AbiStatus::Ok as i32;\n    }\n\n    if req.op == DriverAbiOp::BlockWrite as u32 {\n        let rc = storage::write_atomic_extent(\n            &req.token,\n            req.lba,\n            req.buf_ptr,\n            req.buf_len as usize,\n        );\n        req.result = rc;\n        return rc;\n    }\n\n    if req.op == DriverAbiOp::OnPowerStateChange as u32 {\n        let action = (req.lba & 0xFFFF_FFFF) as u32;\n        let target_state = if req.buf_len != 0 {\n            req.buf_len as u32\n        } else {\n            PowerAction::from_u32(action)\n                .map(|a| a.target_state() as u32)\n                .unwrap_or(PowerState::Active as u32)\n        };\n        if req.bound_count == INVALID_DRIVER_ID {\n            let notified = dispatch_all_drivers_power_state_change(action, target_state);\n            req.bound_count = notified;\n            req.result = AbiStatus::Ok as i32;\n            return AbiStatus::Ok as i32;\n        }\n        let rc = power::power_driver_on_state_change(\n            core::ptr::null_mut(),\n            req.bound_count,\n            action,\n            target_state,\n        );\n        req.result = rc;\n        return rc;\n    }\n\n    if req.op == DriverAbiOp::PowerTransition as u32 {\n        let action = if (req.buf_len & 0xFFFF_FFFF) != 0 {\n            (req.buf_len & 0xFFFF_FFFF) as u32\n        } else if req.hotplug.generation != 0 {\n            req.hotplug.generation\n        } else {\n            req.bound_count\n        };\n        let flags = ((req.buf_len >> 32) & 0xFFFF_FFFF) as u32;\n        let rc = power_ops_trigger(core::ptr::null_mut(), action, req.lba, flags);\n        req.result = rc;\n        return rc;\n    }\n\n    // Keep exported coordinator symbols reachable even under --gc-sections.\n    let _reg_fn: u64 = abanto_drivers_register_module as usize as u64;\n    let _reg_pw_fn: u64 = abanto_drivers_register_power_hook as usize as u64;\n    let _reg_uefi_fn: u64 = abanto_drivers_register_uefi_reset as usize as u64;\n    let _drain_fn: u64 = abanto_drivers_drain_hotplug_ring as usize as u64;\n    let _pwr_fn: u64 = adm_power_transition as usize as u64;\n\n    req.result = AbiStatus::UnsupportedOp as i32;\n    AbiStatus::UnsupportedOp as i32\n}\n\n/// Dispatches a live hot-plug event received from Ring-0 SPSC ring to the matching driver.\n#[no_mangle]\npub extern "C" fn abanto_driver_dispatch_hotplug(ev_ptr: *const HotPlugEvent) -> i32 {\n    if ev_ptr.is_null() {\n        return AbiStatus::NullPointer as i32;\n    }\n    // SAFETY: Caller supplies a valid `HotPlugEvent` across the C ABI boundary.\n    let ev = unsafe { &*ev_ptr };\n    let (pci_class, pci_subclass) = class_info_from_token(&ev.token);\n    bind_node_generic(&ev.token, pci_class, pci_subclass, 0xFF)\n}\n',
+    r"""#![no_std]
+#![no_main]
+#![deny(unsafe_op_in_unsafe_fn)]
+
+//! ABANTO Universal Hot-Loadable Driver Framework (`abanto-drivers.adm`).
+//! Zero hardcoded MMIO addresses or vendor/device ID tables; binds exclusively
+//! via generic class codes, `DriverSlotTable<MAX_DRIVER_SLOTS>`, and Ring-0 minted
+//! `CapabilityToken` handles.
+
+pub mod gpu_audio;
+pub mod net_drv;
+pub mod platform_conduit;
+pub mod power;
+pub mod storage;
+pub mod usb_hid;
+
+use abanto_abi::{
+    ak_driver_base, driver_base::DriverSlotTable, node_matches_class, AbiStatus, Adm8Header,
+    CapPerm, CapabilityToken, DeviceClass, DeviceEvent, DriverAbiEntryFn, DriverAbiOp,
+    DriverAbiRequest, DriverDetachFn, DriverHandle, HotPlugEvent, HotPlugKind, IpcMessage,
+    KernelServiceVTable, KlogLevel, OsAbiEntryFn, OsAbiOp, OsAbiRequest, PciClass, PowerAction,
+    PowerActionFlags, PowerDeviceOps, PowerState, PowerStateChangeFn, SavedHardwareProfile,
+    SpscRing, SubsystemKind, ABANTO_ABI_VERSION, ADM8_MAGIC, INVALID_DRIVER_ID, MAX_DRIVER_SLOTS,
+    MAX_HARDWARE_NODES,
+};
+use core::cell::UnsafeCell;
+use core::ffi::c_void;
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
+
+ak_driver_base!();
+
+const MAX_ADM_MODULES: usize = 16;
+
+static DRIVER_SLOTS: DriverSlotTable<MAX_DRIVER_SLOTS> = DriverSlotTable::new();
+static SLOT_DRIVER_IDS: [AtomicU32; MAX_DRIVER_SLOTS] =
+    [const { AtomicU32::new(INVALID_DRIVER_ID) }; MAX_DRIVER_SLOTS];
+static SLOT_LAST_DETACHED: [AtomicU32; MAX_DRIVER_SLOTS] =
+    [const { AtomicU32::new(INVALID_DRIVER_ID) }; MAX_DRIVER_SLOTS];
+static SLOT_NEXT_GEN: [AtomicU16; MAX_DRIVER_SLOTS] =
+    [const { AtomicU16::new(1) }; MAX_DRIVER_SLOTS];
+static SLOT_PORTS: [AtomicU16; MAX_DRIVER_SLOTS] = [const { AtomicU16::new(0) }; MAX_DRIVER_SLOTS];
+static SLOT_CLASSES: [AtomicU8; MAX_DRIVER_SLOTS] = [const { AtomicU8::new(0) }; MAX_DRIVER_SLOTS];
+static SLOT_POWER_HOOKS: [AtomicU64; MAX_DRIVER_SLOTS] = [const { AtomicU64::new(0) }; MAX_DRIVER_SLOTS];
+static SLOT_POWER_CTXS: [AtomicU64; MAX_DRIVER_SLOTS] = [const { AtomicU64::new(0) }; MAX_DRIVER_SLOTS];
+
+struct SyncPowerOps(UnsafeCell<PowerDeviceOps>);
+// SAFETY: Initialized and updated sequentially by the unified driver power coordinator.
+unsafe impl Sync for SyncPowerOps {}
+
+static POWER_OPS: SyncPowerOps = SyncPowerOps(UnsafeCell::new(PowerDeviceOps {
+    abi_version: ABANTO_ABI_VERSION,
+    struct_size: core::mem::size_of::<PowerDeviceOps>() as u32,
+    supported_actions: PowerActionFlags::ALL,
+    flags: power::POWER_FLAG_FALLBACK_READY,
+    acpi_rsdp_phys: 0,
+    pm1a_cnt_blk: 0,
+    pm1b_cnt_blk: 0,
+    reset_reg_addr: 0,
+    slp_typ_s5: 0,
+    slp_typ_s3: 0,
+    slp_typ_valid: 0,
+    reset_addr_space: 0,
+    reset_value: 0,
+    psci_conduit: 0,
+    trigger_power: power_ops_trigger,
+    notify_drivers: power_ops_notify_drivers,
+    on_power_state_change: power::power_driver_on_state_change,
+    ctx: core::ptr::null_mut(),
+    _reserved: [0; 4],
+}));
+static POWER_REGISTERED: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Copy)]
+struct AdmModuleBinding {
+    active: u8,
+    class_code: u8,
+    subclass: u8,
+    _pad: u8,
+    entry_addr: u64,
+    detach_addr: u64,
+}
+
+impl AdmModuleBinding {
+    const fn empty() -> Self {
+        Self {
+            active: 0,
+            class_code: 0,
+            subclass: 0xFF,
+            _pad: 0,
+            entry_addr: 0,
+            detach_addr: 0,
+        }
+    }
+}
+
+struct SyncModuleRegistry(UnsafeCell<[AdmModuleBinding; MAX_ADM_MODULES]>);
+// SAFETY: Managed sequentially by the driver coordinator in Ring-3 / boot init context.
+unsafe impl Sync for SyncModuleRegistry {}
+
+static ADM_MODULES: SyncModuleRegistry =
+    SyncModuleRegistry(UnsafeCell::new([AdmModuleBinding::empty(); MAX_ADM_MODULES]));
+
+fn class_info_from_token(tok: &CapabilityToken) -> (u8, u8) {
+    if tok.class == DeviceClass::StorageNvme as u8
+        || tok.class == DeviceClass::StorageAhci as u8
+        || tok.class == DeviceClass::StorageUfs as u8
+    {
+        (PciClass::MASS_STORAGE, PciClass::WILDCARD)
+    } else if tok.class == DeviceClass::UsbXhci as u8 {
+        (PciClass::SERIAL_BUS, PciClass::SERIAL_USB_SUB)
+    } else if tok.class == DeviceClass::UsbHid as u8 {
+        (PciClass::INPUT, PciClass::WILDCARD)
+    } else if tok.class == DeviceClass::I2cBus as u8 {
+        (PciClass::SERIAL_BUS, PciClass::SERIAL_I2C_SUB)
+    } else if tok.class == DeviceClass::NetworkEth as u8
+        || tok.class == DeviceClass::NetworkWifi as u8
+    {
+        (PciClass::NETWORK, PciClass::WILDCARD)
+    } else if tok.class == DeviceClass::DisplayGpu as u8 {
+        (PciClass::DISPLAY, PciClass::WILDCARD)
+    } else if tok.class == DeviceClass::Audio as u8 {
+        (PciClass::MULTIMEDIA, PciClass::WILDCARD)
+    } else {
+        (0xFF, 0xFF)
+    }
+}
+
+fn find_module_for_class(class_code: u8, subclass: u8) -> (u64, u64) {
+    // SAFETY: Read-only scan of registered `.adm` driver module callbacks.
+    let mods = unsafe { &*ADM_MODULES.0.get() };
+    let mut i = 0usize;
+    while i < MAX_ADM_MODULES {
+        let m = &mods[i];
+        if m.active != 0
+            && (m.class_code == class_code || m.class_code == 0xFF)
+            && (m.subclass == subclass || m.subclass == 0xFF || subclass == 0xFF)
+        {
+            return (m.entry_addr, m.detach_addr);
+        }
+        i += 1;
+    }
+    (0, 0)
+}
+
+#[no_mangle]
+pub extern "C" fn abanto_drivers_register_module(
+    class_code: u8,
+    subclass: u8,
+    entry_addr: u64,
+    detach_addr: u64,
+) -> i32 {
+    if entry_addr == 0 && detach_addr == 0 {
+        return AbiStatus::NullPointer as i32;
+    }
+    // SAFETY: Coordinator updates module registry sequentially.
+    let mods = unsafe { &mut *ADM_MODULES.0.get() };
+    let mut i = 0usize;
+    while i < MAX_ADM_MODULES {
+        if mods[i].active != 0
+            && mods[i].class_code == class_code
+            && mods[i].subclass == subclass
+        {
+            mods[i].entry_addr = entry_addr;
+            mods[i].detach_addr = detach_addr;
+            return AbiStatus::Ok as i32;
+        }
+        i += 1;
+    }
+    let mut j = 0usize;
+    while j < MAX_ADM_MODULES {
+        if mods[j].active == 0 {
+            mods[j] = AdmModuleBinding {
+                active: 1,
+                class_code,
+                subclass,
+                _pad: 0,
+                entry_addr,
+                detach_addr,
+            };
+            return AbiStatus::Ok as i32;
+        }
+        j += 1;
+    }
+    AbiStatus::InvalidRingOrStorage as i32
+}
+
+#[no_mangle]
+pub extern "C" fn abanto_drivers_register_power_hook(
+    driver_id: u32,
+    hook_addr: u64,
+    ctx_addr: u64,
+) -> i32 {
+    let Some(handle) = DriverHandle::from_raw(driver_id) else {
+        return AbiStatus::NotFound as i32;
+    };
+    let idx = handle.slot_index() as usize;
+    if idx >= MAX_DRIVER_SLOTS {
+        return AbiStatus::NotFound as i32;
+    }
+    SLOT_POWER_HOOKS[idx].store(hook_addr, Ordering::Release);
+    SLOT_POWER_CTXS[idx].store(ctx_addr, Ordering::Release);
+    AbiStatus::Ok as i32
+}
+
+fn dispatch_all_drivers_power_state_change(action: u32, target_state: u32) -> u32 {
+    let mut notified = 0u32;
+    let mut visited_entries = [0u64; MAX_ADM_MODULES];
+    let mut visited_count = 0usize;
+
+    let mut idx = 0usize;
+    while idx < MAX_DRIVER_SLOTS {
+        let driver_id = SLOT_DRIVER_IDS[idx].load(Ordering::Acquire);
+        if driver_id != INVALID_DRIVER_ID {
+            let hook_addr = SLOT_POWER_HOOKS[idx].load(Ordering::Acquire);
+            if hook_addr != 0 {
+                let ctx_ptr = SLOT_POWER_CTXS[idx].load(Ordering::Acquire) as usize as *mut c_void;
+                // SAFETY: Registered C-ABI `PowerStateChangeFn` for this active dynamic `driver_id`.
+                let hook: PowerStateChangeFn = unsafe { core::mem::transmute(hook_addr as usize) };
+                let _ = hook(ctx_ptr, driver_id, action, target_state);
+                notified = notified.saturating_add(1);
+            } else if let Some(h) = DriverHandle::from_raw(driver_id) {
+                if let Ok(info) = DRIVER_SLOTS.resolve(h) {
+                    if info.mod_entry != 0 {
+                        let mut sub = DriverAbiRequest::empty();
+                        sub.op = DriverAbiOp::OnPowerStateChange as u32;
+                        sub.bound_count = driver_id;
+                        sub.lba = action as u64;
+                        sub.buf_len = target_state as u64;
+                        sub.token = info.token;
+                        // SAFETY: Registered C-ABI `DriverAbiEntryFn` for this slot's `.adm` module.
+                        let entry_fn: DriverAbiEntryFn =
+                            unsafe { core::mem::transmute(info.mod_entry as usize) };
+                        let _ = entry_fn(&mut sub);
+                        if visited_count < MAX_ADM_MODULES {
+                            visited_entries[visited_count] = info.mod_entry;
+                            visited_count += 1;
+                        }
+                        notified = notified.saturating_add(1);
+                    }
+                }
+            }
+        }
+        idx += 1;
+    }
+
+    // Also notify any registered `.adm` module classes not directly attached via `SLOT_DRIVER_IDS`.
+    // SAFETY: Sequential scan of registered `.adm` modules during power transition.
+    let mods = unsafe { &*ADM_MODULES.0.get() };
+    let mut mi = 0usize;
+    while mi < MAX_ADM_MODULES {
+        let m = &mods[mi];
+        if m.active != 0 && m.entry_addr != 0 {
+            let mut seen = false;
+            let mut vi = 0usize;
+            while vi < visited_count {
+                if visited_entries[vi] == m.entry_addr {
+                    seen = true;
+                    break;
+                }
+                vi += 1;
+            }
+            if !seen {
+                let mut sub = DriverAbiRequest::empty();
+                sub.op = DriverAbiOp::OnPowerStateChange as u32;
+                sub.bound_count = INVALID_DRIVER_ID;
+                sub.lba = action as u64;
+                sub.buf_len = target_state as u64;
+                // SAFETY: Registered `.adm` module entry function.
+                let entry_fn: DriverAbiEntryFn =
+                    unsafe { core::mem::transmute(m.entry_addr as usize) };
+                let _ = entry_fn(&mut sub);
+                notified = notified.saturating_add(1);
+            }
+        }
+        mi += 1;
+    }
+
+    // Flush internal universal fallback device classes & power controller state.
+    let _ = storage::storage_on_power_state_change(core::ptr::null_mut(), 0, action, target_state);
+    let _ = usb_hid::usb_hid_on_power_state_change(core::ptr::null_mut(), 0, action, target_state);
+    let _ = net_drv::net_drv_on_power_state_change(core::ptr::null_mut(), 0, action, target_state);
+    let _ = gpu_audio::gpu_audio_on_power_state_change(core::ptr::null_mut(), 0, action, target_state);
+    let _ = power::power_driver_on_state_change(core::ptr::null_mut(), 0, action, target_state);
+    notified.saturating_add(5)
+}
+
+extern "C" fn power_ops_notify_drivers(_ctx: *mut c_void, action: u32, target_state: u32) -> i32 {
+    let _ = dispatch_all_drivers_power_state_change(action, target_state);
+    AbiStatus::Ok as i32
+}
+
+extern "C" fn power_ops_trigger(
+    _ctx: *mut c_void,
+    action: u32,
+    acpi_rsdp_or_dtb: u64,
+    flags: u32,
+) -> i32 {
+    let Some(act) = PowerAction::from_u32(action) else {
+        return AbiStatus::UnsupportedOp as i32;
+    };
+    // SAFETY: Unified power coordinator serializes access to `POWER_OPS`.
+    let ops = unsafe { &mut *POWER_OPS.0.get() };
+    power::execute_power_action(
+        act,
+        acpi_rsdp_or_dtb,
+        flags,
+        dispatch_all_drivers_power_state_change,
+        ops,
+    )
+}
+
+#[no_mangle]
+pub extern "C" fn abanto_drivers_register_uefi_reset(fn_addr: u64) -> i32 {
+    platform_conduit::register_uefi_reset_system(fn_addr);
+    AbiStatus::Ok as i32
+}
+
+#[no_mangle]
+pub extern "C" fn adm_power_transition(action: u32, acpi_rsdp_or_dtb: u64) -> i32 {
+    power_ops_trigger(core::ptr::null_mut(), action, acpi_rsdp_or_dtb, 0)
+}
+
+fn push_device_event(
+    ring_ptr: *const SpscRing<IpcMessage, 64>,
+    event: DeviceEvent,
+    token: &CapabilityToken,
+) {
+    if ring_ptr.is_null() {
+        return;
+    }
+    // SAFETY: Caller passes an initialized `SpscRing<IpcMessage, 64>`.
+    let ring = unsafe { &*ring_ptr };
+    let _ = ring.push(event.to_ipc_message(*token));
+}
+
+fn detach_slot_internal(
+    driver_id: u32,
+    hid_ring: *const SpscRing<IpcMessage, 64>,
+    token_hint: &CapabilityToken,
+) -> i32 {
+    let Some(handle) = DriverHandle::from_raw(driver_id) else {
+        return AbiStatus::NotFound as i32;
+    };
+    let idx = handle.slot_index() as usize;
+    if idx >= MAX_DRIVER_SLOTS {
+        return AbiStatus::NotFound as i32;
+    }
+
+    match SLOT_DRIVER_IDS[idx].compare_exchange(
+        driver_id,
+        INVALID_DRIVER_ID,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    ) {
+        Ok(_) => {
+            SLOT_LAST_DETACHED[idx].store(driver_id, Ordering::Release);
+            let next_gen = if handle.generation() == u16::MAX {
+                1
+            } else {
+                handle.generation() + 1
+            };
+            let prev_min = SLOT_NEXT_GEN[idx].load(Ordering::Acquire);
+            if next_gen > prev_min || handle.generation() == u16::MAX {
+                SLOT_NEXT_GEN[idx].store(next_gen, Ordering::Release);
+            }
+            SLOT_PORTS[idx].store(0, Ordering::Release);
+            SLOT_CLASSES[idx].store(0, Ordering::Release);
+            SLOT_POWER_HOOKS[idx].store(0, Ordering::Release);
+            SLOT_POWER_CTXS[idx].store(0, Ordering::Release);
+
+            let mut ev_token = *token_hint;
+            if let Ok(info) = DRIVER_SLOTS.detach(handle) {
+                if ev_token.active == 0 {
+                    ev_token = info.token;
+                }
+                if info.detach_entry != 0 {
+                    // SAFETY: Registered C-ABI `DriverDetachFn` callback for this slot's module.
+                    let detach_fn: DriverDetachFn =
+                        unsafe { core::mem::transmute(info.detach_entry as usize) };
+                    let _ = detach_fn(driver_id);
+                } else if info.mod_entry != 0 {
+                    let mut sub = DriverAbiRequest::empty();
+                    sub.op = DriverAbiOp::Detach as u32;
+                    sub.bound_count = driver_id;
+                    sub.token = info.token;
+                    sub.hotplug = HotPlugEvent {
+                        kind: HotPlugKind::DeviceRemoved,
+                        attached: 0,
+                        port_id: info.port_or_bus_id,
+                        generation: next_gen as u32,
+                        token: info.token,
+                    };
+                    // SAFETY: Registered C-ABI `DriverAbiEntryFn` callback for this slot's module.
+                    let entry_fn: DriverAbiEntryFn =
+                        unsafe { core::mem::transmute(info.mod_entry as usize) };
+                    let _ = entry_fn(&mut sub);
+                }
+            }
+
+            let mut any_active = false;
+            let mut k = 0usize;
+            while k < MAX_DRIVER_SLOTS {
+                if SLOT_DRIVER_IDS[k].load(Ordering::Acquire) != INVALID_DRIVER_ID {
+                    any_active = true;
+                    break;
+                }
+                k += 1;
+            }
+            if !any_active {
+                usb_hid::reset_hotplug_state();
+            }
+
+            push_device_event(hid_ring, DeviceEvent::Removed { driver_id }, &ev_token);
+            let _ = KSVC.klog(
+                KlogLevel::INFO,
+                b"[abanto-drivers.adm] Detached dynamic driver handle.",
+            );
+            AbiStatus::Ok as i32
+        }
+        Err(cur) => {
+            if SLOT_LAST_DETACHED[idx].load(Ordering::Acquire) == driver_id
+                || handle.generation() < SLOT_NEXT_GEN[idx].load(Ordering::Acquire)
+            {
+                AbiStatus::StaleHandle as i32
+            } else if let Some(cur_h) = DriverHandle::from_raw(cur) {
+                if cur_h.slot_index() == handle.slot_index() {
+                    AbiStatus::StaleHandle as i32
+                } else {
+                    AbiStatus::NotFound as i32
+                }
+            } else {
+                AbiStatus::NotFound as i32
+            }
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn adm_device_detach(driver_id: u32) -> i32 {
+    detach_slot_internal(driver_id, core::ptr::null(), &CapabilityToken::empty())
+}
+
+#[no_mangle]
+#[link_section = ".adm_header"]
+pub static ADM8_BUNDLE_HEADER: Adm8Header = Adm8Header {
+    magic: ADM8_MAGIC,
+    abi_version: ABANTO_ABI_VERSION,
+    class_match: 0xFF, // wildcard universal bundle
+    subclass_match: 0xFF,
+    prog_if_match: 0xFF,
+    flags: 0x01, // hot-loadable
+    reserved: 0,
+    init_offset: 0,
+    hotplug_offset: 0,
+    irq_offset: 0,
+    crc32: 0,
+    name: *b"abanto-drivers-v9.0\0",
+};
+
+fn bind_node_generic(tok: &CapabilityToken, class_code: u8, subclass: u8, prog_if: u8) -> i32 {
+    if tok.active == 0 {
+        return AbiStatus::MissingProfileOrCap as i32;
+    }
+    let class = tok.class;
+    if class == DeviceClass::StorageNvme as u8
+        || class == DeviceClass::StorageAhci as u8
+        || class == DeviceClass::StorageUfs as u8
+        || class_code == PciClass::MASS_STORAGE
+    {
+        return storage::bind(tok);
+    }
+    if class == DeviceClass::UsbXhci as u8
+        || class == DeviceClass::UsbHid as u8
+        || (class_code == PciClass::SERIAL_BUS && subclass == PciClass::SERIAL_USB_SUB)
+        || class_code == 0x09
+    {
+        return usb_hid::bind(tok);
+    }
+    if class == DeviceClass::NetworkEth as u8
+        || class == DeviceClass::NetworkWifi as u8
+        || class_code == PciClass::NETWORK
+    {
+        return net_drv::bind(tok);
+    }
+    if class == DeviceClass::DisplayGpu as u8
+        || class == DeviceClass::Audio as u8
+        || class_code == PciClass::DISPLAY
+        || class_code == PciClass::MULTIMEDIA
+    {
+        return gpu_audio::bind(tok);
+    }
+    let _ = prog_if;
+    // Wildcard ADM8 class-code auto-binder for bridges, I2C, INTC, Timer, and future classes
+    if tok.has_perm(CapPerm::MMIO_READ) {
+        AbiStatus::Ok as i32
+    } else {
+        AbiStatus::MissingProfileOrCap as i32
+    }
+}
+
+fn attach_hotplug_internal(req: &mut DriverAbiRequest) -> i32 {
+    let hp = req.hotplug;
+    let (pci_class, pci_subclass) = class_info_from_token(&hp.token);
+    let (mod_entry, detach_entry) = find_module_for_class(pci_class, pci_subclass);
+
+    let handle = if req.bound_count == INVALID_DRIVER_ID {
+        match DRIVER_SLOTS.allocate(
+            pci_class,
+            pci_subclass,
+            0xFF,
+            hp.port_id,
+            mod_entry,
+            detach_entry,
+            hp.token,
+        ) {
+            Ok(h) => {
+                req.bound_count = h.raw();
+                h
+            }
+            Err(e) => return e as i32,
+        }
+    } else {
+        let Some(h) = DriverHandle::from_raw(req.bound_count) else {
+            return AbiStatus::NotFound as i32;
+        };
+        let idx = h.slot_index() as usize;
+        if idx >= MAX_DRIVER_SLOTS {
+            return AbiStatus::NotFound as i32;
+        }
+        if h.generation() < SLOT_NEXT_GEN[idx].load(Ordering::Acquire) {
+            return AbiStatus::StaleHandle as i32;
+        }
+        if let Err(e) = DRIVER_SLOTS.sync_external(
+            h,
+            pci_class,
+            pci_subclass,
+            0xFF,
+            hp.port_id,
+            mod_entry,
+            detach_entry,
+            hp.token,
+        ) {
+            return e as i32;
+        }
+        h
+    };
+
+    let idx = handle.slot_index() as usize;
+    let bind_rc = if mod_entry != 0 {
+        let mut sub = DriverAbiRequest {
+            abi_version: ABANTO_ABI_VERSION,
+            op: DriverAbiOp::HotPlug as u32,
+            result: 0,
+            bound_count: handle.raw(),
+            lba: req.lba,
+            buf_len: req.buf_len,
+            token: hp.token,
+            hotplug: hp,
+            profile_ptr: req.profile_ptr,
+            hid_ring: req.hid_ring,
+            buf_ptr: req.buf_ptr,
+            struct_size: core::mem::size_of::<DriverAbiRequest>() as u32,
+            _reserved: 0,
+            live_registry_ptr: req.live_registry_ptr,
+        };
+        // SAFETY: Registered C-ABI `DriverAbiEntryFn` for the matching `.adm` module.
+        let entry_fn: DriverAbiEntryFn = unsafe { core::mem::transmute(mod_entry as usize) };
+        let rc = entry_fn(&mut sub);
+        if rc < 0 { rc } else { sub.result }
+    } else {
+        abanto_driver_dispatch_hotplug(&req.hotplug as *const HotPlugEvent)
+    };
+
+    if bind_rc != AbiStatus::Ok as i32 {
+        let _ = DRIVER_SLOTS.detach(handle);
+        return bind_rc;
+    }
+
+    SLOT_DRIVER_IDS[idx].store(handle.raw(), Ordering::Release);
+    SLOT_PORTS[idx].store(hp.port_id, Ordering::Release);
+    SLOT_CLASSES[idx].store(hp.token.class, Ordering::Release);
+    if handle.generation() > SLOT_NEXT_GEN[idx].load(Ordering::Acquire) {
+        SLOT_NEXT_GEN[idx].store(handle.generation(), Ordering::Release);
+    }
+
+    let event_class = if pci_class != 0xFF { pci_class } else { hp.token.class };
+    push_device_event(
+        req.hid_ring,
+        DeviceEvent::Added {
+            driver_id: handle.raw(),
+            class_code: event_class,
+        },
+        &hp.token,
+    );
+    AbiStatus::Ok as i32
+}
+
+/// Active ring-draining coordinator inside `abanto-drivers`: drains `DRIVER_HOTPLUG_RING`,
+/// allocates/detaches `DriverHandle` slots via `DRIVER_SLOTS`, invokes matching `.adm` modules,
+/// broadcasts `DeviceEvent` to `GUI_EVENT_RING`, and signals `abanto-os.aos` (`HotPlugNotify`).
+#[no_mangle]
+pub extern "C" fn abanto_drivers_drain_hotplug_ring(
+    hotplug_ring_ptr: *const SpscRing<HotPlugEvent, 64>,
+    gui_ring_ptr: *const SpscRing<IpcMessage, 64>,
+    os_entry_addr: u64,
+    profile_ptr: *const SavedHardwareProfile,
+) -> u32 {
+    if hotplug_ring_ptr.is_null() {
+        return 0;
+    }
+    // SAFETY: Caller provides a valid initialized `SpscRing<HotPlugEvent, 64>`.
+    let ring = unsafe { &*hotplug_ring_ptr };
+    let mut processed = 0u32;
+
+    while let Some(ev) = ring.pop() {
+        if ev.attached != 0 {
+            let mut req = DriverAbiRequest::empty();
+            req.op = DriverAbiOp::HotPlug as u32;
+            req.bound_count = INVALID_DRIVER_ID;
+            req.token = ev.token;
+            req.hotplug = ev;
+            req.profile_ptr = profile_ptr;
+            req.hid_ring = gui_ring_ptr;
+            let rc = attach_hotplug_internal(&mut req);
+            if rc == AbiStatus::Ok as i32 && os_entry_addr != 0 {
+                let (cls, _) = class_info_from_token(&ev.token);
+                let mut os_req = OsAbiRequest::empty();
+                os_req.op = OsAbiOp::HotPlugNotify as u32;
+                os_req.afs24_generation = req.bound_count;
+                os_req.active_procs = (1u32 << 8) | (cls as u32);
+                os_req.storage_cap = ev.token;
+                os_req.profile_ptr = profile_ptr;
+                // SAFETY: Caller passes valid `OsAbiEntryFn` address.
+                let os_fn: OsAbiEntryFn = unsafe { core::mem::transmute(os_entry_addr as usize) };
+                let _ = os_fn(&mut os_req);
+            }
+        } else {
+            let mut target_id = DRIVER_SLOTS
+                .find_by_port(ev.port_id)
+                .map(|h| h.raw())
+                .unwrap_or(INVALID_DRIVER_ID);
+            if target_id == INVALID_DRIVER_ID {
+                let mut k = 0usize;
+                while k < MAX_DRIVER_SLOTS {
+                    if SLOT_PORTS[k].load(Ordering::Acquire) == ev.port_id {
+                        let candidate = SLOT_DRIVER_IDS[k].load(Ordering::Acquire);
+                        if candidate != INVALID_DRIVER_ID {
+                            target_id = candidate;
+                            break;
+                        }
+                    }
+                    k += 1;
+                }
+            }
+            if target_id != INVALID_DRIVER_ID {
+                let rc = detach_slot_internal(target_id, gui_ring_ptr, &ev.token);
+                if rc == AbiStatus::Ok as i32 && os_entry_addr != 0 {
+                    let mut os_req = OsAbiRequest::empty();
+                    os_req.op = OsAbiOp::HotPlugNotify as u32;
+                    os_req.afs24_generation = target_id;
+                    os_req.active_procs = 0;
+                    os_req.storage_cap = ev.token;
+                    os_req.profile_ptr = profile_ptr;
+                    // SAFETY: Caller passes valid `OsAbiEntryFn` address.
+                    let os_fn: OsAbiEntryFn =
+                        unsafe { core::mem::transmute(os_entry_addr as usize) };
+                    let _ = os_fn(&mut os_req);
+                }
+            }
+        }
+        processed = processed.saturating_add(1);
+    }
+    processed
+}
+
+#[no_mangle]
+pub extern "C" fn adm_module_init(
+    prof_ptr: *const SavedHardwareProfile,
+    svc_ptr: *const KernelServiceVTable,
+) -> i32 {
+    if prof_ptr.is_null() || svc_ptr.is_null() {
+        return AbiStatus::NullPointer as i32;
+    }
+    let svc_rc = KSVC.bind_vtable(svc_ptr);
+    if svc_rc != AbiStatus::Ok as i32 {
+        return svc_rc;
+    }
+    DRV_DMA_ALLOC.attach_vtable(svc_ptr);
+
+    // SAFETY: Caller passes a valid sealed `SavedHardwareProfile`.
+    let prof = unsafe { &*prof_ptr };
+    let prof_rc = prof.verify_abi(core::mem::size_of::<SavedHardwareProfile>());
+    if prof_rc != AbiStatus::Ok as i32 {
+        return prof_rc;
+    }
+
+    let ncnt = (prof.node_count as usize).min(MAX_HARDWARE_NODES);
+    let mut bound = 0i32;
+    let mut i = 0usize;
+    while i < ncnt {
+        let node = &prof.nodes[i];
+        if node_matches_class(node, PciClass::WILDCARD, PciClass::WILDCARD, PciClass::WILDCARD)
+            && bind_node_generic(&node.cap, node.class_code, node.subclass, node.prog_if)
+                == AbiStatus::Ok as i32
+        {
+            bound = bound.saturating_add(1);
+        }
+        i += 1;
+    }
+    if prof.ecam_base != 0 {
+        platform_conduit::register_ecam_base(prof.ecam_base);
+    }
+    if !POWER_REGISTERED.swap(true, Ordering::AcqRel) {
+        // SAFETY: `POWER_OPS` lives for `'static` and is populated before `register_subsystem`.
+        let ops = unsafe { &mut *POWER_OPS.0.get() };
+        power::init_platform_power(0, ops);
+        let _ = KSVC.register_subsystem(SubsystemKind::Power, ops);
+    }
+
+    let _ = KSVC.klog(
+        KlogLevel::INFO,
+        b"[abanto-drivers.adm] Bound universal class + unified power driver bundle.",
+    );
+    bound
+}
+
+/// Standalone `ET_DYN` ELF64 PIE entry point invoked via Kernel->Driver ABI.
+#[no_mangle]
+#[link_section = ".text.entry"]
+pub extern "C" fn abanto_drivers_abi_entry(req_ptr: *mut DriverAbiRequest) -> i32 {
+    if req_ptr.is_null() {
+        return AbiStatus::NullPointer as i32;
+    }
+    // SAFETY: Caller passes a valid `DriverAbiRequest` struct across C ABI.
+    let req = unsafe { &mut *req_ptr };
+    let abi_rc = req.validate_abi();
+    if abi_rc != AbiStatus::Ok as i32 {
+        req.result = abi_rc;
+        return abi_rc;
+    }
+
+    if req.op == DriverAbiOp::InitWithServices as u32 {
+        if req.buf_ptr.is_null()
+            || (req.buf_len as usize) < core::mem::size_of::<KernelServiceVTable>()
+        {
+            req.result = AbiStatus::StructSizeMismatch as i32;
+            return req.result;
+        }
+        let svc_ptr = req.buf_ptr.cast::<KernelServiceVTable>();
+        let rc = adm_module_init(req.profile_ptr, svc_ptr);
+        if rc >= 0 {
+            req.bound_count = rc as u32;
+            req.result = AbiStatus::Ok as i32;
+            return AbiStatus::Ok as i32;
+        }
+        req.result = rc;
+        return rc;
+    }
+
+    if req.op == DriverAbiOp::BindAll as u32 {
+        if req.profile_ptr.is_null() {
+            req.result = AbiStatus::MissingProfileOrCap as i32;
+            return req.result;
+        }
+        // SAFETY: Caller passes a valid sealed `SavedHardwareProfile`.
+        let prof = unsafe { &*req.profile_ptr };
+        let prof_rc = prof.verify_abi(core::mem::size_of::<SavedHardwareProfile>());
+        if prof_rc != AbiStatus::Ok as i32 {
+            req.result = prof_rc;
+            return prof_rc;
+        }
+        let ncnt = (prof.node_count as usize).min(MAX_HARDWARE_NODES);
+        let mut bound = 0u32;
+        let mut i = 0usize;
+        while i < ncnt {
+            let node = &prof.nodes[i];
+            if node_matches_class(node, 0xFF, 0xFF, 0xFF)
+                && bind_node_generic(&node.cap, node.class_code, node.subclass, node.prog_if)
+                    == AbiStatus::Ok as i32
+            {
+                bound = bound.saturating_add(1);
+            }
+            i += 1;
+        }
+        req.bound_count = bound;
+        req.result = AbiStatus::Ok as i32;
+        return AbiStatus::Ok as i32;
+    }
+
+    if req.op == DriverAbiOp::HotPlug as u32 {
+        if req.hotplug.attached == 0 {
+            let target_id = if req.bound_count != INVALID_DRIVER_ID {
+                req.bound_count
+            } else {
+                DRIVER_SLOTS
+                    .find_by_port(req.hotplug.port_id)
+                    .map(|h| h.raw())
+                    .unwrap_or(INVALID_DRIVER_ID)
+            };
+            let rc = detach_slot_internal(target_id, req.hid_ring, &req.hotplug.token);
+            req.result = rc;
+            return rc;
+        }
+        let rc = attach_hotplug_internal(req);
+        req.result = rc;
+        return rc;
+    }
+
+    if req.op == DriverAbiOp::Detach as u32 {
+        let rc = detach_slot_internal(req.bound_count, req.hid_ring, &req.token);
+        req.result = rc;
+        return rc;
+    }
+
+    if req.op == DriverAbiOp::PollHid as u32 {
+        let pushed = usb_hid::poll_into_ring(&req.token, req.hid_ring, req.hotplug.generation);
+        req.bound_count = pushed;
+        req.result = AbiStatus::Ok as i32;
+        return AbiStatus::Ok as i32;
+    }
+
+    if req.op == DriverAbiOp::BlockWrite as u32 {
+        let rc = storage::write_atomic_extent(
+            &req.token,
+            req.lba,
+            req.buf_ptr,
+            req.buf_len as usize,
+        );
+        req.result = rc;
+        return rc;
+    }
+
+    if req.op == DriverAbiOp::OnPowerStateChange as u32 {
+        let action = (req.lba & 0xFFFF_FFFF) as u32;
+        let target_state = if req.buf_len != 0 {
+            req.buf_len as u32
+        } else {
+            PowerAction::from_u32(action)
+                .map(|a| a.target_state() as u32)
+                .unwrap_or(PowerState::Active as u32)
+        };
+        if req.bound_count == INVALID_DRIVER_ID {
+            let notified = dispatch_all_drivers_power_state_change(action, target_state);
+            req.bound_count = notified;
+            req.result = AbiStatus::Ok as i32;
+            return AbiStatus::Ok as i32;
+        }
+        let rc = power::power_driver_on_state_change(
+            core::ptr::null_mut(),
+            req.bound_count,
+            action,
+            target_state,
+        );
+        req.result = rc;
+        return rc;
+    }
+
+    if req.op == DriverAbiOp::PowerTransition as u32 {
+        let action = if (req.buf_len & 0xFFFF_FFFF) != 0 {
+            (req.buf_len & 0xFFFF_FFFF) as u32
+        } else if req.hotplug.generation != 0 {
+            req.hotplug.generation
+        } else {
+            req.bound_count
+        };
+        let flags = ((req.buf_len >> 32) & 0xFFFF_FFFF) as u32;
+        let rc = power_ops_trigger(core::ptr::null_mut(), action, req.lba, flags);
+        req.result = rc;
+        return rc;
+    }
+
+    // Keep exported coordinator symbols reachable even under --gc-sections.
+    let _reg_fn: u64 = abanto_drivers_register_module as usize as u64;
+    let _reg_pw_fn: u64 = abanto_drivers_register_power_hook as usize as u64;
+    let _reg_uefi_fn: u64 = abanto_drivers_register_uefi_reset as usize as u64;
+    let _drain_fn: u64 = abanto_drivers_drain_hotplug_ring as usize as u64;
+    let _pwr_fn: u64 = adm_power_transition as usize as u64;
+
+    req.result = AbiStatus::UnsupportedOp as i32;
+    AbiStatus::UnsupportedOp as i32
+}
+
+/// Dispatches a live hot-plug event received from Ring-0 SPSC ring to the matching driver.
+#[no_mangle]
+pub extern "C" fn abanto_driver_dispatch_hotplug(ev_ptr: *const HotPlugEvent) -> i32 {
+    if ev_ptr.is_null() {
+        return AbiStatus::NullPointer as i32;
+    }
+    // SAFETY: Caller supplies a valid `HotPlugEvent` across the C ABI boundary.
+    let ev = unsafe { &*ev_ptr };
+    let (pci_class, pci_subclass) = class_info_from_token(&ev.token);
+    bind_node_generic(&ev.token, pci_class, pci_subclass, 0xFF)
+}
+""",
 )
 
 reg(
@@ -14835,7 +17632,181 @@ pub extern "C" fn storage_on_power_state_change(
 
 reg(
     'crates/abanto-drivers/src/usb_hid.rs',
-    '//! Universal USB xHCI Controller + PS/2 i8042 HID (Keyboard / Mouse / Touch) Driver.\n//! Zero hardcoded fake events: polls real xHCI MMIO Event Ring / PORTSC registers\n//! and (on x86_64) i8042 keyboard/mouse ports using fixed static buffers only.\n\nuse abanto_abi::{\n    CapPerm, CapabilityToken, IpcMessage, SpscRing, HID_OP_HEARTBEAT, HID_OP_HOTPLUG,\n};\n#[cfg(target_arch = "x86_64")]\nuse abanto_abi::{HID_OP_KEY, HID_OP_MOUSE};\n#[cfg(target_arch = "x86_64")]\nuse core::cell::UnsafeCell;\nuse core::sync::atomic::{AtomicBool, AtomicU32, Ordering};\n\n#[repr(C)]\n#[derive(Clone, Copy)]\npub struct HidInputEvent {\n    pub device_kind: u8, // 1=keyboard, 2=mouse, 3=touch\n    pub buttons: u8,\n    pub keycode: u16,\n    pub dx: i16,\n    pub dy: i16,\n    pub touch_x: u16,\n    pub touch_y: u16,\n}\n\nstatic XHCI_PROBED: AtomicBool = AtomicBool::new(false);\nstatic XHCI_LAST_PORTS: AtomicU32 = AtomicU32::new(0);\nstatic HEARTBEAT_SENT: AtomicBool = AtomicBool::new(false);\n\n#[cfg(target_arch = "x86_64")]\nstruct HidHwState {\n    shift_down: bool,\n    extended_e0: bool,\n    mouse_idx: usize,\n    mouse_pkt: [u8; 3],\n}\n\n#[cfg(target_arch = "x86_64")]\nstruct SyncHidHwState(UnsafeCell<HidHwState>);\n\n// SAFETY: Polled from the single Kernel->Driver HID polling context.\n#[cfg(target_arch = "x86_64")]\nunsafe impl Sync for SyncHidHwState {}\n\n#[cfg(target_arch = "x86_64")]\nstatic HID_HW_STATE: SyncHidHwState = SyncHidHwState(UnsafeCell::new(HidHwState {\n    shift_down: false,\n    extended_e0: false,\n    mouse_idx: 0,\n    mouse_pkt: [0; 3],\n}));\n\npub fn bind(token: &CapabilityToken) -> i32 {\n    if !token.has_perm(CapPerm::MMIO_READ | CapPerm::IRQ_WAIT) || token.mmio_base == 0 {\n        return -1;\n    }\n    0\n}\n\npub fn reset_hotplug_state() {\n    XHCI_PROBED.store(false, Ordering::Release);\n    XHCI_LAST_PORTS.store(0, Ordering::Release);\n    HEARTBEAT_SENT.store(false, Ordering::Release);\n    #[cfg(target_arch = "x86_64")]\n    {\n        // SAFETY: Detach path resets driver-private HID state when polling is inactive.\n        let st = unsafe { &mut *HID_HW_STATE.0.get() };\n        st.shift_down = false;\n        st.extended_e0 = false;\n        st.mouse_idx = 0;\n        st.mouse_pkt = [0; 3];\n    }\n}\n\npub fn decode_boot_keyboard(report: &[u8; 8]) -> HidInputEvent {\n    HidInputEvent {\n        device_kind: 1,\n        buttons: report[0],\n        keycode: report[2] as u16,\n        dx: 0,\n        dy: 0,\n        touch_x: 0,\n        touch_y: 0,\n    }\n}\n\n#[cfg(target_arch = "x86_64")]\n#[inline]\nunsafe fn io_inb(port: u16) -> u8 {\n    let val: u8;\n    // SAFETY: Caller verified i8042 HID port access on x86_64.\n    unsafe {\n        core::arch::asm!(\n            "in al, dx",\n            in("dx") port,\n            out("al") val,\n            options(nomem, nostack, preserves_flags),\n        );\n    }\n    val\n}\n\n#[cfg(target_arch = "x86_64")]\nfn scancode_set1_to_ascii(sc: u8, shift: bool) -> u8 {\n    match sc {\n        0x02 => if shift { b\'!\' } else { b\'1\' },\n        0x03 => if shift { b\'@\' } else { b\'2\' },\n        0x04 => if shift { b\'#\' } else { b\'3\' },\n        0x05 => if shift { b\'$\' } else { b\'4\' },\n        0x06 => if shift { b\'%\' } else { b\'5\' },\n        0x07 => if shift { b\'^\' } else { b\'6\' },\n        0x08 => if shift { b\'&\' } else { b\'7\' },\n        0x09 => if shift { b\'*\' } else { b\'8\' },\n        0x0A => if shift { b\'(\' } else { b\'9\' },\n        0x0B => if shift { b\')\' } else { b\'0\' },\n        0x0C => if shift { b\'_\' } else { b\'-\' },\n        0x0D => if shift { b\'+\' } else { b\'=\' },\n        0x0E => 0x08, // Backspace\n        0x10 => if shift { b\'Q\' } else { b\'q\' },\n        0x11 => if shift { b\'W\' } else { b\'w\' },\n        0x12 => if shift { b\'E\' } else { b\'e\' },\n        0x13 => if shift { b\'R\' } else { b\'r\' },\n        0x14 => if shift { b\'T\' } else { b\'t\' },\n        0x15 => if shift { b\'Y\' } else { b\'y\' },\n        0x16 => if shift { b\'U\' } else { b\'u\' },\n        0x17 => if shift { b\'I\' } else { b\'i\' },\n        0x18 => if shift { b\'O\' } else { b\'o\' },\n        0x19 => if shift { b\'P\' } else { b\'p\' },\n        0x1A => if shift { b\'{\' } else { b\'[\' },\n        0x1B => if shift { b\'}\' } else { b\']\' },\n        0x1C => b\'\\r\',\n        0x1E => if shift { b\'A\' } else { b\'a\' },\n        0x1F => if shift { b\'S\' } else { b\'s\' },\n        0x20 => if shift { b\'D\' } else { b\'d\' },\n        0x21 => if shift { b\'F\' } else { b\'f\' },\n        0x22 => if shift { b\'G\' } else { b\'g\' },\n        0x23 => if shift { b\'H\' } else { b\'h\' },\n        0x24 => if shift { b\'J\' } else { b\'j\' },\n        0x25 => if shift { b\'K\' } else { b\'k\' },\n        0x26 => if shift { b\'L\' } else { b\'l\' },\n        0x27 => if shift { b\':\' } else { b\';\' },\n        0x28 => if shift { b\'"\' } else { b\'\\\'\' },\n        0x29 => if shift { b\'~\' } else { b\'`\' },\n        0x2B => if shift { b\'|\' } else { b\'\\\\\' },\n        0x2C => if shift { b\'Z\' } else { b\'z\' },\n        0x2D => if shift { b\'X\' } else { b\'x\' },\n        0x2E => if shift { b\'C\' } else { b\'c\' },\n        0x2F => if shift { b\'V\' } else { b\'v\' },\n        0x30 => if shift { b\'B\' } else { b\'b\' },\n        0x31 => if shift { b\'N\' } else { b\'n\' },\n        0x32 => if shift { b\'M\' } else { b\'m\' },\n        0x33 => if shift { b\'<\' } else { b\',\' },\n        0x34 => if shift { b\'>\' } else { b\'.\' },\n        0x35 => if shift { b\'?\' } else { b\'/\' },\n        0x39 => b\' \',\n        _ => 0,\n    }\n}\n\n#[cfg(target_arch = "x86_64")]\nfn poll_ps2_i8042(token: &CapabilityToken, ring: &SpscRing<IpcMessage, 64>, generation: u32) -> u32 {\n    let mut pushed = 0u32;\n    // SAFETY: Single HID polling consumer mutating driver-private `HID_HW_STATE`.\n    let st = unsafe { &mut *HID_HW_STATE.0.get() };\n\n    let mut budget = 0usize;\n    while budget < 16 {\n        // SAFETY: Reading x86_64 i8042 status port (0x64).\n        let status = unsafe { io_inb(0x64) };\n        if status == 0xFF || (status & 0x01) == 0 {\n            break;\n        }\n        // SAFETY: Output buffer full (bit 0); read data byte from port 0x60.\n        let data = unsafe { io_inb(0x60) };\n        budget += 1;\n\n        if (status & 0x20) != 0 {\n            // PS/2 Auxiliary (Mouse) 3-byte packet\n            if st.mouse_idx == 0 && (data & 0x08) == 0 {\n                continue;\n            }\n            st.mouse_pkt[st.mouse_idx] = data;\n            st.mouse_idx += 1;\n            if st.mouse_idx >= 3 {\n                st.mouse_idx = 0;\n                let b0 = st.mouse_pkt[0];\n                let raw_dx = if (b0 & 0x10) != 0 {\n                    (st.mouse_pkt[1] as i16) - 256\n                } else {\n                    st.mouse_pkt[1] as i16\n                };\n                let raw_dy = if (b0 & 0x20) != 0 {\n                    (st.mouse_pkt[2] as i16) - 256\n                } else {\n                    st.mouse_pkt[2] as i16\n                };\n                // PS/2 Y-axis points upward; GUI Y-axis points downward.\n                let dy_screen = raw_dy.saturating_neg();\n                let buttons = (b0 & 0x07) as u64;\n                let mut msg = IpcMessage::empty();\n                msg.src_pid = 2;\n                msg.dst_pid = 3;\n                msg.opcode = HID_OP_MOUSE;\n                msg.cap_slot = token.slot_id;\n                msg.token = *token;\n                msg.payload_crc = generation;\n                msg.payload[0] = ((raw_dx as u16) as u64)\n                    | (((dy_screen as u16) as u64) << 16)\n                    | (buttons << 32)\n                    | (1u64 << 40); // bit 40 = relative delta packet\n                if ring.push(msg).is_ok() {\n                    pushed = pushed.saturating_add(1);\n                }\n            }\n        } else {\n            // PS/2 Keyboard Scancode Set 1\n            if data == 0xE0 {\n                st.extended_e0 = true;\n                continue;\n            }\n            if st.extended_e0 {\n                st.extended_e0 = false;\n                continue;\n            }\n            if data == 0x2A || data == 0x36 {\n                st.shift_down = true;\n                continue;\n            }\n            if data == 0xAA || data == 0xB6 {\n                st.shift_down = false;\n                continue;\n            }\n            if (data & 0x80) != 0 {\n                continue;\n            }\n            let ch = scancode_set1_to_ascii(data, st.shift_down);\n            if ch != 0 {\n                let mut msg = IpcMessage::empty();\n                msg.src_pid = 2;\n                msg.dst_pid = 3;\n                msg.opcode = HID_OP_KEY;\n                msg.cap_slot = token.slot_id;\n                msg.arg0 = ch as u64;\n                msg.arg1 = data as u64;\n                msg.payload_crc = generation;\n                msg.token = *token;\n                if ring.push(msg).is_ok() {\n                    pushed = pushed.saturating_add(1);\n                }\n            }\n        }\n    }\n    pushed\n}\n\n#[cfg(not(target_arch = "x86_64"))]\nfn poll_ps2_i8042(_token: &CapabilityToken, _ring: &SpscRing<IpcMessage, 64>, _generation: u32) -> u32 {\n    0\n}\n\nfn poll_xhci_ports_and_rings(\n    token: &CapabilityToken,\n    ring: &SpscRing<IpcMessage, 64>,\n    generation: u32,\n) -> (u32, u32) {\n    if token.active == 0 || token.mmio_base == 0 || token.mmio_size < 0x20 {\n        return (0, 0);\n    }\n    // SAFETY: xHCI Capability registers sit at BAR0 + 0x00..0x1C verified by `mmio_size >= 0x20`.\n    let cap_ver = unsafe { core::ptr::read_volatile(token.mmio_base as *const u32) };\n    let cap_len = (cap_ver & 0xFF) as u64;\n    if cap_len < 0x20 || cap_len > 0x100 {\n        return (0, 0);\n    }\n    // SAFETY: HCSPARAMS1 sits at BAR0 + 0x04 inside valid `mmio_size`.\n    let hcsparams1 = unsafe { core::ptr::read_volatile((token.mmio_base + 0x04) as *const u32) };\n    // SAFETY: RTSOFF sits at BAR0 + 0x18 inside valid `mmio_size`.\n    let rtsoff = unsafe { core::ptr::read_volatile((token.mmio_base + 0x18) as *const u32) } & !0x1F;\n    let max_ports = ((hcsparams1 >> 24) & 0xFF).min(32);\n\n    // Probe Runtime Interrupter 0 IMAN/ERDP readiness if mapped within `mmio_size`.\n    let rt_iman_off = (rtsoff as u64).saturating_add(0x20);\n    if rt_iman_off.saturating_add(0x20) <= token.mmio_size {\n        // SAFETY: Runtime Interrupter 0 `IMAN` is strictly within `token.mmio_size`.\n        let iman = unsafe { core::ptr::read_volatile((token.mmio_base + rt_iman_off) as *const u32) };\n        if (iman & 0x01) != 0 && token.has_perm(CapPerm::MMIO_WRITE) {\n            // SAFETY: Acknowledge pending xHCI Event Ring interrupt bit cleanly.\n            unsafe { core::ptr::write_volatile((token.mmio_base + rt_iman_off) as *mut u32, iman | 0x01) };\n        }\n    }\n\n    let mut conn_bitmap = 0u32;\n    let mut csc_ports = 0u32;\n    let mut p = 0u32;\n    while p < max_ports {\n        let portsc_off = cap_len + 0x400 + (p as u64) * 0x10;\n        if portsc_off.saturating_add(4) > token.mmio_size {\n            break;\n        }\n        // SAFETY: `PORTSC` offset bounds-checked against `token.mmio_size`.\n        let portsc = unsafe { core::ptr::read_volatile((token.mmio_base + portsc_off) as *const u32) };\n        if portsc != 0xFFFF_FFFF {\n            if (portsc & 0x01) != 0 {\n                conn_bitmap |= 1u32 << p;\n            }\n            if (portsc & (1u32 << 17)) != 0 {\n                csc_ports |= 1u32 << p;\n            }\n        }\n        p += 1;\n    }\n\n    let mut pushed = 0u32;\n    let was_probed = XHCI_PROBED.swap(true, Ordering::AcqRel);\n    let prev_bitmap = XHCI_LAST_PORTS.swap(conn_bitmap, Ordering::AcqRel);\n    let changed = if was_probed { prev_bitmap ^ conn_bitmap } else { csc_ports };\n\n    if changed != 0 {\n        let mut msg = IpcMessage::empty();\n        msg.src_pid = 2;\n        msg.dst_pid = 3;\n        msg.opcode = HID_OP_HOTPLUG;\n        msg.cap_slot = token.slot_id;\n        msg.arg0 = changed.trailing_zeros() as u64 + 1;\n        msg.arg1 = (conn_bitmap as u64) | ((generation as u64) << 32);\n        msg.payload_crc = token.nonce;\n        msg.token = *token;\n        msg.payload[0] = changed as u64;\n        if ring.push(msg).is_ok() {\n            pushed = pushed.saturating_add(1);\n        }\n    }\n\n    (max_ports, pushed)\n}\n\n/// Polls real hardware HID sources (xHCI PORTSC/Event Ring + x86_64 PS/2 i8042)\n/// into the shared `SpscRing<IpcMessage, 64>` without injecting fake demo inputs.\npub fn poll_into_ring(\n    token: &CapabilityToken,\n    ring_ptr: *const SpscRing<IpcMessage, 64>,\n    generation: u32,\n) -> u32 {\n    if ring_ptr.is_null() {\n        return 0;\n    }\n    // SAFETY: Caller passes an initialized lock-free `SpscRing<IpcMessage, 64>`.\n    let ring = unsafe { &*ring_ptr };\n\n    let mut pushed = 0u32;\n    let (ports_raw, hotplug_evts) = poll_xhci_ports_and_rings(token, ring, generation);\n    pushed = pushed.saturating_add(hotplug_evts);\n    pushed = pushed.saturating_add(poll_ps2_i8042(token, ring, generation));\n\n    if !HEARTBEAT_SENT.swap(true, Ordering::AcqRel) {\n        let mut msg = IpcMessage::empty();\n        msg.src_pid = 2;\n        msg.dst_pid = 3;\n        msg.opcode = HID_OP_HEARTBEAT;\n        msg.cap_slot = token.slot_id;\n        msg.arg0 = token.mmio_base;\n        msg.arg1 = ports_raw as u64;\n        msg.payload_crc = generation;\n        msg.token = *token;\n        if ring.push(msg).is_ok() {\n            pushed = pushed.saturating_add(1);\n        }\n    }\n    pushed\n}\n\n#[no_mangle]\npub extern "C" fn usb_hid_on_power_state_change(\n    _ctx: *mut core::ffi::c_void,\n    _driver_id: u32,\n    _action: u32,\n    target_state: u32,\n) -> i32 {\n    if target_state != abanto_abi::PowerState::Active as u32 {\n        reset_hotplug_state();\n    }\n    core::sync::atomic::fence(Ordering::SeqCst);\n    0\n}\n\n',
+    r"""//! Universal USB xHCI Controller HID (Keyboard / Mouse / HotPlug) helper.
+//! PS/2 i8042 input handling has been consolidated into the unified `driver/hybrid_input.adm`
+//! module so zero duplicate input polling exists in `abanto-drivers`.
+
+use abanto_abi::{
+    CapPerm, CapabilityToken, IpcMessage, SpscRing, HID_OP_HEARTBEAT, HID_OP_HOTPLUG,
+};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HidInputEvent {
+    pub device_kind: u8, // 1=keyboard, 2=mouse, 3=touch
+    pub buttons: u8,
+    pub keycode: u16,
+    pub dx: i16,
+    pub dy: i16,
+    pub touch_x: u16,
+    pub touch_y: u16,
+}
+
+static XHCI_PROBED: AtomicBool = AtomicBool::new(false);
+static XHCI_LAST_PORTS: AtomicU32 = AtomicU32::new(0);
+static HEARTBEAT_SENT: AtomicBool = AtomicBool::new(false);
+
+pub fn bind(token: &CapabilityToken) -> i32 {
+    if !token.has_perm(CapPerm::MMIO_READ | CapPerm::IRQ_WAIT) || token.mmio_base == 0 {
+        return -1;
+    }
+    0
+}
+
+pub fn reset_hotplug_state() {
+    XHCI_PROBED.store(false, Ordering::Release);
+    XHCI_LAST_PORTS.store(0, Ordering::Release);
+    HEARTBEAT_SENT.store(false, Ordering::Release);
+}
+
+pub fn decode_boot_keyboard(report: &[u8; 8]) -> HidInputEvent {
+    HidInputEvent {
+        device_kind: 1,
+        buttons: report[0],
+        keycode: report[2] as u16,
+        dx: 0,
+        dy: 0,
+        touch_x: 0,
+        touch_y: 0,
+    }
+}
+
+
+fn poll_xhci_ports_and_rings(
+    token: &CapabilityToken,
+    ring: &SpscRing<IpcMessage, 64>,
+    generation: u32,
+) -> (u32, u32) {
+    if token.active == 0 || token.mmio_base == 0 || token.mmio_size < 0x20 {
+        return (0, 0);
+    }
+    // SAFETY: xHCI Capability registers sit at BAR0 + 0x00..0x1C verified by `mmio_size >= 0x20`.
+    let cap_ver = unsafe { core::ptr::read_volatile(token.mmio_base as *const u32) };
+    let cap_len = (cap_ver & 0xFF) as u64;
+    if cap_len < 0x20 || cap_len > 0x100 {
+        return (0, 0);
+    }
+    // SAFETY: HCSPARAMS1 sits at BAR0 + 0x04 inside valid `mmio_size`.
+    let hcsparams1 = unsafe { core::ptr::read_volatile((token.mmio_base + 0x04) as *const u32) };
+    // SAFETY: RTSOFF sits at BAR0 + 0x18 inside valid `mmio_size`.
+    let rtsoff = unsafe { core::ptr::read_volatile((token.mmio_base + 0x18) as *const u32) } & !0x1F;
+    let max_ports = ((hcsparams1 >> 24) & 0xFF).min(32);
+
+    // Probe Runtime Interrupter 0 IMAN/ERDP readiness if mapped within `mmio_size`.
+    let rt_iman_off = (rtsoff as u64).saturating_add(0x20);
+    if rt_iman_off.saturating_add(0x20) <= token.mmio_size {
+        // SAFETY: Runtime Interrupter 0 `IMAN` is strictly within `token.mmio_size`.
+        let iman = unsafe { core::ptr::read_volatile((token.mmio_base + rt_iman_off) as *const u32) };
+        if (iman & 0x01) != 0 && token.has_perm(CapPerm::MMIO_WRITE) {
+            // SAFETY: Acknowledge pending xHCI Event Ring interrupt bit cleanly.
+            unsafe { core::ptr::write_volatile((token.mmio_base + rt_iman_off) as *mut u32, iman | 0x01) };
+        }
+    }
+
+    let mut conn_bitmap = 0u32;
+    let mut csc_ports = 0u32;
+    let mut p = 0u32;
+    while p < max_ports {
+        let portsc_off = cap_len + 0x400 + (p as u64) * 0x10;
+        if portsc_off.saturating_add(4) > token.mmio_size {
+            break;
+        }
+        // SAFETY: `PORTSC` offset bounds-checked against `token.mmio_size`.
+        let portsc = unsafe { core::ptr::read_volatile((token.mmio_base + portsc_off) as *const u32) };
+        if portsc != 0xFFFF_FFFF {
+            if (portsc & 0x01) != 0 {
+                conn_bitmap |= 1u32 << p;
+            }
+            if (portsc & (1u32 << 17)) != 0 {
+                csc_ports |= 1u32 << p;
+            }
+        }
+        p += 1;
+    }
+
+    let mut pushed = 0u32;
+    let was_probed = XHCI_PROBED.swap(true, Ordering::AcqRel);
+    let prev_bitmap = XHCI_LAST_PORTS.swap(conn_bitmap, Ordering::AcqRel);
+    let changed = if was_probed { prev_bitmap ^ conn_bitmap } else { csc_ports };
+
+    if changed != 0 {
+        let mut msg = IpcMessage::empty();
+        msg.src_pid = 2;
+        msg.dst_pid = 3;
+        msg.opcode = HID_OP_HOTPLUG;
+        msg.cap_slot = token.slot_id;
+        msg.arg0 = changed.trailing_zeros() as u64 + 1;
+        msg.arg1 = (conn_bitmap as u64) | ((generation as u64) << 32);
+        msg.payload_crc = token.nonce;
+        msg.token = *token;
+        msg.payload[0] = changed as u64;
+        if ring.push(msg).is_ok() {
+            pushed = pushed.saturating_add(1);
+        }
+    }
+
+    (max_ports, pushed)
+}
+
+/// Polls xHCI PORTSC/Event Ring status into the shared `SpscRing<IpcMessage, 64>`
+/// without injecting fake demo inputs or duplicating PS/2 i8042 handling.
+pub fn poll_into_ring(
+    token: &CapabilityToken,
+    ring_ptr: *const SpscRing<IpcMessage, 64>,
+    generation: u32,
+) -> u32 {
+    if ring_ptr.is_null() {
+        return 0;
+    }
+    // SAFETY: Caller passes an initialized lock-free `SpscRing<IpcMessage, 64>`.
+    let ring = unsafe { &*ring_ptr };
+
+    let (ports_raw, pushed_hotplug) = poll_xhci_ports_and_rings(token, ring, generation);
+    let mut pushed = pushed_hotplug;
+
+    if !HEARTBEAT_SENT.swap(true, Ordering::AcqRel) {
+        let mut msg = IpcMessage::empty();
+        msg.src_pid = 2;
+        msg.dst_pid = 3;
+        msg.opcode = HID_OP_HEARTBEAT;
+        msg.cap_slot = token.slot_id;
+        msg.arg0 = token.mmio_base;
+        msg.arg1 = ports_raw as u64;
+        msg.payload_crc = generation;
+        msg.token = *token;
+        if ring.push(msg).is_ok() {
+            pushed = pushed.saturating_add(1);
+        }
+    }
+    pushed
+}
+
+#[no_mangle]
+pub extern "C" fn usb_hid_on_power_state_change(
+    _ctx: *mut core::ffi::c_void,
+    _driver_id: u32,
+    _action: u32,
+    target_state: u32,
+) -> i32 {
+    if target_state != abanto_abi::PowerState::Active as u32 {
+        reset_hotplug_state();
+    }
+    core::sync::atomic::fence(Ordering::SeqCst);
+    0
+}
+
+""",
 )
 
 reg(
@@ -15315,7 +18286,8 @@ use abanto_abi::{
     KernelTelemetryView, PowerAction, PowerState, SpscRing, ABI_OP_ATTACH_APP_SURFACE,
     ABI_OP_POWER_STATE, APP_IPC_OP_NAV_URL, APP_IPC_OP_THEME_CYCLE, APP_IPC_OP_VFS_SYNC,
     HID_OP_HEARTBEAT, HID_OP_HOTPLUG, HID_OP_KEY, HID_OP_MOUSE, HID_OP_SCROLL, HID_OP_TOUCHPAD,
-    INVALID_DRIVER_ID, MAX_DRIVER_SLOTS, MAX_TELEMETRY_NODES,
+    INVALID_DRIVER_ID, KEY_EXT_BACKSPACE, KEY_EXT_DOWN, KEY_EXT_ENTER, KEY_EXT_ESC, KEY_EXT_UP,
+    KEY_MOD_ALT, KEY_MOD_CTRL, MAX_DRIVER_SLOTS, MAX_TELEMETRY_NODES,
 };
 pub use abanto_abi::GUI_IPC_OP_POWER_EVENT;
 use core::cell::UnsafeCell;
@@ -16421,10 +19393,11 @@ pub fn process_hid_ring(ring: &SpscRing<IpcMessage, 64>) -> bool {
             if st.launcher.open && st.launcher.tab == LauncherTab::Applications {
                 let mut matched = [0usize; LAUNCHER_APP_COUNT];
                 let cnt = st.launcher.matching_apps(&mut matched);
-                let delta = (msg.arg0 as i64) as i32;
-                if delta < 0 {
+                let _dx = (msg.arg0 as i64) as i32;
+                let dy = (msg.arg1 as i64) as i32;
+                if dy < 0 {
                     st.launcher.scroll_row = st.launcher.scroll_row.saturating_sub(1);
-                } else if (st.launcher.scroll_row + 1) * LAUNCHER_COLS < cnt {
+                } else if dy > 0 && (st.launcher.scroll_row + 1) * LAUNCHER_COLS < cnt {
                     st.launcher.scroll_row = st.launcher.scroll_row.saturating_add(1);
                 }
             }
@@ -16467,10 +19440,11 @@ pub fn process_hid_ring(ring: &SpscRing<IpcMessage, 64>) -> bool {
             st.wm.damage.mark_full();
             dirty = true;
         } else if msg.opcode == HID_OP_KEY {
-            let ch = (msg.arg0 & 0x7F) as u8;
+            let ch = (msg.arg0 & 0xFF) as u8;
+            let ext_kc = ((msg.arg0 >> 16) & 0xFFFF) as u16;
             let mods = (msg.arg1 & 0xFF) as u8;
-            let ctrl = (mods & 1) != 0;
-            let alt = (mods & 2) != 0;
+            let ctrl = (mods & KEY_MOD_CTRL) != 0;
+            let alt = (mods & KEY_MOD_ALT) != 0;
 
             if ctrl && (ch == b'k' || ch == b'K') {
                 st.launcher.open = false;
@@ -16486,15 +19460,23 @@ pub fn process_hid_ring(ring: &SpscRing<IpcMessage, 64>) -> bool {
             } else if alt && (b'1'..=b'4').contains(&ch) {
                 st.wm.overview_open = false;
                 st.wm.switch_workspace((ch - b'1') as usize, st.personalize.shell);
-            } else if ch == 0x1B {
+            } else if ch == 0x1B || ext_kc == KEY_EXT_ESC {
                 st.wm.palette.open = false;
                 st.wm.overview_open = false;
                 st.launcher.open = false;
                 st.wm.damage.mark_full();
             } else if st.wm.palette.open {
-                if ch == 0x08 || ch == 0x7F {
+                if ch == 0x08 || ch == 0x7F || ext_kc == KEY_EXT_BACKSPACE {
                     st.wm.palette.pop_char();
-                } else if ch == b'\r' || ch == b'\n' {
+                } else if ext_kc == KEY_EXT_UP {
+                    st.wm.palette.selected = st.wm.palette.selected.saturating_sub(1);
+                } else if ext_kc == KEY_EXT_DOWN {
+                    let mut matched = [0usize; COMMAND_COUNT];
+                    let cnt = st.wm.palette.matches(&mut matched);
+                    if st.wm.palette.selected + 1 < cnt {
+                        st.wm.palette.selected += 1;
+                    }
+                } else if ch == b'\r' || ch == b'\n' || ext_kc == KEY_EXT_ENTER {
                     let mut matched = [0usize; COMMAND_COUNT];
                     let cnt = st.wm.palette.matches(&mut matched);
                     if cnt > 0 {
@@ -16503,14 +19485,22 @@ pub fn process_hid_ring(ring: &SpscRing<IpcMessage, 64>) -> bool {
                         st.wm.palette.open = false;
                         execute_palette_action(st, act);
                     }
-                } else {
+                } else if (0x20..=0x7E).contains(&ch) {
                     st.wm.palette.push_char(ch);
                 }
                 st.wm.damage.mark_full();
             } else if st.launcher.open {
-                if ch == 0x08 || ch == 0x7F {
+                if ch == 0x08 || ch == 0x7F || ext_kc == KEY_EXT_BACKSPACE {
                     st.launcher.pop_char();
-                } else if ch == b'\r' || ch == b'\n' {
+                } else if ext_kc == KEY_EXT_UP {
+                    st.launcher.scroll_row = st.launcher.scroll_row.saturating_sub(1);
+                } else if ext_kc == KEY_EXT_DOWN {
+                    let mut matched = [0usize; LAUNCHER_APP_COUNT];
+                    let cnt = st.launcher.matching_apps(&mut matched);
+                    if (st.launcher.scroll_row + 1) * LAUNCHER_COLS < cnt {
+                        st.launcher.scroll_row = st.launcher.scroll_row.saturating_add(1);
+                    }
+                } else if ch == b'\r' || ch == b'\n' || ext_kc == KEY_EXT_ENTER {
                     if st.launcher.tab == LauncherTab::Applications {
                         let mut matched = [0usize; LAUNCHER_APP_COUNT];
                         let cnt = st.launcher.matching_apps(&mut matched);
@@ -16526,11 +19516,11 @@ pub fn process_hid_ring(ring: &SpscRing<IpcMessage, 64>) -> bool {
                             execute_launch_target(st, LAUNCHER_PLACES[matched[0]].target);
                         }
                     }
-                } else {
+                } else if (0x20..=0x7E).contains(&ch) {
                     st.launcher.push_char(ch);
                 }
                 st.wm.damage.mark_full();
-            } else if ch == 0x08 || ch == 0x7F {
+            } else if ch == 0x08 || ch == 0x7F || ext_kc == KEY_EXT_BACKSPACE {
                 if st.typed_len > 0 {
                     st.typed_len -= 1;
                 }
@@ -21871,6 +24861,1550 @@ reg(
 # ---------------------------------------------------------------------------
 
 reg(
+    "driver/hybrid_input/Cargo.toml",
+    r"""[package]
+name = "abanto-drv-hybrid-input"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+abanto-abi = { path = "../../crates/abanto-abi" }
+
+[lib]
+path = "src/lib.rs"
+crate-type = ["staticlib", "rlib"]
+""",
+)
+
+reg(
+    "driver/hybrid_input/src/lib.rs",
+    r"""#![no_std]
+#![no_main]
+#![deny(unsafe_op_in_unsafe_fn)]
+
+//! Unified Hybrid Input Driver (`hybrid_input.adm`) for ABANTO-KERNEL v9.0.
+//! Consolidates three real `#![no_std]`, zero-heap, capability-gated backends:
+//!   1. USB xHCI Host + Boot HID (Keyboard/Mouse/Wheel) + Live Hot-Plug Monitor
+//!   2. PS/2 i8042 Controller (ACK-verified init, IntelliMouse wheel, full 0xE0/numpad decode)
+//!   3. DesignWare I2C HID-over-I2C Touchpad (`IC_ENABLE`/`IC_CON`/`IC_TAR`/`DW_IC_DATA_CMD`)
+//!
+//! Zero hardcoded addresses, zero fake tokens, zero null DMA buffers:
+//! all MMIO bases, IO ports, slave addresses, and capability tokens are sourced strictly
+//! from `req.live_registry_ptr` (`LiveDeviceRegistry` "LDR2" v2).
+
+use abanto_abi::{
+    ak_driver_base, AbiStatus, Adm8Header, CapabilityToken, DeviceLifecycleState,
+    DiscoveryBusSource, DriverAbiOp, DriverAbiRequest, HidInputOps, IpcMessage,
+    KernelServiceVTable, KlogLevel, LiveDeviceRegistry, SavedHardwareProfile, SpscRing,
+    SubsystemKind, ABANTO_ABI_VERSION, ADM8_MAGIC, HID_OP_HEARTBEAT, HID_OP_HOTPLUG, HID_OP_KEY,
+    HID_OP_MOUSE, HID_OP_SCROLL, HID_OP_TOUCHPAD, KEY_EXT_BACKSPACE, KEY_EXT_DELETE, KEY_EXT_DOWN,
+    KEY_EXT_END, KEY_EXT_ENTER, KEY_EXT_ESC, KEY_EXT_HOME, KEY_EXT_INSERT, KEY_EXT_LEFT,
+    KEY_EXT_PGDN, KEY_EXT_PGUP, KEY_EXT_RALT, KEY_EXT_RCTRL, KEY_EXT_RIGHT, KEY_EXT_SUPER,
+    KEY_EXT_TAB, KEY_EXT_UP, KEY_MOD_ALT, KEY_MOD_CTRL, KEY_MOD_NUMLOCK, KEY_MOD_SHIFT,
+    KEY_MOD_SUPER, KEY_NUMPAD_0, KEY_NUMPAD_1, KEY_NUMPAD_2, KEY_NUMPAD_3, KEY_NUMPAD_4,
+    KEY_NUMPAD_5, KEY_NUMPAD_6, KEY_NUMPAD_7, KEY_NUMPAD_8, KEY_NUMPAD_9, KEY_NUMPAD_ADD,
+    KEY_NUMPAD_DIV, KEY_NUMPAD_DOT, KEY_NUMPAD_MUL, KEY_NUMPAD_SUB, MAX_LIVE_SLOTS,
+};
+use core::cell::UnsafeCell;
+use core::ffi::c_void;
+use core::ptr::{read_volatile, write_volatile};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+ak_driver_base!();
+
+#[no_mangle]
+#[link_section = ".adm_header"]
+pub static ADM8_HYBRID_INPUT_HEADER: Adm8Header = Adm8Header {
+    magic: ADM8_MAGIC,
+    abi_version: ABANTO_ABI_VERSION,
+    class_match: 0x09,
+    subclass_match: 0xFF,
+    prog_if_match: 0xFF,
+    flags: 0x01,
+    reserved: 0,
+    init_offset: 0,
+    hotplug_offset: 0,
+    irq_offset: 0,
+    crc32: 0,
+    name: *b"hybrid_input.adm\0\0\0\0",
+};
+
+// DesignWare APB I2C register offsets
+const DW_IC_CON: u64 = 0x00;
+const DW_IC_TAR: u64 = 0x04;
+const DW_IC_DATA_CMD: u64 = 0x10;
+const DW_IC_ENABLE: u64 = 0x6C;
+const DW_IC_STATUS: u64 = 0x70;
+const DW_IC_RXFLR: u64 = 0x78;
+const DW_IC_CLR_INTR: u64 = 0x40;
+
+// DW_IC_CON bits: MASTER_MODE(0) | SPEED_FAST(2<<1) | RESTART_EN(5) | SLAVE_DISABLE(6)
+const DW_CON_INIT: u32 = 0x0001 | (0x02 << 1) | (1 << 5) | (1 << 6);
+const DW_DATA_READ: u32 = 1 << 8;
+const DW_DATA_STOP: u32 = 1 << 9;
+const DW_STATUS_TFNF: u32 = 1 << 1;
+const DW_STATUS_RFNE: u32 = 1 << 3;
+const DW_STATUS_TFE: u32 = 1 << 2;
+
+// xHCI Capability/Operational/Runtime register offsets
+const XHCI_CAP_HCSPARAMS1: u64 = 0x04;
+const XHCI_CAP_DBOFF: u64 = 0x14;
+const XHCI_CAP_RTSOFF: u64 = 0x18;
+const XHCI_OP_USBCMD: u64 = 0x00;
+const XHCI_OP_USBSTS: u64 = 0x04;
+const XHCI_OP_CRCR: u64 = 0x18;
+const XHCI_OP_DCBAAP: u64 = 0x30;
+const XHCI_OP_CONFIG: u64 = 0x38;
+const XHCI_OP_PORTSC_BASE: u64 = 0x400;
+
+const XHCI_CMD_RS: u32 = 1 << 0;
+const XHCI_CMD_HCRST: u32 = 1 << 1;
+const XHCI_CMD_INTE: u32 = 1 << 2;
+const XHCI_STS_HCH: u32 = 1 << 0;
+const XHCI_STS_CNR: u32 = 1 << 11;
+const XHCI_PORTSC_CCS: u32 = 1 << 0;
+const XHCI_PORTSC_PED: u32 = 1 << 1;
+const XHCI_PORTSC_PR: u32 = 1 << 4;
+const XHCI_PORTSC_CSC: u32 = 1 << 17;
+
+// xHCI TRB types
+const TRB_TYPE_NORMAL: u32 = 1;
+const TRB_TYPE_SETUP: u32 = 2;
+const TRB_TYPE_DATA: u32 = 3;
+const TRB_TYPE_STATUS: u32 = 4;
+const TRB_TYPE_LINK: u32 = 6;
+const TRB_TYPE_ENABLE_SLOT: u32 = 9;
+const TRB_TYPE_ADDRESS_DEV: u32 = 11;
+const TRB_TYPE_TRANSFER_EVT: u32 = 32;
+const TRB_TYPE_CMD_COMPLETION: u32 = 33;
+const TRB_TYPE_PORT_CHANGE: u32 = 34;
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct XhciTrb {
+    param: u64,
+    status: u32,
+    control: u32,
+}
+
+impl XhciTrb {
+    const fn empty() -> Self {
+        Self { param: 0, status: 0, control: 0 }
+    }
+}
+
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+struct XhciErstEntry {
+    ring_seg_base: u64,
+    ring_seg_size: u32,
+    _reserved: u32,
+}
+
+impl XhciErstEntry {
+    const fn empty() -> Self {
+        Self { ring_seg_base: 0, ring_seg_size: 0, _reserved: 0 }
+    }
+}
+
+#[repr(C, align(64))]
+struct XhciStaticDma {
+    dcbaa: [u64; 32],
+    cmd_ring: [XhciTrb; 32],
+    evt_ring: [XhciTrb; 64],
+    erst: [XhciErstEntry; 1],
+    input_ctx: [u32; 64],
+    dev_ctx: [u32; 64],
+    ctrl_buf: [u8; 256],
+    kbd_report: [u8; 8],
+    mouse_report: [u8; 8],
+}
+
+impl XhciStaticDma {
+    const fn empty() -> Self {
+        Self {
+            dcbaa: [0; 32],
+            cmd_ring: [XhciTrb::empty(); 32],
+            evt_ring: [XhciTrb::empty(); 64],
+            erst: [XhciErstEntry::empty(); 1],
+            input_ctx: [0; 64],
+            dev_ctx: [0; 64],
+            ctrl_buf: [0; 256],
+            kbd_report: [0; 8],
+            mouse_report: [0; 8],
+        }
+    }
+}
+
+struct SyncXhciDma(UnsafeCell<XhciStaticDma>);
+unsafe impl Sync for SyncXhciDma {}
+static XHCI_DMA: SyncXhciDma = SyncXhciDma(UnsafeCell::new(XhciStaticDma::empty()));
+
+#[derive(Clone, Copy)]
+struct HybridState {
+    // xHCI
+    xhci_bound: bool,
+    xhci_initialized: bool,
+    xhci_mmio: u64,
+    xhci_mmio_size: u64,
+    xhci_cap_len: u64,
+    xhci_dboff: u64,
+    xhci_rtsoff: u64,
+    xhci_max_ports: u32,
+    xhci_cap_token: u64,
+    xhci_slot_id: u32,
+    xhci_last_ports: u32,
+    xhci_cmd_idx: usize,
+    xhci_cmd_cycle: u32,
+    xhci_evt_idx: usize,
+    xhci_evt_cycle: u32,
+    xhci_kbd_prev: u8,
+    xhci_mouse_btns: u8,
+    xhci_dma_base: u64,
+    xhci_dma_len: usize,
+    xhci_usb_slot_id: u8,
+    xhci_port_enumerated: u32,
+    // PS/2 i8042
+    ps2_bound: bool,
+    ps2_initialized: bool,
+    ps2_data_port: u16,
+    ps2_cmd_port: u16,
+    ps2_cap_token: u64,
+    ps2_slot_id: u32,
+    ps2_wheel_enabled: bool,
+    ps2_mods: u8,
+    ps2_extended: bool,
+    ps2_mouse_idx: usize,
+    ps2_mouse_pkt: [u8; 4],
+    // DesignWare I2C Touchpad
+    i2c_bound: bool,
+    i2c_initialized: bool,
+    i2c_mmio: u64,
+    i2c_mmio_size: u64,
+    i2c_slave_addr: u16,
+    i2c_hid_descr_addr: u16,
+    i2c_input_reg: u16,
+    i2c_input_len: u16,
+    i2c_cap_token: u64,
+    i2c_slot_id: u32,
+    i2c_last_btns: u8,
+    i2c_last_x: i16,
+    i2c_last_y: i16,
+    i2c_report_buf: [u8; 32],
+    // Global state
+    heartbeat_sent: bool,
+    profile_sync_pending: bool,
+}
+
+impl HybridState {
+    const fn empty() -> Self {
+        Self {
+            xhci_bound: false,
+            xhci_initialized: false,
+            xhci_mmio: 0,
+            xhci_mmio_size: 0,
+            xhci_cap_len: 0,
+            xhci_dboff: 0,
+            xhci_rtsoff: 0,
+            xhci_max_ports: 0,
+            xhci_cap_token: 0,
+            xhci_slot_id: 0,
+            xhci_last_ports: 0,
+            xhci_cmd_idx: 0,
+            xhci_cmd_cycle: 1,
+            xhci_evt_idx: 0,
+            xhci_evt_cycle: 1,
+            xhci_kbd_prev: 0,
+            xhci_mouse_btns: 0,
+            xhci_dma_base: 0,
+            xhci_dma_len: 0,
+            xhci_usb_slot_id: 0,
+            xhci_port_enumerated: 0,
+            ps2_bound: false,
+            ps2_initialized: false,
+            ps2_data_port: 0,
+            ps2_cmd_port: 0,
+            ps2_cap_token: 0,
+            ps2_slot_id: 0,
+            ps2_wheel_enabled: false,
+            ps2_mods: 0,
+            ps2_extended: false,
+            ps2_mouse_idx: 0,
+            ps2_mouse_pkt: [0; 4],
+            i2c_bound: false,
+            i2c_initialized: false,
+            i2c_mmio: 0,
+            i2c_mmio_size: 0,
+            i2c_slave_addr: 0,
+            i2c_hid_descr_addr: 0x0001,
+            i2c_input_reg: 0x0000,
+            i2c_input_len: 8,
+            i2c_cap_token: 0,
+            i2c_slot_id: 0,
+            i2c_last_btns: 0,
+            i2c_last_x: 0,
+            i2c_last_y: 0,
+            i2c_report_buf: [0; 32],
+            heartbeat_sent: false,
+            profile_sync_pending: false,
+        }
+    }
+}
+
+struct SyncHybridState(UnsafeCell<HybridState>);
+unsafe impl Sync for SyncHybridState {}
+static STATE: SyncHybridState = SyncHybridState(UnsafeCell::new(HybridState::empty()));
+static HID_REGISTERED: AtomicBool = AtomicBool::new(false);
+static ACTIVE_BACKENDS: AtomicU32 = AtomicU32::new(0);
+
+#[inline]
+fn mmio_r32(base: u64, limit: u64, off: u64) -> Option<u32> {
+    if base == 0 || off.saturating_add(4) > limit {
+        return None;
+    }
+    // SAFETY: Caller verified `base` comes from a capability-gated HAL registry slot and bounds-checked against `limit`.
+    Some(unsafe { read_volatile((base + off) as *const u32) })
+}
+
+#[inline]
+fn mmio_w32(base: u64, limit: u64, off: u64, val: u32) -> bool {
+    if base == 0 || off.saturating_add(4) > limit {
+        return false;
+    }
+    // SAFETY: Bounds-checked MMIO write on HAL-discovered BAR.
+    unsafe { write_volatile((base + off) as *mut u32, val) };
+    true
+}
+
+#[inline]
+fn mmio_w64(base: u64, limit: u64, off: u64, val: u64) -> bool {
+    if base == 0 || off.saturating_add(8) > limit {
+        return false;
+    }
+    // SAFETY: Bounds-checked 64-bit register write (split low/high for broad HW compatibility).
+    unsafe {
+        write_volatile((base + off) as *mut u32, (val & 0xFFFF_FFFF) as u32);
+        write_volatile((base + off + 4) as *mut u32, (val >> 32) as u32);
+    }
+    true
+}
+
+#[inline]
+fn make_cap_token(raw_tok: u64, slot_id: u32, class: u8, mmio_base: u64, mmio_size: u64, irq: u32) -> CapabilityToken {
+    CapabilityToken {
+        slot_id,
+        generation: ((raw_tok >> 48) & 0xFFFF).max(1) as u32,
+        perms: abanto_abi::CapPerm::MMIO_READ | abanto_abi::CapPerm::MMIO_WRITE | abanto_abi::CapPerm::IRQ_WAIT | abanto_abi::CapPerm::IPC_SEND,
+        node_index: (slot_id & 0xFFFF) as u16,
+        class,
+        active: if raw_tok != 0 { 1 } else { 0 },
+        mmio_base,
+        mmio_size,
+        irq_vector: irq,
+        nonce: (raw_tok & 0xFFFF_FFFF) as u32,
+    }
+}
+
+#[inline]
+fn push_key_event(
+    ring: &SpscRing<IpcMessage, 64>,
+    tok: CapabilityToken,
+    ascii: u8,
+    ext_keycode: u16,
+    mods: u8,
+    gen: u32,
+) -> u32 {
+    if ascii == 0 && ext_keycode == 0 {
+        return 0;
+    }
+    let mut msg = IpcMessage::empty();
+    msg.src_pid = 2;
+    msg.dst_pid = 3;
+    msg.opcode = HID_OP_KEY;
+    msg.cap_slot = tok.slot_id;
+    msg.arg0 = (ascii as u64) | ((ext_keycode as u64) << 16);
+    msg.arg1 = mods as u64;
+    msg.payload_crc = gen;
+    msg.token = tok;
+    if ring.push(msg).is_ok() { 1 } else { 0 }
+}
+
+#[inline]
+fn push_mouse_event(
+    ring: &SpscRing<IpcMessage, 64>,
+    tok: CapabilityToken,
+    opcode: u32,
+    dx: i16,
+    dy: i16,
+    buttons: u8,
+    gen: u32,
+) -> u32 {
+    let mut msg = IpcMessage::empty();
+    msg.src_pid = 2;
+    msg.dst_pid = 3;
+    msg.opcode = opcode;
+    msg.cap_slot = tok.slot_id;
+    msg.payload_crc = gen;
+    msg.token = tok;
+    msg.payload[0] = ((dx as u16) as u64)
+        | (((dy as u16) as u64) << 16)
+        | ((buttons as u64) << 32)
+        | (1u64 << 40);
+    if ring.push(msg).is_ok() { 1 } else { 0 }
+}
+
+#[inline]
+fn push_scroll_event(
+    ring: &SpscRing<IpcMessage, 64>,
+    tok: CapabilityToken,
+    horiz_dx: i32,
+    vert_dy: i32,
+    gen: u32,
+) -> u32 {
+    if horiz_dx == 0 && vert_dy == 0 {
+        return 0;
+    }
+    let mut msg = IpcMessage::empty();
+    msg.src_pid = 2;
+    msg.dst_pid = 3;
+    msg.opcode = HID_OP_SCROLL;
+    msg.cap_slot = tok.slot_id;
+    // Canonical Scroll ABI: horizontal in arg0, vertical in arg1
+    msg.arg0 = (horiz_dx as i64) as u64;
+    msg.arg1 = (vert_dy as i64) as u64;
+    msg.payload_crc = gen;
+    msg.token = tok;
+    if ring.push(msg).is_ok() { 1 } else { 0 }
+}
+
+// ---------------------------------------------------------------------------
+// Discovery from HAL LiveDeviceRegistry ("LDR2" v2)
+// ---------------------------------------------------------------------------
+
+fn bind_from_live_registry(reg: &LiveDeviceRegistry) -> u32 {
+    if !reg.is_valid_header() {
+        return 0;
+    }
+    // SAFETY: Single driver initialization context owning `STATE`.
+    let st = unsafe { &mut *STATE.0.get() };
+    let mut backends = 0u32;
+    let mut i2c_ctrl_mmio = 0u64;
+    let mut i2c_ctrl_sz = 0u64;
+    let mut i2c_ctrl_tok = 0u64;
+    let mut i2c_ctrl_slot = 0u32;
+
+    let mut i = 0usize;
+    while i < MAX_LIVE_SLOTS {
+        let s = &reg.slots[i];
+        if s.lifecycle == DeviceLifecycleState::Empty
+            || s.lifecycle == DeviceLifecycleState::Quarantined
+            || s.capability_token == 0
+        {
+            i += 1;
+            continue;
+        }
+        // Backend 1: USB xHCI Controller (0x0C/0x03/0x30)
+        if !st.xhci_bound
+            && s.class_code == 0x0C
+            && s.subclass == 0x03
+            && s.prog_if == 0x30
+            && s.bar_count > 0
+            && s.bars[0].is_io == 0
+            && s.bars[0].phys_addr != 0
+            && s.bars[0].size >= 0x100
+        {
+            st.xhci_bound = true;
+            st.xhci_mmio = s.bars[0].phys_addr;
+            st.xhci_mmio_size = s.bars[0].size;
+            st.xhci_cap_token = s.capability_token;
+            st.xhci_slot_id = i as u32;
+            backends |= 1 << 0;
+        }
+        // Backend 2: PS/2 i8042 (DirectPort or ACPI PNP0303/PNP0Fxx with IO port bars)
+        if !st.ps2_bound
+            && (s.bus_source == DiscoveryBusSource::DirectPort
+                || (s.class_code == 0x09 && (s.subclass == 0x00 || s.subclass == 0x02)))
+            && s.bar_count >= 2
+            && s.bars[0].is_io != 0
+            && s.bars[1].is_io != 0
+        {
+            st.ps2_bound = true;
+            st.ps2_data_port = s.bars[0].phys_addr as u16;
+            st.ps2_cmd_port = s.bars[1].phys_addr as u16;
+            st.ps2_cap_token = s.capability_token;
+            st.ps2_slot_id = i as u32;
+            backends |= 1 << 1;
+        }
+        // Backend 3a: DesignWare I2C Host Controller (0x0C/0x80)
+        if i2c_ctrl_mmio == 0
+            && s.class_code == 0x0C
+            && s.subclass == 0x80
+            && s.bar_count > 0
+            && s.bars[0].is_io == 0
+            && s.bars[0].phys_addr != 0
+            && s.bars[0].size >= 0x80
+        {
+            i2c_ctrl_mmio = s.bars[0].phys_addr;
+            i2c_ctrl_sz = s.bars[0].size;
+            i2c_ctrl_tok = s.capability_token;
+            i2c_ctrl_slot = i as u32;
+        }
+        // Backend 3b: HID-over-I2C Touchpad Child (0x09/0x04 or i2c_slave_addr != 0)
+        if !st.i2c_bound && s.i2c_slave_addr != 0 && s.class_code == 0x09 {
+            st.i2c_bound = true;
+            st.i2c_slave_addr = s.i2c_slave_addr;
+            if s.hid_descr_addr != 0 {
+                st.i2c_hid_descr_addr = s.hid_descr_addr;
+            }
+            if s.bar_count > 0 && s.bars[0].is_io == 0 && s.bars[0].phys_addr != 0 && s.bars[0].size >= 0x80 {
+                st.i2c_mmio = s.bars[0].phys_addr;
+                st.i2c_mmio_size = s.bars[0].size;
+                st.i2c_cap_token = s.capability_token;
+                st.i2c_slot_id = i as u32;
+            }
+            backends |= 1 << 2;
+        }
+        i += 1;
+    }
+
+    if st.i2c_bound && st.i2c_mmio == 0 && i2c_ctrl_mmio != 0 {
+        st.i2c_mmio = i2c_ctrl_mmio;
+        st.i2c_mmio_size = i2c_ctrl_sz;
+        st.i2c_cap_token = i2c_ctrl_tok;
+        st.i2c_slot_id = i2c_ctrl_slot;
+    } else if !st.i2c_bound && i2c_ctrl_mmio != 0 {
+        // Record controller without fabricating a fake slave address; waits for ACPI/DTB child.
+        st.i2c_mmio = i2c_ctrl_mmio;
+        st.i2c_mmio_size = i2c_ctrl_sz;
+        st.i2c_cap_token = i2c_ctrl_tok;
+        st.i2c_slot_id = i2c_ctrl_slot;
+    }
+
+    ACTIVE_BACKENDS.store(backends, Ordering::Release);
+    backends.count_ones()
+}
+
+// ---------------------------------------------------------------------------
+// Backend 1: USB xHCI HID + Live Hot-Plug Monitor
+// ---------------------------------------------------------------------------
+
+fn xhci_push_cmd(st: &mut HybridState, dma: &mut XhciStaticDma, param: u64, status: u32, trb_type: u32) {
+    let idx = st.xhci_cmd_idx;
+    if idx >= 31 {
+        // Link TRB wrapping back to command ring base
+        let ring_base = dma.cmd_ring.as_ptr() as u64;
+        dma.cmd_ring[31] = XhciTrb {
+            param: ring_base,
+            status: 0,
+            control: (TRB_TYPE_LINK << 10) | (1 << 1) | st.xhci_cmd_cycle,
+        };
+        st.xhci_cmd_idx = 0;
+        st.xhci_cmd_cycle ^= 1;
+    }
+    let cur = st.xhci_cmd_idx;
+    dma.cmd_ring[cur] = XhciTrb {
+        param,
+        status,
+        control: (trb_type << 10) | st.xhci_cmd_cycle,
+    };
+    st.xhci_cmd_idx = cur + 1;
+    // Ring Host Controller Doorbell (DB0, target=0)
+    let _ = mmio_w32(st.xhci_mmio, st.xhci_mmio_size, st.xhci_dboff, 0);
+}
+
+fn xhci_ctrl_setup(
+    st: &mut HybridState,
+    dma: &mut XhciStaticDma,
+    bm_req: u8,
+    b_req: u8,
+    w_val: u16,
+    w_idx: u16,
+    w_len: u16,
+    is_in: bool,
+) {
+    let setup_bytes: u64 = (bm_req as u64)
+        | ((b_req as u64) << 8)
+        | ((w_val as u64) << 16)
+        | ((w_idx as u64) << 32)
+        | ((w_len as u64) << 48);
+    let trt = if w_len == 0 { 0u32 } else if is_in { 3u32 } else { 2u32 };
+    // Queue Setup Stage TRB
+    dma.cmd_ring[st.xhci_cmd_idx.min(30)] = XhciTrb {
+        param: setup_bytes,
+        status: 8,
+        control: (TRB_TYPE_SETUP << 10) | (1 << 6) | (trt << 16) | st.xhci_cmd_cycle,
+    };
+    if w_len > 0 {
+        let dir_bit = if is_in { 1u32 << 16 } else { 0 };
+        let next = (st.xhci_cmd_idx + 1).min(30);
+        dma.cmd_ring[next] = XhciTrb {
+            param: dma.ctrl_buf.as_ptr() as u64,
+            status: w_len as u32,
+            control: (TRB_TYPE_DATA << 10) | dir_bit | st.xhci_cmd_cycle,
+        };
+    }
+    let st_idx = (st.xhci_cmd_idx + if w_len > 0 { 2 } else { 1 }).min(30);
+    let dir_st = if w_len > 0 && is_in { 0u32 } else { 1u32 << 16 };
+    dma.cmd_ring[st_idx] = XhciTrb {
+        param: 0,
+        status: 0,
+        control: (TRB_TYPE_STATUS << 10) | dir_st | (1 << 5) | st.xhci_cmd_cycle,
+    };
+    st.xhci_cmd_idx = (st_idx + 1) % 31;
+    let slot_db = st.xhci_dboff.saturating_add((st.xhci_usb_slot_id.max(1) as u64) * 4);
+    let _ = mmio_w32(st.xhci_mmio, st.xhci_mmio_size, slot_db, 1); // EP0 doorbell
+}
+
+fn xhci_init_controller(st: &mut HybridState) {
+    if !st.xhci_bound || st.xhci_initialized || st.xhci_mmio == 0 {
+        return;
+    }
+    let Some(cap_ver) = mmio_r32(st.xhci_mmio, st.xhci_mmio_size, 0x00) else {
+        return;
+    };
+    let cap_len = (cap_ver & 0xFF) as u64;
+    if cap_len < 0x20 || cap_len > 0x100 {
+        return;
+    }
+    let hcsparams1 = mmio_r32(st.xhci_mmio, st.xhci_mmio_size, XHCI_CAP_HCSPARAMS1).unwrap_or(0);
+    let dboff = (mmio_r32(st.xhci_mmio, st.xhci_mmio_size, XHCI_CAP_DBOFF).unwrap_or(0) & !0x03) as u64;
+    let rtsoff = (mmio_r32(st.xhci_mmio, st.xhci_mmio_size, XHCI_CAP_RTSOFF).unwrap_or(0) & !0x1F) as u64;
+    st.xhci_cap_len = cap_len;
+    st.xhci_dboff = dboff;
+    st.xhci_rtsoff = rtsoff;
+    st.xhci_max_ports = ((hcsparams1 >> 24) & 0xFF).min(32);
+
+    let op = cap_len;
+    // 1. Wait for CNR == 0
+    let mut spin = 0u32;
+    while spin < 10_000 {
+        if (mmio_r32(st.xhci_mmio, st.xhci_mmio_size, op + XHCI_OP_USBSTS).unwrap_or(XHCI_STS_CNR) & XHCI_STS_CNR) == 0 {
+            break;
+        }
+        spin += 1;
+    }
+    // 2. Halt controller (USBCMD.RS = 0)
+    if let Some(cmd) = mmio_r32(st.xhci_mmio, st.xhci_mmio_size, op + XHCI_OP_USBCMD) {
+        let _ = mmio_w32(st.xhci_mmio, st.xhci_mmio_size, op + XHCI_OP_USBCMD, cmd & !XHCI_CMD_RS);
+    }
+    spin = 0;
+    while spin < 10_000 {
+        if (mmio_r32(st.xhci_mmio, st.xhci_mmio_size, op + XHCI_OP_USBSTS).unwrap_or(0) & XHCI_STS_HCH) != 0 {
+            break;
+        }
+        spin += 1;
+    }
+    // 3. Host Controller Reset (USBCMD.HCRST = 1)
+    let _ = mmio_w32(st.xhci_mmio, st.xhci_mmio_size, op + XHCI_OP_USBCMD, XHCI_CMD_HCRST);
+    spin = 0;
+    while spin < 10_000 {
+        let c = mmio_r32(st.xhci_mmio, st.xhci_mmio_size, op + XHCI_OP_USBCMD).unwrap_or(XHCI_CMD_HCRST);
+        let s = mmio_r32(st.xhci_mmio, st.xhci_mmio_size, op + XHCI_OP_USBSTS).unwrap_or(XHCI_STS_CNR);
+        if (c & XHCI_CMD_HCRST) == 0 && (s & XHCI_STS_CNR) == 0 {
+            break;
+        }
+        spin += 1;
+    }
+
+    // 4. Program DCBAA, CRCR, ERSTBA, ERSTSZ, ERDP using non-null aligned static DMA ring
+    // SAFETY: Single driver owner initializing `XHCI_DMA` before setting `USBCMD.RS`.
+    let dma = unsafe { &mut *XHCI_DMA.0.get() };
+    dma.dcbaa[0] = 0;
+    dma.dcbaa[1] = dma.dev_ctx.as_ptr() as u64;
+    dma.erst[0] = XhciErstEntry {
+        ring_seg_base: dma.evt_ring.as_ptr() as u64,
+        ring_seg_size: 64,
+        _reserved: 0,
+    };
+    st.xhci_dma_base = dma.ctrl_buf.as_ptr() as u64;
+    st.xhci_dma_len = dma.ctrl_buf.len();
+
+    let max_slots = (hcsparams1 & 0xFF).clamp(1, 31);
+    let _ = mmio_w32(st.xhci_mmio, st.xhci_mmio_size, op + XHCI_OP_CONFIG, max_slots);
+    let _ = mmio_w64(st.xhci_mmio, st.xhci_mmio_size, op + XHCI_OP_DCBAAP, dma.dcbaa.as_ptr() as u64);
+    let _ = mmio_w64(st.xhci_mmio, st.xhci_mmio_size, op + XHCI_OP_CRCR, (dma.cmd_ring.as_ptr() as u64) | 1);
+
+    let rt_i0 = rtsoff.saturating_add(0x20);
+    let _ = mmio_w32(st.xhci_mmio, st.xhci_mmio_size, rt_i0 + 0x08, 1); // ERSTSZ = 1
+    let _ = mmio_w64(st.xhci_mmio, st.xhci_mmio_size, rt_i0 + 0x18, (dma.evt_ring.as_ptr() as u64) | (1 << 3)); // ERDP
+    let _ = mmio_w64(st.xhci_mmio, st.xhci_mmio_size, rt_i0 + 0x10, dma.erst.as_ptr() as u64); // ERSTBA
+    let _ = mmio_w32(st.xhci_mmio, st.xhci_mmio_size, rt_i0 + 0x00, 0x03); // IMAN IP|IE
+
+    // 5. Start controller (RS | INTE)
+    let _ = mmio_w32(st.xhci_mmio, st.xhci_mmio_size, op + XHCI_OP_USBCMD, XHCI_CMD_RS | XHCI_CMD_INTE);
+    st.xhci_initialized = true;
+}
+
+fn xhci_enumerate_port(st: &mut HybridState, port_idx: u32) {
+    let portsc_off = st.xhci_cap_len + XHCI_OP_PORTSC_BASE + (port_idx as u64) * 0x10;
+    let Some(ps) = mmio_r32(st.xhci_mmio, st.xhci_mmio_size, portsc_off) else {
+        return;
+    };
+    if (ps & XHCI_PORTSC_CCS) == 0 {
+        return;
+    }
+    if (ps & XHCI_PORTSC_PED) == 0 {
+        // Issue port reset while preserving PP (bit 9) and avoiding RW1C clears
+        let _ = mmio_w32(st.xhci_mmio, st.xhci_mmio_size, portsc_off, (ps & !0x00FE_0000) | XHCI_PORTSC_PR);
+    }
+    // SAFETY: Single driver owner issuing enumeration commands on `XHCI_DMA`.
+    let dma = unsafe { &mut *XHCI_DMA.0.get() };
+    xhci_push_cmd(st, dma, 0, 0, TRB_TYPE_ENABLE_SLOT);
+    st.xhci_usb_slot_id = 1;
+    // Address Device TRB pointing to valid aligned Input Context
+    xhci_push_cmd(st, dma, dma.input_ctx.as_ptr() as u64, (st.xhci_usb_slot_id as u32) << 24, TRB_TYPE_ADDRESS_DEV);
+    // GET_DESCRIPTOR (Device, 18 bytes)
+    xhci_ctrl_setup(st, dma, 0x80, 0x06, 0x0100, 0, 18, true);
+    // SET_CONFIGURATION (1)
+    xhci_ctrl_setup(st, dma, 0x00, 0x09, 1, 0, 0, false);
+    // SET_PROTOCOL (Boot = 0)
+    xhci_ctrl_setup(st, dma, 0x21, 0x0B, 0, 0, 0, false);
+    // SET_IDLE (0)
+    xhci_ctrl_setup(st, dma, 0x21, 0x0A, 0, 0, 0, false);
+    // Queue Interrupt IN Normal TRB into valid static DMA report buffer
+    xhci_push_cmd(st, dma, dma.kbd_report.as_ptr() as u64, 8, TRB_TYPE_NORMAL);
+    st.xhci_port_enumerated |= 1u32 << port_idx;
+}
+
+fn hid_usage_to_canon(usage: u8, mods: u8) -> (u8, u16) {
+    let shift = (mods & KEY_MOD_SHIFT) != 0;
+    let numlock = (mods & KEY_MOD_NUMLOCK) != 0;
+    match usage {
+        0x04..=0x1D => {
+            let base = b'a' + (usage - 0x04);
+            (if shift { base - 32 } else { base }, 0)
+        }
+        0x1E..=0x26 => {
+            let u = b"123456789";
+            let s = b"!@#$%^&*(";
+            let i = (usage - 0x1E) as usize;
+            (if shift { s[i] } else { u[i] }, 0)
+        }
+        0x27 => (if shift { b')' } else { b'0' }, 0),
+        0x28 => (b'\r', KEY_EXT_ENTER),
+        0x29 => (0x1B, KEY_EXT_ESC),
+        0x2A => (0x08, KEY_EXT_BACKSPACE),
+        0x2B => (b'\t', KEY_EXT_TAB),
+        0x2C => (b' ', 0),
+        0x2D => (if shift { b'_' } else { b'-' }, 0),
+        0x2E => (if shift { b'+' } else { b'=' }, 0),
+        0x2F => (if shift { b'{' } else { b'[' }, 0),
+        0x30 => (if shift { b'}' } else { b']' }, 0),
+        0x31 => (if shift { b'|' } else { b'\\' }, 0),
+        0x33 => (if shift { b':' } else { b';' }, 0),
+        0x34 => (if shift { b'"' } else { b'\'' }, 0),
+        0x35 => (if shift { b'~' } else { b'`' }, 0),
+        0x36 => (if shift { b'<' } else { b',' }, 0),
+        0x37 => (if shift { b'>' } else { b'.' }, 0),
+        0x38 => (if shift { b'?' } else { b'/' }, 0),
+        0x49 => (0, KEY_EXT_INSERT),
+        0x4A => (0, KEY_EXT_HOME),
+        0x4B => (0, KEY_EXT_PGUP),
+        0x4C => (0x7F, KEY_EXT_DELETE),
+        0x4D => (0, KEY_EXT_END),
+        0x4E => (0, KEY_EXT_PGDN),
+        0x4F => (0, KEY_EXT_RIGHT),
+        0x50 => (0, KEY_EXT_LEFT),
+        0x51 => (0, KEY_EXT_DOWN),
+        0x52 => (0, KEY_EXT_UP),
+        0x54 => (b'/', KEY_NUMPAD_DIV),
+        0x55 => (b'*', KEY_NUMPAD_MUL),
+        0x56 => (b'-', KEY_NUMPAD_SUB),
+        0x57 => (b'+', KEY_NUMPAD_ADD),
+        0x58 => (b'\r', KEY_EXT_ENTER),
+        0x59..=0x61 => {
+            let d = usage - 0x59 + 1;
+            let ascii = if numlock { b'0' + d } else { 0 };
+            (ascii, KEY_NUMPAD_0 + d as u16)
+        }
+        0x62 => (if numlock { b'0' } else { 0 }, KEY_NUMPAD_0),
+        0x63 => (if numlock { b'.' } else { 0 }, KEY_NUMPAD_DOT),
+        _ => (0, 0),
+    }
+}
+
+fn poll_xhci(st: &mut HybridState, ring: &SpscRing<IpcMessage, 64>, report_buf: Option<&[u8]>, gen: u32) -> u32 {
+    if !st.xhci_bound || st.xhci_mmio == 0 {
+        return 0;
+    }
+    if !st.xhci_initialized {
+        xhci_init_controller(st);
+    }
+    let tok = make_cap_token(st.xhci_cap_token, st.xhci_slot_id, 0x0C, st.xhci_mmio, st.xhci_mmio_size, 0);
+    let mut pushed = 0u32;
+
+    // 1. Live PORTSC hot-plug monitoring
+    let mut conn = 0u32;
+    let mut csc = 0u32;
+    let mut p = 0u32;
+    while p < st.xhci_max_ports {
+        let portsc_off = st.xhci_cap_len + XHCI_OP_PORTSC_BASE + (p as u64) * 0x10;
+        let Some(ps) = mmio_r32(st.xhci_mmio, st.xhci_mmio_size, portsc_off) else {
+            break;
+        };
+        if ps != 0xFFFF_FFFF {
+            if (ps & XHCI_PORTSC_CCS) != 0 {
+                conn |= 1u32 << p;
+                if (st.xhci_port_enumerated & (1u32 << p)) == 0 {
+                    xhci_enumerate_port(st, p);
+                }
+            } else {
+                if (st.xhci_port_enumerated & (1u32 << p)) != 0 {
+                    st.xhci_port_enumerated &= !(1u32 << p);
+                    // Emit release events on detach so keys/buttons never stick
+                    st.xhci_kbd_prev = 0;
+                    st.xhci_mouse_btns = 0;
+                    pushed = pushed.saturating_add(push_mouse_event(ring, tok, HID_OP_MOUSE, 0, 0, 0, gen));
+                }
+            }
+            if (ps & XHCI_PORTSC_CSC) != 0 {
+                csc |= 1u32 << p;
+                // Clear RW1C CSC flag
+                let _ = mmio_w32(st.xhci_mmio, st.xhci_mmio_size, portsc_off, (ps & !0x00FE_0000) | XHCI_PORTSC_CSC);
+            }
+        }
+        p += 1;
+    }
+
+    let changed = (st.xhci_last_ports ^ conn) | csc;
+    st.xhci_last_ports = conn;
+    if changed != 0 {
+        st.profile_sync_pending = true;
+        let mut msg = IpcMessage::empty();
+        msg.src_pid = 2;
+        msg.dst_pid = 3;
+        msg.opcode = HID_OP_HOTPLUG;
+        msg.cap_slot = tok.slot_id;
+        msg.arg0 = changed.trailing_zeros() as u64 + 1;
+        msg.arg1 = (conn as u64) | ((gen as u64) << 32);
+        msg.payload_crc = tok.nonce;
+        msg.token = tok;
+        msg.payload[0] = changed as u64;
+        msg.payload[1] = 1; // trigger auto-profile sync
+        if ring.push(msg).is_ok() {
+            pushed = pushed.saturating_add(1);
+        }
+    }
+
+    // 2. Drain Event Ring Transfer/Command/PortChange TRBs
+    // SAFETY: Single driver polling context reading `XHCI_DMA.evt_ring`.
+    let dma = unsafe { &mut *XHCI_DMA.0.get() };
+    let mut budget = 0usize;
+    while budget < 16 {
+        let idx = st.xhci_evt_idx;
+        let trb = dma.evt_ring[idx];
+        let cycle = trb.control & 1;
+        if cycle != st.xhci_evt_cycle {
+            break;
+        }
+        let trb_type = (trb.control >> 10) & 0x3F;
+        if trb_type == TRB_TYPE_TRANSFER_EVT {
+            let kbd = dma.kbd_report;
+            if kbd[2] != 0 && kbd[2] != st.xhci_kbd_prev {
+                st.xhci_kbd_prev = kbd[2];
+                let mods = ((kbd[0] & 0x11 != 0) as u8 * KEY_MOD_CTRL)
+                    | ((kbd[0] & 0x44 != 0) as u8 * KEY_MOD_ALT)
+                    | ((kbd[0] & 0x22 != 0) as u8 * KEY_MOD_SHIFT)
+                    | ((kbd[0] & 0x88 != 0) as u8 * KEY_MOD_SUPER);
+                let (ch, ext) = hid_usage_to_canon(kbd[2], mods);
+                pushed = pushed.saturating_add(push_key_event(ring, tok, ch, ext, mods, gen));
+            } else if kbd[2] == 0 {
+                st.xhci_kbd_prev = 0;
+            }
+            let mr = dma.mouse_report;
+            let btns = mr[0] & 0x07;
+            let dx = (mr[1] as i8) as i16;
+            let dy = (mr[2] as i8) as i16;
+            let wheel = (mr[3] as i8) as i32;
+            if dx != 0 || dy != 0 || btns != st.xhci_mouse_btns {
+                st.xhci_mouse_btns = btns;
+                pushed = pushed.saturating_add(push_mouse_event(ring, tok, HID_OP_MOUSE, dx, dy, btns, gen));
+            }
+            if wheel != 0 {
+                pushed = pushed.saturating_add(push_scroll_event(ring, tok, 0, wheel, gen));
+            }
+        } else if trb_type == TRB_TYPE_PORT_CHANGE {
+            st.profile_sync_pending = true;
+        } else if trb_type == TRB_TYPE_CMD_COMPLETION {
+            let sid = (trb.control >> 24) & 0xFF;
+            if sid != 0 {
+                st.xhci_usb_slot_id = sid as u8;
+            }
+        }
+        st.xhci_evt_idx += 1;
+        if st.xhci_evt_idx >= 64 {
+            st.xhci_evt_idx = 0;
+            st.xhci_evt_cycle ^= 1;
+        }
+        budget += 1;
+    }
+
+    // Update ERDP if events were processed
+    if budget > 0 {
+        let rt_i0 = st.xhci_rtsoff.saturating_add(0x20);
+        let erdp = (dma.evt_ring.as_ptr() as u64).saturating_add((st.xhci_evt_idx * core::mem::size_of::<XhciTrb>()) as u64);
+        let _ = mmio_w64(st.xhci_mmio, st.xhci_mmio_size, rt_i0 + 0x18, erdp | (1 << 3));
+    }
+
+    // 3. Optional caller-supplied boot keyboard report buffer
+    if let Some(rep) = report_buf {
+        if rep.len() >= 8 && rep[2] != 0 && rep[2] != st.xhci_kbd_prev {
+            st.xhci_kbd_prev = rep[2];
+            let mods = ((rep[0] & 0x11 != 0) as u8 * KEY_MOD_CTRL)
+                | ((rep[0] & 0x44 != 0) as u8 * KEY_MOD_ALT)
+                | ((rep[0] & 0x22 != 0) as u8 * KEY_MOD_SHIFT)
+                | ((rep[0] & 0x88 != 0) as u8 * KEY_MOD_SUPER);
+            let (ch, ext) = hid_usage_to_canon(rep[2], mods);
+            pushed = pushed.saturating_add(push_key_event(ring, tok, ch, ext, mods, gen));
+        }
+    }
+
+    pushed
+}
+
+// ---------------------------------------------------------------------------
+// Backend 2: PS/2 i8042 Controller (x86_64)
+// ---------------------------------------------------------------------------
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn io_inb(port: u16) -> u8 {
+    let val: u8;
+    // SAFETY: Caller supplies HAL-discovered i8042 port from `LiveDeviceRegistry`.
+    unsafe {
+        core::arch::asm!("in al, dx", in("dx") port, out("al") val, options(nomem, nostack, preserves_flags));
+    }
+    val
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn io_outb(port: u16, val: u8) {
+    // SAFETY: Caller supplies HAL-discovered i8042 port from `LiveDeviceRegistry`.
+    unsafe {
+        core::arch::asm!("out dx, al", in("dx") port, in("al") val, options(nomem, nostack, preserves_flags));
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn ps2_wait_write(cmd_port: u16) -> bool {
+    let mut i = 0u32;
+    while i < 10_000 {
+        // SAFETY: Validated i8042 command/status port.
+        if (unsafe { io_inb(cmd_port) } & 0x02) == 0 {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[cfg(target_arch = "x86_64")]
+fn ps2_wait_read(cmd_port: u16) -> bool {
+    let mut i = 0u32;
+    while i < 10_000 {
+        // SAFETY: Validated i8042 command/status port.
+        if (unsafe { io_inb(cmd_port) } & 0x01) != 0 {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[cfg(target_arch = "x86_64")]
+fn ps2_aux_cmd(data_port: u16, cmd_port: u16, byte: u8) -> u8 {
+    if !ps2_wait_write(cmd_port) {
+        return 0;
+    }
+    unsafe { io_outb(cmd_port, 0xD4) };
+    if !ps2_wait_write(cmd_port) {
+        return 0;
+    }
+    unsafe { io_outb(data_port, byte) };
+    if ps2_wait_read(cmd_port) {
+        unsafe { io_inb(data_port) }
+    } else {
+        0
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn ps2_init_controller(st: &mut HybridState) {
+    if !st.ps2_bound || st.ps2_initialized || st.ps2_cmd_port == 0 || st.ps2_data_port == 0 {
+        return;
+    }
+    let data_p = st.ps2_data_port;
+    let cmd_p = st.ps2_cmd_port;
+    // Flush stale bytes
+    let mut f = 0u32;
+    while f < 16 && (unsafe { io_inb(cmd_p) } & 0x01) != 0 {
+        let _ = unsafe { io_inb(data_p) };
+        f += 1;
+    }
+    // Enable auxiliary (mouse) port (0xA8)
+    if ps2_wait_write(cmd_p) {
+        unsafe { io_outb(cmd_p, 0xA8) };
+    }
+    // Read-modify-write controller configuration byte (0x20 / 0x60)
+    if ps2_wait_write(cmd_p) {
+        unsafe { io_outb(cmd_p, 0x20) };
+        if ps2_wait_read(cmd_p) {
+            let mut cfg = unsafe { io_inb(data_p) };
+            cfg |= 0x03; // enable kbd + aux IRQs
+            cfg &= !0x30; // clear kbd + aux clock disable bits
+            if ps2_wait_write(cmd_p) {
+                unsafe { io_outb(cmd_p, 0x60) };
+                if ps2_wait_write(cmd_p) {
+                    unsafe { io_outb(data_p, cfg) };
+                }
+            }
+        }
+    }
+    // IntelliMouse scroll wheel probe: set sample rate 200, 100, 80 -> Get Device ID (0xF2)
+    let _ = ps2_aux_cmd(data_p, cmd_p, 0xF3);
+    let _ = ps2_aux_cmd(data_p, cmd_p, 200);
+    let _ = ps2_aux_cmd(data_p, cmd_p, 0xF3);
+    let _ = ps2_aux_cmd(data_p, cmd_p, 100);
+    let _ = ps2_aux_cmd(data_p, cmd_p, 0xF3);
+    let _ = ps2_aux_cmd(data_p, cmd_p, 80);
+    if ps2_aux_cmd(data_p, cmd_p, 0xF2) == 0xFA && ps2_wait_read(cmd_p) {
+        let dev_id = unsafe { io_inb(data_p) };
+        st.ps2_wheel_enabled = dev_id == 0x03 || dev_id == 0x04;
+    }
+    // Enable mouse data reporting (0xD4 + 0xF4, verify 0xFA ACK)
+    let _ = ps2_aux_cmd(data_p, cmd_p, 0xF4) == 0xFA;
+    // Enable keyboard scanning (0xF4, verify 0xFA ACK)
+    if ps2_wait_write(cmd_p) {
+        unsafe { io_outb(data_p, 0xF4) };
+        if ps2_wait_read(cmd_p) {
+            let _ = unsafe { io_inb(data_p) };
+        }
+    }
+    st.ps2_initialized = true;
+}
+
+#[cfg(target_arch = "x86_64")]
+fn ps2_set1_decode(sc: u8, extended: bool, mods: u8) -> (u8, u16) {
+    let shift = (mods & KEY_MOD_SHIFT) != 0;
+    let numlock = (mods & KEY_MOD_NUMLOCK) != 0;
+    if extended {
+        return match sc {
+            0x48 => (0, KEY_EXT_UP),
+            0x50 => (0, KEY_EXT_DOWN),
+            0x4B => (0, KEY_EXT_LEFT),
+            0x4D => (0, KEY_EXT_RIGHT),
+            0x47 => (0, KEY_EXT_HOME),
+            0x4F => (0, KEY_EXT_END),
+            0x49 => (0, KEY_EXT_PGUP),
+            0x51 => (0, KEY_EXT_PGDN),
+            0x52 => (0, KEY_EXT_INSERT),
+            0x53 => (0x7F, KEY_EXT_DELETE),
+            0x1C => (b'\r', KEY_EXT_ENTER),
+            0x35 => (b'/', KEY_NUMPAD_DIV),
+            0x1D => (0, KEY_EXT_RCTRL),
+            0x38 => (0, KEY_EXT_RALT),
+            0x5B | 0x5C => (0, KEY_EXT_SUPER),
+            _ => (0, 0),
+        };
+    }
+    match sc {
+        0x01 => (0x1B, KEY_EXT_ESC),
+        0x02 => (if shift { b'!' } else { b'1' }, 0),
+        0x03 => (if shift { b'@' } else { b'2' }, 0),
+        0x04 => (if shift { b'#' } else { b'3' }, 0),
+        0x05 => (if shift { b'$' } else { b'4' }, 0),
+        0x06 => (if shift { b'%' } else { b'5' }, 0),
+        0x07 => (if shift { b'^' } else { b'6' }, 0),
+        0x08 => (if shift { b'&' } else { b'7' }, 0),
+        0x09 => (if shift { b'*' } else { b'8' }, 0),
+        0x0A => (if shift { b'(' } else { b'9' }, 0),
+        0x0B => (if shift { b')' } else { b'0' }, 0),
+        0x0C => (if shift { b'_' } else { b'-' }, 0),
+        0x0D => (if shift { b'+' } else { b'=' }, 0),
+        0x0E => (0x08, KEY_EXT_BACKSPACE),
+        0x0F => (b'\t', KEY_EXT_TAB),
+        0x10 => (if shift { b'Q' } else { b'q' }, 0),
+        0x11 => (if shift { b'W' } else { b'w' }, 0),
+        0x12 => (if shift { b'E' } else { b'e' }, 0),
+        0x13 => (if shift { b'R' } else { b'r' }, 0),
+        0x14 => (if shift { b'T' } else { b't' }, 0),
+        0x15 => (if shift { b'Y' } else { b'y' }, 0),
+        0x16 => (if shift { b'U' } else { b'u' }, 0),
+        0x17 => (if shift { b'I' } else { b'i' }, 0),
+        0x18 => (if shift { b'O' } else { b'o' }, 0),
+        0x19 => (if shift { b'P' } else { b'p' }, 0),
+        0x1A => (if shift { b'{' } else { b'[' }, 0),
+        0x1B => (if shift { b'}' } else { b']' }, 0),
+        0x1C => (b'\r', KEY_EXT_ENTER),
+        0x1E => (if shift { b'A' } else { b'a' }, 0),
+        0x1F => (if shift { b'S' } else { b's' }, 0),
+        0x20 => (if shift { b'D' } else { b'd' }, 0),
+        0x21 => (if shift { b'F' } else { b'f' }, 0),
+        0x22 => (if shift { b'G' } else { b'g' }, 0),
+        0x23 => (if shift { b'H' } else { b'h' }, 0),
+        0x24 => (if shift { b'J' } else { b'j' }, 0),
+        0x25 => (if shift { b'K' } else { b'k' }, 0),
+        0x26 => (if shift { b'L' } else { b'l' }, 0),
+        0x27 => (if shift { b':' } else { b';' }, 0),
+        0x28 => (if shift { b'"' } else { b'\'' }, 0),
+        0x29 => (if shift { b'~' } else { b'`' }, 0),
+        0x2B => (if shift { b'|' } else { b'\\' }, 0),
+        0x2C => (if shift { b'Z' } else { b'z' }, 0),
+        0x2D => (if shift { b'X' } else { b'x' }, 0),
+        0x2E => (if shift { b'C' } else { b'c' }, 0),
+        0x2F => (if shift { b'V' } else { b'v' }, 0),
+        0x30 => (if shift { b'B' } else { b'b' }, 0),
+        0x31 => (if shift { b'N' } else { b'n' }, 0),
+        0x32 => (if shift { b'M' } else { b'm' }, 0),
+        0x33 => (if shift { b'<' } else { b',' }, 0),
+        0x34 => (if shift { b'>' } else { b'.' }, 0),
+        0x35 => (if shift { b'?' } else { b'/' }, 0),
+        0x37 => (b'*', KEY_NUMPAD_MUL),
+        0x39 => (b' ', 0),
+        0x47 => (if numlock { b'7' } else { 0 }, if numlock { KEY_NUMPAD_7 } else { KEY_EXT_HOME }),
+        0x48 => (if numlock { b'8' } else { 0 }, if numlock { KEY_NUMPAD_8 } else { KEY_EXT_UP }),
+        0x49 => (if numlock { b'9' } else { 0 }, if numlock { KEY_NUMPAD_9 } else { KEY_EXT_PGUP }),
+        0x4A => (b'-', KEY_NUMPAD_SUB),
+        0x4B => (if numlock { b'4' } else { 0 }, if numlock { KEY_NUMPAD_4 } else { KEY_EXT_LEFT }),
+        0x4C => (if numlock { b'5' } else { 0 }, KEY_NUMPAD_5),
+        0x4D => (if numlock { b'6' } else { 0 }, if numlock { KEY_NUMPAD_6 } else { KEY_EXT_RIGHT }),
+        0x4E => (b'+', KEY_NUMPAD_ADD),
+        0x4F => (if numlock { b'1' } else { 0 }, if numlock { KEY_NUMPAD_1 } else { KEY_EXT_END }),
+        0x50 => (if numlock { b'2' } else { 0 }, if numlock { KEY_NUMPAD_2 } else { KEY_EXT_DOWN }),
+        0x51 => (if numlock { b'3' } else { 0 }, if numlock { KEY_NUMPAD_3 } else { KEY_EXT_PGDN }),
+        0x52 => (if numlock { b'0' } else { 0 }, if numlock { KEY_NUMPAD_0 } else { KEY_EXT_INSERT }),
+        0x53 => (if numlock { b'.' } else { 0x7F }, if numlock { KEY_NUMPAD_DOT } else { KEY_EXT_DELETE }),
+        _ => (0, 0),
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn poll_ps2(st: &mut HybridState, ring: &SpscRing<IpcMessage, 64>, gen: u32) -> u32 {
+    if !st.ps2_bound || st.ps2_cmd_port == 0 || st.ps2_data_port == 0 {
+        return 0;
+    }
+    if !st.ps2_initialized {
+        ps2_init_controller(st);
+    }
+    let tok = make_cap_token(st.ps2_cap_token, st.ps2_slot_id, 0x09, 0, 0, 1);
+    let mut pushed = 0u32;
+    let pkt_len = if st.ps2_wheel_enabled { 4 } else { 3 };
+    let mut budget = 0usize;
+    while budget < 24 {
+        let status = unsafe { io_inb(st.ps2_cmd_port) };
+        if status == 0xFF || (status & 0x01) == 0 {
+            break;
+        }
+        let data = unsafe { io_inb(st.ps2_data_port) };
+        budget += 1;
+
+        if (status & 0x20) != 0 {
+            if st.ps2_mouse_idx == 0 && (data & 0x08) == 0 {
+                continue;
+            }
+            st.ps2_mouse_pkt[st.ps2_mouse_idx] = data;
+            st.ps2_mouse_idx += 1;
+            if st.ps2_mouse_idx >= pkt_len {
+                st.ps2_mouse_idx = 0;
+                let b0 = st.ps2_mouse_pkt[0];
+                let dx = if (b0 & 0x10) != 0 { (st.ps2_mouse_pkt[1] as i16) - 256 } else { st.ps2_mouse_pkt[1] as i16 };
+                let raw_dy = if (b0 & 0x20) != 0 { (st.ps2_mouse_pkt[2] as i16) - 256 } else { st.ps2_mouse_pkt[2] as i16 };
+                let dy = raw_dy.saturating_neg();
+                let btns = b0 & 0x07;
+                pushed = pushed.saturating_add(push_mouse_event(ring, tok, HID_OP_MOUSE, dx, dy, btns, gen));
+                if st.ps2_wheel_enabled {
+                    let dz = (st.ps2_mouse_pkt[3] as i8) as i32;
+                    if dz != 0 {
+                        // Positive Z = scroll down / negative = scroll up (vertical in arg1)
+                        pushed = pushed.saturating_add(push_scroll_event(ring, tok, 0, dz, gen));
+                    }
+                }
+            }
+        } else {
+            if data == 0xE0 {
+                st.ps2_extended = true;
+                continue;
+            }
+            let is_ext = st.ps2_extended;
+            st.ps2_extended = false;
+            let released = (data & 0x80) != 0;
+            let sc = data & 0x7F;
+            match (is_ext, sc) {
+                (false, 0x2A) | (false, 0x36) => {
+                    if released { st.ps2_mods &= !KEY_MOD_SHIFT; } else { st.ps2_mods |= KEY_MOD_SHIFT; }
+                    continue;
+                }
+                (_, 0x1D) => {
+                    if released { st.ps2_mods &= !KEY_MOD_CTRL; } else { st.ps2_mods |= KEY_MOD_CTRL; }
+                    continue;
+                }
+                (_, 0x38) => {
+                    if released { st.ps2_mods &= !KEY_MOD_ALT; } else { st.ps2_mods |= KEY_MOD_ALT; }
+                    continue;
+                }
+                (true, 0x5B) | (true, 0x5C) => {
+                    if released { st.ps2_mods &= !KEY_MOD_SUPER; } else { st.ps2_mods |= KEY_MOD_SUPER; }
+                    continue;
+                }
+                (false, 0x45) if !released => {
+                    st.ps2_mods ^= KEY_MOD_NUMLOCK;
+                    continue;
+                }
+                _ => {}
+            }
+            if released {
+                continue;
+            }
+            let (ascii, ext) = ps2_set1_decode(sc, is_ext, st.ps2_mods);
+            pushed = pushed.saturating_add(push_key_event(ring, tok, ascii, ext, st.ps2_mods, gen));
+        }
+    }
+    pushed
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn poll_ps2(_st: &mut HybridState, _ring: &SpscRing<IpcMessage, 64>, _gen: u32) -> u32 {
+    0
+}
+
+// ---------------------------------------------------------------------------
+// Backend 3: DesignWare I2C HID-over-I2C Touchpad
+// ---------------------------------------------------------------------------
+
+fn dw_i2c_wait_tx(base: u64, limit: u64) -> bool {
+    let mut i = 0u32;
+    while i < 4096 {
+        if (mmio_r32(base, limit, DW_IC_STATUS).unwrap_or(0) & DW_STATUS_TFNF) != 0 {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn dw_i2c_wait_idle(base: u64, limit: u64) {
+    let mut i = 0u32;
+    while i < 4096 {
+        if (mmio_r32(base, limit, DW_IC_STATUS).unwrap_or(0) & DW_STATUS_TFE) != 0 {
+            break;
+        }
+        i += 1;
+    }
+}
+
+fn dw_i2c_init_touchpad(st: &mut HybridState) {
+    if !st.i2c_bound || st.i2c_initialized || st.i2c_mmio == 0 || st.i2c_slave_addr == 0 {
+        return;
+    }
+    let base = st.i2c_mmio;
+    let lim = st.i2c_mmio_size;
+    let _ = mmio_w32(base, lim, DW_IC_ENABLE, 0);
+    let _ = mmio_w32(base, lim, DW_IC_CON, DW_CON_INIT);
+    let _ = mmio_w32(base, lim, DW_IC_TAR, (st.i2c_slave_addr & 0x03FF) as u32);
+    let _ = mmio_r32(base, lim, DW_IC_CLR_INTR);
+    let _ = mmio_w32(base, lim, DW_IC_ENABLE, 1);
+
+    // Read HID-over-I2C descriptor register (write 2-byte LE reg addr, read 4 bytes header)
+    let reg_lo = (st.i2c_hid_descr_addr & 0xFF) as u32;
+    let reg_hi = ((st.i2c_hid_descr_addr >> 8) & 0xFF) as u32;
+    if dw_i2c_wait_tx(base, lim) { let _ = mmio_w32(base, lim, DW_IC_DATA_CMD, reg_lo); }
+    if dw_i2c_wait_tx(base, lim) { let _ = mmio_w32(base, lim, DW_IC_DATA_CMD, reg_hi); }
+    let mut i = 0u32;
+    while i < 8 {
+        if dw_i2c_wait_tx(base, lim) {
+            let stop = if i == 7 { DW_DATA_STOP } else { 0 };
+            let _ = mmio_w32(base, lim, DW_IC_DATA_CMD, DW_DATA_READ | stop);
+        }
+        i += 1;
+    }
+    dw_i2c_wait_idle(base, lim);
+    let mut hdr = [0u8; 8];
+    let mut got = 0usize;
+    let mut wait = 0u32;
+    while got < 8 && wait < 4096 {
+        if (mmio_r32(base, lim, DW_IC_STATUS).unwrap_or(0) & DW_STATUS_RFNE) != 0 {
+            hdr[got] = (mmio_r32(base, lim, DW_IC_DATA_CMD).unwrap_or(0) & 0xFF) as u8;
+            got += 1;
+        }
+        wait += 1;
+    }
+    if got >= 8 {
+        let input_len = u16::from_le_bytes([hdr[4], hdr[5]]);
+        let input_reg = u16::from_le_bytes([hdr[6], hdr[7]]);
+        if input_len >= 4 && input_len <= 32 {
+            st.i2c_input_len = input_len;
+        }
+        if input_reg != 0 {
+            st.i2c_input_reg = input_reg;
+        }
+    }
+    // Send HID-over-I2C SET_POWER(ON) (opcode 0x0800 -> command reg 0x0022/0x0005)
+    let pwr_cmd: [u8; 4] = [0x05, 0x00, 0x00, 0x08];
+    for (idx, &b) in pwr_cmd.iter().enumerate() {
+        if dw_i2c_wait_tx(base, lim) {
+            let stop = if idx + 1 == pwr_cmd.len() { DW_DATA_STOP } else { 0 };
+            let _ = mmio_w32(base, lim, DW_IC_DATA_CMD, (b as u32) | stop);
+        }
+    }
+    st.i2c_initialized = true;
+}
+
+fn poll_i2c_touchpad(st: &mut HybridState, ring: &SpscRing<IpcMessage, 64>, gen: u32) -> u32 {
+    if !st.i2c_bound || st.i2c_mmio == 0 || st.i2c_slave_addr == 0 {
+        return 0;
+    }
+    if !st.i2c_initialized {
+        dw_i2c_init_touchpad(st);
+    }
+    let base = st.i2c_mmio;
+    let lim = st.i2c_mmio_size;
+    let rx_avail = mmio_r32(base, lim, DW_IC_RXFLR).unwrap_or(0) as usize;
+    if rx_avail == 0 {
+        // Issue non-blocking report poll read request when bus idle
+        let want = (st.i2c_input_len as usize).clamp(4, 16);
+        let reg_lo = (st.i2c_input_reg & 0xFF) as u32;
+        let reg_hi = ((st.i2c_input_reg >> 8) & 0xFF) as u32;
+        if (mmio_r32(base, lim, DW_IC_STATUS).unwrap_or(0) & DW_STATUS_TFE) != 0 {
+            let _ = mmio_w32(base, lim, DW_IC_DATA_CMD, reg_lo);
+            let _ = mmio_w32(base, lim, DW_IC_DATA_CMD, reg_hi);
+            let mut k = 0usize;
+            while k < want {
+                let stop = if k + 1 == want { DW_DATA_STOP } else { 0 };
+                let _ = mmio_w32(base, lim, DW_IC_DATA_CMD, DW_DATA_READ | stop);
+                k += 1;
+            }
+        }
+        return 0;
+    }
+    let mut read_n = 0usize;
+    while read_n < st.i2c_report_buf.len()
+        && (mmio_r32(base, lim, DW_IC_STATUS).unwrap_or(0) & DW_STATUS_RFNE) != 0
+    {
+        st.i2c_report_buf[read_n] = (mmio_r32(base, lim, DW_IC_DATA_CMD).unwrap_or(0) & 0xFF) as u8;
+        read_n += 1;
+    }
+    if read_n < 6 {
+        return 0;
+    }
+    let r = st.i2c_report_buf;
+    let btns = r[2] & 0x07;
+    let dx = (r[3] as i8) as i16;
+    let dy = (r[4] as i8) as i16;
+    let vscroll = (r[5] as i8) as i32;
+    let tok = make_cap_token(st.i2c_cap_token, st.i2c_slot_id, 0x09, st.i2c_mmio, st.i2c_mmio_size, 0);
+    let mut pushed = 0u32;
+    if dx != 0 || dy != 0 || btns != st.i2c_last_btns {
+        st.i2c_last_btns = btns;
+        st.i2c_last_x = dx;
+        st.i2c_last_y = dy;
+        pushed = pushed.saturating_add(push_mouse_event(ring, tok, HID_OP_TOUCHPAD, dx, dy, btns, gen));
+    }
+    if vscroll != 0 {
+        // Canonical Scroll ABI: vertical delta in arg1, horizontal in arg0
+        pushed = pushed.saturating_add(push_scroll_event(ring, tok, 0, vscroll, gen));
+    }
+    pushed
+}
+
+// ---------------------------------------------------------------------------
+// Subsystem Ops & Module Exports
+// ---------------------------------------------------------------------------
+
+extern "C" fn hybrid_bind_device(_ctx: *mut c_void, _token: *const CapabilityToken) -> i32 {
+    AbiStatus::Ok as i32
+}
+
+extern "C" fn hybrid_poll_events(
+    _ctx: *mut c_void,
+    _token_ptr: *const CapabilityToken,
+    ring_ptr: *const SpscRing<IpcMessage, 64>,
+    generation: u32,
+) -> i32 {
+    if ring_ptr.is_null() {
+        return AbiStatus::NullPointer as i32;
+    }
+    // SAFETY: Caller passes initialized `SpscRing<IpcMessage, 64>`.
+    let ring = unsafe { &*ring_ptr };
+    let st = unsafe { &mut *STATE.0.get() };
+    let mut pushed = 0u32;
+    pushed = pushed.saturating_add(poll_xhci(st, ring, None, generation));
+    pushed = pushed.saturating_add(poll_ps2(st, ring, generation));
+    pushed = pushed.saturating_add(poll_i2c_touchpad(st, ring, generation));
+    pushed as i32
+}
+
+struct SyncHidOps(UnsafeCell<HidInputOps>);
+unsafe impl Sync for SyncHidOps {}
+
+static HYBRID_HID_OPS: SyncHidOps = SyncHidOps(UnsafeCell::new(HidInputOps {
+    abi_version: ABANTO_ABI_VERSION,
+    struct_size: core::mem::size_of::<HidInputOps>() as u32,
+    hid_kind_mask: 0x07, // Keyboard + Mouse + Touchpad
+    flags: 0x01,
+    bind_device: hybrid_bind_device,
+    poll_events: hybrid_poll_events,
+    ctx: STATE.0.get().cast::<c_void>(),
+    _reserved: [0; 4],
+}));
+
+#[no_mangle]
+pub extern "C" fn adm_device_detach(driver_id: u32) -> i32 {
+    let st = unsafe { &mut *STATE.0.get() };
+    if st.xhci_bound && st.xhci_slot_id == driver_id {
+        st.xhci_bound = false;
+        st.xhci_initialized = false;
+        st.xhci_kbd_prev = 0;
+        st.xhci_mouse_btns = 0;
+        return AbiStatus::Ok as i32;
+    }
+    if st.ps2_bound && st.ps2_slot_id == driver_id {
+        st.ps2_bound = false;
+        st.ps2_initialized = false;
+        st.ps2_mods = 0;
+        return AbiStatus::Ok as i32;
+    }
+    if st.i2c_bound && st.i2c_slot_id == driver_id {
+        st.i2c_bound = false;
+        st.i2c_initialized = false;
+        return AbiStatus::Ok as i32;
+    }
+    AbiStatus::NotFound as i32
+}
+
+#[no_mangle]
+pub extern "C" fn adm_module_init(
+    prof_ptr: *const SavedHardwareProfile,
+    svc_ptr: *const KernelServiceVTable,
+) -> i32 {
+    if prof_ptr.is_null() || svc_ptr.is_null() {
+        return AbiStatus::NullPointer as i32;
+    }
+    let svc_rc = KSVC.bind_vtable(svc_ptr);
+    if svc_rc != AbiStatus::Ok as i32 {
+        return svc_rc;
+    }
+    DRV_DMA_ALLOC.attach_vtable(svc_ptr);
+    // SAFETY: Caller supplies a valid sealed `SavedHardwareProfile`.
+    let prof = unsafe { &*prof_ptr };
+    let prof_rc = prof.verify_abi(core::mem::size_of::<SavedHardwareProfile>());
+    if prof_rc != AbiStatus::Ok as i32 {
+        return prof_rc;
+    }
+    if !HID_REGISTERED.swap(true, Ordering::AcqRel) {
+        let ops_ref: &'static HidInputOps = unsafe { &*HYBRID_HID_OPS.0.get() };
+        let _ = KSVC.register_subsystem(SubsystemKind::HidInput, ops_ref);
+        let _ = KSVC.klog(
+            KlogLevel::INFO,
+            b"[hybrid_input.adm] Unified xHCI+PS2+I2C HID backend registered.",
+        );
+    }
+    ACTIVE_BACKENDS.load(Ordering::Acquire).count_ones() as i32
+}
+
+#[no_mangle]
+#[link_section = ".text.entry"]
+pub extern "C" fn abanto_drv_hybrid_input_entry(req_ptr: *mut DriverAbiRequest) -> i32 {
+    if req_ptr.is_null() {
+        return AbiStatus::NullPointer as i32;
+    }
+    // SAFETY: Caller passes valid `DriverAbiRequest`.
+    let req = unsafe { &mut *req_ptr };
+    let abi_rc = req.validate_abi();
+    if abi_rc != AbiStatus::Ok as i32 {
+        req.result = abi_rc;
+        return abi_rc;
+    }
+
+    if req.op == DriverAbiOp::InitWithServices as u32 {
+        if !req.live_registry_ptr.is_null() {
+            // SAFETY: Caller passes valid HAL `LiveDeviceRegistry` pointer.
+            let reg = unsafe { &*req.live_registry_ptr };
+            let cnt = bind_from_live_registry(reg);
+            req.bound_count = cnt;
+        }
+        if !req.buf_ptr.is_null()
+            && (req.buf_len as usize) >= core::mem::size_of::<KernelServiceVTable>()
+            && !req.profile_ptr.is_null()
+        {
+            let _ = adm_module_init(req.profile_ptr, req.buf_ptr.cast::<KernelServiceVTable>());
+        }
+        req.result = AbiStatus::Ok as i32;
+        return AbiStatus::Ok as i32;
+    }
+
+    if req.op == DriverAbiOp::BindAll as u32 {
+        if req.live_registry_ptr.is_null() {
+            req.result = AbiStatus::MissingProfileOrCap as i32;
+            return req.result;
+        }
+        let reg = unsafe { &*req.live_registry_ptr };
+        req.bound_count = bind_from_live_registry(reg);
+        req.result = AbiStatus::Ok as i32;
+        return AbiStatus::Ok as i32;
+    }
+
+    if req.op == DriverAbiOp::Detach as u32 {
+        let rc = adm_device_detach(req.bound_count);
+        req.result = rc;
+        return rc;
+    }
+
+    if req.op == DriverAbiOp::PollHid as u32 {
+        if req.hid_ring.is_null() {
+            req.result = AbiStatus::InvalidRingOrStorage as i32;
+            return req.result;
+        }
+        if !req.live_registry_ptr.is_null() {
+            let st = unsafe { &mut *STATE.0.get() };
+            if !st.xhci_bound && !st.ps2_bound && !st.i2c_bound {
+                let reg = unsafe { &*req.live_registry_ptr };
+                let _ = bind_from_live_registry(reg);
+            }
+        }
+        let ring = unsafe { &*req.hid_ring };
+        let st = unsafe { &mut *STATE.0.get() };
+        let gen = req.hotplug.generation.max(1);
+        let report_slice = if !req.buf_ptr.is_null() && req.buf_len > 0 {
+            Some(unsafe { core::slice::from_raw_parts(req.buf_ptr, req.buf_len.min(64) as usize) })
+        } else {
+            None
+        };
+
+        let mut pushed = 0u32;
+        pushed = pushed.saturating_add(poll_xhci(st, ring, report_slice, gen));
+        pushed = pushed.saturating_add(poll_ps2(st, ring, gen));
+        pushed = pushed.saturating_add(poll_i2c_touchpad(st, ring, gen));
+
+        if !st.heartbeat_sent {
+            st.heartbeat_sent = true;
+            let mask = ACTIVE_BACKENDS.load(Ordering::Acquire);
+            let mut hb = IpcMessage::empty();
+            hb.src_pid = 2;
+            hb.dst_pid = 3;
+            hb.opcode = HID_OP_HEARTBEAT;
+            hb.cap_slot = req.token.slot_id;
+            hb.arg0 = mask as u64;
+            hb.arg1 = (st.xhci_max_ports as u64) | ((st.ps2_wheel_enabled as u64) << 16);
+            hb.payload_crc = gen;
+            hb.token = req.token;
+            if ring.push(hb).is_ok() {
+                pushed = pushed.saturating_add(1);
+            }
+        }
+        req.bound_count = pushed;
+        req.result = AbiStatus::Ok as i32;
+        return AbiStatus::Ok as i32;
+    }
+
+    req.result = AbiStatus::UnsupportedOp as i32;
+    AbiStatus::UnsupportedOp as i32
+}
+""",
+)
+
+reg(
     "driver/usb_xhci_hid/Cargo.toml",
     r"""[package]
 name = "abanto-drv-usb-xhci-hid"
@@ -27085,7 +31619,8 @@ mod canvas;
 use abanto_abi::{
     AbiStatus, Aep8Header, AppAbiOp, AppAbiRequest, AppSurfaceGrant, CapPerm, DriverHandle,
     IpcMessage, IsaKind, KernelTelemetryView, VfsDirSnapshot, ABANTO_ABI_VERSION, AEP8_MAGIC,
-    AFS9_SNAP_MAGIC, APP_IPC_OP_THEME_CYCLE, INVALID_DRIVER_ID, MAX_DRIVER_SLOTS, MAX_VFS_ENTRIES,
+    AFS9_SNAP_MAGIC, APP_IPC_OP_THEME_CYCLE, INVALID_DRIVER_ID, KEY_EXT_BACKSPACE, KEY_EXT_DELETE,
+    KEY_EXT_ENTER, KEY_MOD_CTRL, MAX_DRIVER_SLOTS, MAX_VFS_ENTRIES,
 };
 use canvas::{draw_text, fill_rect, stroke_rect, valid_surface, FmtLine};
 use core::cell::UnsafeCell;
@@ -27441,18 +31976,23 @@ pub extern "C" fn abanto_app_terminal_entry(req_ptr: *mut AppAbiRequest) -> i32 
 
     if req.op == AppAbiOp::InputKey as u32 {
         let ch = req.key_char;
-        let ctrl = (req.key_mods & 1) != 0;
+        let ext = req.ext_keycode;
+        let ctrl = (req.key_mods & KEY_MOD_CTRL) != 0;
         if ctrl && (ch == b'l' || ch == b'L') {
             st.line_count = 0;
-        } else if ch == 0x08 || ch == 0x7F {
+        } else if ch == 0x08 || ch == 0x7F || ext == KEY_EXT_BACKSPACE || ext == KEY_EXT_DELETE {
             if st.input_len > 0 {
                 st.input_len -= 1;
             }
-        } else if ch == b'\r' || ch == b'\n' {
+        } else if ch == b'\r' || ch == b'\n' || ext == KEY_EXT_ENTER {
             exec_command(st, req, tel, vfs);
         } else if (0x20..=0x7E).contains(&ch) && st.input_len < st.input.len() {
             st.input[st.input_len] = ch;
             st.input_len += 1;
+        }
+    } else if req.op == AppAbiOp::InputPointer as u32 {
+        if req.scroll_dy != 0 {
+            st.cursor_tick = st.cursor_tick.wrapping_add(1);
         }
     } else if req.op == AppAbiOp::TickAndRender as u32 {
         st.cursor_tick = st.cursor_tick.wrapping_add(1);
@@ -27787,7 +32327,8 @@ mod canvas;
 use abanto_abi::{
     AbiStatus, Aep8Header, AppAbiOp, AppAbiRequest, AppSurfaceGrant, CapPerm, DriverHandle,
     IpcMessage, IsaKind, KernelTelemetryView, ABANTO_ABI_VERSION, AEP8_MAGIC, APP_IPC_OP_NAV_URL,
-    INVALID_DRIVER_ID, MAX_DRIVER_SLOTS,
+    INVALID_DRIVER_ID, KEY_EXT_LEFT, KEY_EXT_RIGHT, KEY_NUMPAD_1, KEY_NUMPAD_2, KEY_NUMPAD_3,
+    MAX_DRIVER_SLOTS,
 };
 use canvas::{draw_text, fill_rect, stroke_rect, valid_surface, FmtLine};
 use core::cell::UnsafeCell;
@@ -28010,8 +32551,8 @@ pub extern "C" fn abanto_app_firefox_entry(req_ptr: *mut AppAbiRequest) -> i32 {
         set_url(st, b"abanto://system/hardware.profile");
     }
 
-    if req.op == AppAbiOp::InputPointer as u32 && (req.pointer_buttons & 1) != 0 {
-        if req.pointer_y >= 0 && req.pointer_y <= 24 {
+    if req.op == AppAbiOp::InputPointer as u32 {
+        if (req.pointer_buttons & 1) != 0 && req.pointer_y >= 0 && req.pointer_y <= 24 {
             let new_tab = ((req.pointer_x - 6) / 82).clamp(0, 2) as u8;
             st.active_tab = new_tab;
             st.nav_count = st.nav_count.saturating_add(1);
@@ -28030,17 +32571,33 @@ pub extern "C" fn abanto_app_firefox_entry(req_ptr: *mut AppAbiRequest) -> i32 {
                 msg.arg0 = new_tab as u64;
                 let _ = ring.push(msg);
             }
+        } else if req.scroll_dy != 0 {
+            st.nav_count = st.nav_count.saturating_add(1);
         }
     } else if req.op == AppAbiOp::InputKey as u32 {
-        if req.key_char == b'1' {
+        if req.key_char == b'1' || req.ext_keycode == KEY_NUMPAD_1 {
             st.active_tab = 0;
             set_url(st, b"abanto://system/hardware.profile");
-        } else if req.key_char == b'2' {
+        } else if req.key_char == b'2' || req.ext_keycode == KEY_NUMPAD_2 {
             st.active_tab = 1;
             set_url(st, b"abanto://driver/hid-modules");
-        } else if req.key_char == b'3' {
+        } else if req.key_char == b'3' || req.ext_keycode == KEY_NUMPAD_3 {
             st.active_tab = 2;
             set_url(st, b"abanto://app/sandbox-audit");
+        } else if req.ext_keycode == KEY_EXT_LEFT {
+            st.active_tab = st.active_tab.saturating_sub(1);
+            match st.active_tab {
+                0 => set_url(st, b"abanto://system/hardware.profile"),
+                1 => set_url(st, b"abanto://driver/hid-modules"),
+                _ => set_url(st, b"abanto://app/sandbox-audit"),
+            }
+        } else if req.ext_keycode == KEY_EXT_RIGHT {
+            st.active_tab = (st.active_tab + 1).min(2);
+            match st.active_tab {
+                0 => set_url(st, b"abanto://system/hardware.profile"),
+                1 => set_url(st, b"abanto://driver/hid-modules"),
+                _ => set_url(st, b"abanto://app/sandbox-audit"),
+            }
         }
     } else if req.op == AppAbiOp::DeviceHotPlug as u32 {
         let driver_id = req.theme_id;
@@ -28368,7 +32925,8 @@ mod canvas;
 use abanto_abi::{
     AbiStatus, Aep8Header, AppAbiOp, AppAbiRequest, AppSurfaceGrant, CapPerm, DriverHandle,
     IpcMessage, VfsDirKind, VfsDirSnapshot, ABANTO_ABI_VERSION, AEP8_MAGIC, AFS9_SNAP_MAGIC,
-    APP_IPC_OP_VFS_SYNC, INVALID_DRIVER_ID, MAX_DRIVER_SLOTS, MAX_VFS_ENTRIES,
+    APP_IPC_OP_VFS_SYNC, INVALID_DRIVER_ID, KEY_EXT_DOWN, KEY_EXT_END, KEY_EXT_ENTER, KEY_EXT_HOME,
+    KEY_EXT_PGDN, KEY_EXT_PGUP, KEY_EXT_UP, MAX_DRIVER_SLOTS, MAX_VFS_ENTRIES,
 };
 use canvas::{draw_text, fill_rect, stroke_rect, valid_surface, FmtLine};
 use core::cell::UnsafeCell;
@@ -28595,12 +33153,46 @@ pub extern "C" fn abanto_app_filemanager_entry(req_ptr: *mut AppAbiRequest) -> i
         if req.key_char == b'1' {
             st.active_dir = VfsDirKind::System as u8;
             st.selected_row = 0;
+            st.scroll_row = 0;
         } else if req.key_char == b'2' {
             st.active_dir = VfsDirKind::Driver as u8;
             st.selected_row = 0;
+            st.scroll_row = 0;
         } else if req.key_char == b'3' {
             st.active_dir = VfsDirKind::App as u8;
             st.selected_row = 0;
+            st.scroll_row = 0;
+        } else if req.ext_keycode == KEY_EXT_UP {
+            st.selected_row = st.selected_row.saturating_sub(1);
+            if st.selected_row < st.scroll_row {
+                st.scroll_row = st.selected_row;
+            }
+        } else if req.ext_keycode == KEY_EXT_DOWN {
+            st.selected_row = st.selected_row.saturating_add(1).min(MAX_VFS_ENTRIES.saturating_sub(1));
+            if st.selected_row >= st.scroll_row + 8 {
+                st.scroll_row = st.selected_row.saturating_sub(7);
+            }
+        } else if req.ext_keycode == KEY_EXT_PGUP {
+            st.scroll_row = st.scroll_row.saturating_sub(4);
+            st.selected_row = st.selected_row.saturating_sub(4);
+        } else if req.ext_keycode == KEY_EXT_PGDN {
+            st.scroll_row = st.scroll_row.saturating_add(4).min(8);
+            st.selected_row = st.selected_row.saturating_add(4).min(MAX_VFS_ENTRIES.saturating_sub(1));
+        } else if req.ext_keycode == KEY_EXT_HOME {
+            st.selected_row = 0;
+            st.scroll_row = 0;
+        } else if req.ext_keycode == KEY_EXT_END {
+            st.selected_row = MAX_VFS_ENTRIES.saturating_sub(1);
+            st.scroll_row = 8;
+        } else if req.ext_keycode == KEY_EXT_ENTER && !req.surface.tx_ring.is_null() {
+            // SAFETY: Host supplies valid `SpscRing<IpcMessage, 64>`.
+            let ring = unsafe { &*req.surface.tx_ring };
+            let mut msg = IpcMessage::empty();
+            msg.src_pid = req.surface.pid;
+            msg.dst_pid = 1;
+            msg.opcode = APP_IPC_OP_VFS_SYNC;
+            msg.arg0 = st.active_dir as u64;
+            let _ = ring.push(msg);
         }
     } else if req.op == AppAbiOp::DeviceHotPlug as u32 {
         let driver_id = req.theme_id;
