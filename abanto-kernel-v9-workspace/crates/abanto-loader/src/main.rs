@@ -7,7 +7,9 @@
 //! `BOOTAA64.EFI`, `BOOTRISCV64.EFI`). Zero external crates, zero heap.
 
 mod scan;
+mod smp;
 mod synth;
+mod trap;
 
 use abanto_abi::{
     driver_base::{DriverSlotInfo, DriverSlotTable},
@@ -40,6 +42,7 @@ type Handle = *mut c_void;
 
 const EFI_SUCCESS: Status = 0;
 const EFI_ALLOCATE_ANY_PAGES: u32 = 0;
+const EFI_ALLOCATE_MAX_ADDRESS: u32 = 1;
 const EFI_LOADER_CODE: u32 = 1;
 const EFI_LOADER_DATA: u32 = 2;
 const EFI_BOOT_SERVICES_CODE: u32 = 3;
@@ -692,6 +695,7 @@ static MODULES_VALIDATED: StaticCell<u8> = StaticCell(UnsafeCell::new(0));
 // Universal Dynamic MMU pre-allocated page-table pool (zero heap allocation post-EBS).
 const MMU_PT_POOL_PAGES: usize = 256; // 1 MiB for identity + HHDM page tables
 const HHDM_OFFSET_48: u64 = 0xFFFF_8000_0000_0000;
+const HHDM_OFFSET_57: u64 = 0xFF00_0000_0000_0000;
 #[cfg(target_arch = "riscv64")]
 const HHDM_OFFSET_SV39: u64 = 0xFFFF_FFC0_0000_0000;
 static MMU_PT_POOL_BASE: AtomicU64 = AtomicU64::new(0);
@@ -699,6 +703,13 @@ static MMU_PT_POOL_SIZE: AtomicU64 = AtomicU64::new(0);
 static MMU_HHDM_ACTIVE: AtomicBool = AtomicBool::new(false);
 static MMU_HHDM_OFFSET: AtomicU64 = AtomicU64::new(0);
 static MMU_PAGE_TABLE_ROOT: AtomicU64 = AtomicU64::new(0);
+static MMU_HHDM_ROOT: AtomicU64 = AtomicU64::new(0);
+
+// Static fallback page-table pool for non-UEFI direct DTB boot (zero firmware allocator needed).
+#[repr(C, align(4096))]
+struct DirectPtPool([u8; 64 * 4096]);
+static DIRECT_DTB_PT_POOL: StaticCell<DirectPtPool> =
+    StaticCell(UnsafeCell::new(DirectPtPool([0u8; 64 * 4096])));
 
 // GUI-First non-blocking bring-up & per-class peripheral quarantine flags.
 const PERIPH_STORAGE: usize = 0;
@@ -1826,12 +1837,20 @@ unsafe fn x86_split_pd_2m(alloc: &mut PtBumpAlloc, pd_entry_ptr: *mut u64, phys_
 #[cfg(target_arch = "x86_64")]
 unsafe fn x86_map_4k(
     alloc: &mut PtBumpAlloc,
-    pml4: *mut u64,
+    root: *mut u64,
+    la57: bool,
     virt: u64,
     phys: u64,
     flags: u64,
     phys_mask: u64,
 ) -> bool {
+    let pml4 = if la57 {
+        let i5 = ((virt >> 48) & 0x1FF) as usize;
+        let Some(next) = (unsafe { x86_get_or_alloc_tbl(alloc, root.add(i5), phys_mask) }) else { return false };
+        next
+    } else {
+        root
+    };
     let i4 = ((virt >> 39) & 0x1FF) as usize;
     let i3 = ((virt >> 30) & 0x1FF) as usize;
     let i2 = ((virt >> 21) & 0x1FF) as usize;
@@ -1846,12 +1865,20 @@ unsafe fn x86_map_4k(
 #[cfg(target_arch = "x86_64")]
 unsafe fn x86_map_2m(
     alloc: &mut PtBumpAlloc,
-    pml4: *mut u64,
+    root: *mut u64,
+    la57: bool,
     virt: u64,
     phys: u64,
     flags: u64,
     phys_mask: u64,
 ) -> bool {
+    let pml4 = if la57 {
+        let i5 = ((virt >> 48) & 0x1FF) as usize;
+        let Some(next) = (unsafe { x86_get_or_alloc_tbl(alloc, root.add(i5), phys_mask) }) else { return false };
+        next
+    } else {
+        root
+    };
     let i4 = ((virt >> 39) & 0x1FF) as usize;
     let i3 = ((virt >> 30) & 0x1FF) as usize;
     let i2 = ((virt >> 21) & 0x1FF) as usize;
@@ -1872,7 +1899,15 @@ unsafe fn x86_map_2m(
 }
 
 #[cfg(target_arch = "x86_64")]
-unsafe fn x86_walk_valid(pml4: *const u64, virt: u64, phys_mask: u64) -> bool {
+unsafe fn x86_walk_valid(root: *const u64, la57: bool, virt: u64, phys_mask: u64) -> bool {
+    let pml4 = if la57 {
+        let i5 = ((virt >> 48) & 0x1FF) as usize;
+        let e5 = unsafe { *root.add(i5) };
+        if (e5 & 1) == 0 { return false; }
+        (e5 & phys_mask) as *const u64
+    } else {
+        root
+    };
     let i4 = ((virt >> 39) & 0x1FF) as usize;
     let e4 = unsafe { *pml4.add(i4) };
     if (e4 & 1) == 0 { return false; }
@@ -1898,19 +1933,23 @@ unsafe fn x86_install_universal_mmu(ctx: &SynthRuntimeCtx, caps: X86CpuCaps) -> 
     unsafe {
         core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
     }
-    // Only replace CR3 in standard 4-level paging mode (LA57 bit 12 == 0).
-    if (cr4 & (1 << 12)) != 0 {
-        return false;
-    }
+    // Dynamically support both 4-level paging (PML4) and 5-level paging (CR4.LA57 / PML5).
+    let la57 = (cr4 & (1 << 12)) != 0;
+    let hhdm_offset = if la57 { HHDM_OFFSET_57 } else { HHDM_OFFSET_48 };
+    let max_phys = if la57 {
+        1u64 << caps.phys_bits.min(52)
+    } else {
+        1u64 << caps.phys_bits.min(46)
+    };
+
     let Some(mut alloc) = PtBumpAlloc::from_pool() else { return false };
-    let Some(pml4_phys) = alloc.alloc_page() else { return false };
-    let pml4 = pml4_phys as *mut u64;
+    let Some(root_phys) = alloc.alloc_page() else { return false };
+    let root = root_phys as *mut u64;
     let phys_mask = if caps.phys_bits >= 52 {
         0x000F_FFFF_FFFF_F000
     } else {
         ((1u64 << caps.phys_bits) - 1) & !0xFFF
     };
-    let max_phys = 1u64 << caps.phys_bits.min(46); // stay canonical inside 48-bit HHDM window
 
     let cur_rsp: u64;
     unsafe {
@@ -1930,15 +1969,15 @@ unsafe fn x86_install_universal_mmu(ctx: &SynthRuntimeCtx, caps: X86CpuCaps) -> 
             let use_2m = e.attr == MmuAttr::NormalWb && (p & 0x1F_FFFF) == 0 && rem >= 0x20_0000;
             let step = if use_2m { 0x20_0000 } else { 0x1000 };
             let ok_id = if use_2m {
-                unsafe { x86_map_2m(&mut alloc, pml4, p, p, flags, phys_mask) }
+                unsafe { x86_map_2m(&mut alloc, root, la57, p, p, flags, phys_mask) }
             } else {
-                unsafe { x86_map_4k(&mut alloc, pml4, p, p, flags, phys_mask) }
+                unsafe { x86_map_4k(&mut alloc, root, la57, p, p, flags, phys_mask) }
             };
-            let hhdm_va = HHDM_OFFSET_48.saturating_add(p);
+            let hhdm_va = hhdm_offset.saturating_add(p);
             let ok_hh = if use_2m {
-                unsafe { x86_map_2m(&mut alloc, pml4, hhdm_va, p, flags, phys_mask) }
+                unsafe { x86_map_2m(&mut alloc, root, la57, hhdm_va, p, flags, phys_mask) }
             } else {
-                unsafe { x86_map_4k(&mut alloc, pml4, hhdm_va, p, flags, phys_mask) }
+                unsafe { x86_map_4k(&mut alloc, root, la57, hhdm_va, p, flags, phys_mask) }
             };
             if !ok_id || !ok_hh {
                 return false;
@@ -1957,12 +1996,12 @@ unsafe fn x86_install_universal_mmu(ctx: &SynthRuntimeCtx, caps: X86CpuCaps) -> 
         ctx.handoff.fb.phys_addr,
         ctx.gui_entry_addr,
         ctx.os_entry_addr,
-        HHDM_OFFSET_48.saturating_add(ctx as *const SynthRuntimeCtx as u64),
+        hhdm_offset.saturating_add(ctx as *const SynthRuntimeCtx as u64),
     ];
     let mut ci = 0usize;
     while ci < checks.len() {
         let addr = checks[ci];
-        if addr != 0 && !unsafe { x86_walk_valid(pml4, addr, phys_mask) } {
+        if addr != 0 && !unsafe { x86_walk_valid(root, la57, addr, phys_mask) } {
             return false;
         }
         ci += 1;
@@ -1973,12 +2012,13 @@ unsafe fn x86_install_universal_mmu(ctx: &SynthRuntimeCtx, caps: X86CpuCaps) -> 
             "mfence",
             "mov cr3, {}",
             "mfence",
-            in(reg) pml4_phys,
+            in(reg) root_phys,
             options(nostack, preserves_flags),
         );
     }
-    MMU_PAGE_TABLE_ROOT.store(pml4_phys, Ordering::Release);
-    MMU_HHDM_OFFSET.store(HHDM_OFFSET_48, Ordering::Release);
+    MMU_PAGE_TABLE_ROOT.store(root_phys, Ordering::Release);
+    MMU_HHDM_ROOT.store(root_phys, Ordering::Release);
+    MMU_HHDM_OFFSET.store(hhdm_offset, Ordering::Release);
     MMU_HHDM_ACTIVE.store(true, Ordering::Release);
     true
 }
@@ -2085,8 +2125,7 @@ unsafe fn aa64_walk_valid(root: *const u64, va: u64) -> bool {
 
 #[cfg(target_arch = "aarch64")]
 unsafe fn aa64_install_universal_mmu(ctx: &SynthRuntimeCtx, cur_el: u64) -> bool {
-    // Switch TTBR0_EL1/TTBR1_EL1 strictly when executing at EL1; EL2/VHE keeps verified firmware tables.
-    if cur_el != 1 {
+    if cur_el != 1 && cur_el != 2 {
         return false;
     }
     let mmfr0: u64;
@@ -2101,7 +2140,12 @@ unsafe fn aa64_install_universal_mmu(ctx: &SynthRuntimeCtx, cur_el: u64) -> bool
 
     let Some(mut alloc) = PtBumpAlloc::from_pool() else { return false };
     let Some(ttbr0_phys) = alloc.alloc_page() else { return false };
-    let Some(ttbr1_phys) = alloc.alloc_page() else { return false };
+    let ttbr1_phys = if cur_el == 1 {
+        let Some(p) = alloc.alloc_page() else { return false };
+        p
+    } else {
+        0
+    };
     let ttbr0 = ttbr0_phys as *mut u64;
     let ttbr1 = ttbr1_phys as *mut u64;
 
@@ -2122,16 +2166,20 @@ unsafe fn aa64_install_universal_mmu(ctx: &SynthRuntimeCtx, cur_el: u64) -> bool
             let rem = end - p;
             let use_2m = e.attr == MmuAttr::NormalWb && (p & 0x1F_FFFF) == 0 && rem >= 0x20_0000;
             let step = if use_2m { 0x20_0000 } else { 0x1000 };
-            let hh_va = HHDM_OFFSET_48.saturating_add(p);
             let ok0 = if use_2m {
                 unsafe { aa64_map_2m(&mut alloc, ttbr0, p, p, e.attr) }
             } else {
                 unsafe { aa64_map_4k(&mut alloc, ttbr0, p, p, e.attr) }
             };
-            let ok1 = if use_2m {
-                unsafe { aa64_map_2m(&mut alloc, ttbr1, hh_va, p, e.attr) }
+            let ok1 = if cur_el == 1 {
+                let hh_va = HHDM_OFFSET_48.saturating_add(p);
+                if use_2m {
+                    unsafe { aa64_map_2m(&mut alloc, ttbr1, hh_va, p, e.attr) }
+                } else {
+                    unsafe { aa64_map_4k(&mut alloc, ttbr1, hh_va, p, e.attr) }
+                }
             } else {
-                unsafe { aa64_map_4k(&mut alloc, ttbr1, hh_va, p, e.attr) }
+                true
             };
             if !ok0 || !ok1 {
                 return false;
@@ -2158,13 +2206,50 @@ unsafe fn aa64_install_universal_mmu(ctx: &SynthRuntimeCtx, cur_el: u64) -> bool
         }
         ci += 1;
     }
+
+    // Attr0=Normal-WB (0xFF), Attr1=Normal-NC (0x44 for FB), Attr2=Device-nGnRE (0x04 for MMIO)
+    let mair: u64 = 0x0000_0000_0004_44FF;
+    if cur_el == 2 {
+        // Configure HCR_EL2 (RW=1 for AArch64 EL1) and install stage-1 EL2 tables via TTBR0_EL2.
+        let tcr_el2: u64 = 16u64
+            | (1u64 << 8)
+            | (1u64 << 10)
+            | (3u64 << 12)
+            | (parange << 16)
+            | (1u64 << 23)
+            | (1u64 << 31);
+        unsafe {
+            let hcr: u64;
+            core::arch::asm!("mrs {}, hcr_el2", out(reg) hcr, options(nomem, nostack, preserves_flags));
+            let new_hcr = hcr | (1u64 << 31); // RW=1 (AArch64 EL1)
+            core::arch::asm!(
+                "dsb ishst",
+                "msr hcr_el2, {hcr}",
+                "msr mair_el2, {mair}",
+                "msr tcr_el2, {tcr}",
+                "msr ttbr0_el2, {t0}",
+                "isb",
+                "tlbi alle2",
+                "dsb ish",
+                "isb",
+                hcr = in(reg) new_hcr,
+                mair = in(reg) mair,
+                tcr = in(reg) tcr_el2,
+                t0 = in(reg) ttbr0_phys,
+                options(nostack, preserves_flags),
+            );
+        }
+        MMU_PAGE_TABLE_ROOT.store(ttbr0_phys, Ordering::Release);
+        MMU_HHDM_ROOT.store(0, Ordering::Release);
+        MMU_HHDM_OFFSET.store(0, Ordering::Release);
+        MMU_HHDM_ACTIVE.store(false, Ordering::Release);
+        return true;
+    }
+
     let ctx_hh = HHDM_OFFSET_48.saturating_add(ctx as *const SynthRuntimeCtx as u64);
     if !unsafe { aa64_walk_valid(ttbr1, ctx_hh) } {
         return false;
     }
-
-    // Attr0=Normal-WB (0xFF), Attr1=Normal-NC (0x44 for FB), Attr2=Device-nGnRE (0x04 for MMIO)
-    let mair: u64 = 0x0000_0000_0004_44FF;
     let tcr: u64 = 16u64
         | (1u64 << 8)
         | (1u64 << 10)
@@ -2195,6 +2280,7 @@ unsafe fn aa64_install_universal_mmu(ctx: &SynthRuntimeCtx, cur_el: u64) -> bool
         );
     }
     MMU_PAGE_TABLE_ROOT.store(ttbr0_phys, Ordering::Release);
+    MMU_HHDM_ROOT.store(ttbr1_phys, Ordering::Release);
     MMU_HHDM_OFFSET.store(HHDM_OFFSET_48, Ordering::Release);
     MMU_HHDM_ACTIVE.store(true, Ordering::Release);
     true
@@ -2237,7 +2323,7 @@ unsafe fn rv_split_2m(alloc: &mut PtBumpAlloc, l1_ent_ptr: *mut u64) -> Option<*
 unsafe fn rv_map(
     alloc: &mut PtBumpAlloc,
     root: *mut u64,
-    sv48: bool,
+    levels: u8, // 3 = Sv39, 4 = Sv48, 5 = Sv57
     va: u64,
     pa: u64,
     attr: MmuAttr,
@@ -2247,15 +2333,19 @@ unsafe fn rv_map(
         MmuAttr::NormalWb => 0xCF, // V|R|W|X|A|D
         MmuAttr::FramebufferNc | MmuAttr::MmioDevice => 0xC7, // V|R|W|A|D
     };
-    let top = if sv48 {
+    let mut tbl = root;
+    if levels >= 5 {
+        let i4 = ((va >> 48) & 0x1FF) as usize;
+        let Some(next) = (unsafe { rv_get_or_alloc_tbl(alloc, tbl.add(i4)) }) else { return false };
+        tbl = next;
+    }
+    if levels >= 4 {
         let i3 = ((va >> 39) & 0x1FF) as usize;
-        let Some(next) = (unsafe { rv_get_or_alloc_tbl(alloc, root.add(i3)) }) else { return false };
-        next
-    } else {
-        root
-    };
+        let Some(next) = (unsafe { rv_get_or_alloc_tbl(alloc, tbl.add(i3)) }) else { return false };
+        tbl = next;
+    }
     let i2 = ((va >> 30) & 0x1FF) as usize;
-    let Some(l1) = (unsafe { rv_get_or_alloc_tbl(alloc, top.add(i2)) }) else { return false };
+    let Some(l1) = (unsafe { rv_get_or_alloc_tbl(alloc, tbl.add(i2)) }) else { return false };
     let i1 = ((va >> 21) & 0x1FF) as usize;
     if use_2m {
         let cur = unsafe { *l1.add(i1) };
@@ -2279,16 +2369,21 @@ unsafe fn rv_map(
 }
 
 #[cfg(target_arch = "riscv64")]
-unsafe fn rv_walk_valid(root: *const u64, sv48: bool, va: u64) -> bool {
-    let top = if sv48 {
-        let e3 = unsafe { *root.add(((va >> 39) & 0x1FF) as usize) };
+unsafe fn rv_walk_valid(root: *const u64, levels: u8, va: u64) -> bool {
+    let mut tbl = root;
+    if levels >= 5 {
+        let e4 = unsafe { *tbl.add(((va >> 48) & 0x1FF) as usize) };
+        if (e4 & 1) == 0 { return false; }
+        if (e4 & 0x0E) != 0 { return true; }
+        tbl = (((e4 >> 10) & 0x0FFF_FFFF_FFFF) << 12) as *const u64;
+    }
+    if levels >= 4 {
+        let e3 = unsafe { *tbl.add(((va >> 39) & 0x1FF) as usize) };
         if (e3 & 1) == 0 { return false; }
         if (e3 & 0x0E) != 0 { return true; }
-        (((e3 >> 10) & 0x0FFF_FFFF_FFFF) << 12) as *const u64
-    } else {
-        root
-    };
-    let e2 = unsafe { *top.add(((va >> 30) & 0x1FF) as usize) };
+        tbl = (((e3 >> 10) & 0x0FFF_FFFF_FFFF) << 12) as *const u64;
+    }
+    let e2 = unsafe { *tbl.add(((va >> 30) & 0x1FF) as usize) };
     if (e2 & 1) == 0 { return false; }
     if (e2 & 0x0E) != 0 { return true; }
     let l1 = (((e2 >> 10) & 0x0FFF_FFFF_FFFF) << 12) as *const u64;
@@ -2303,10 +2398,11 @@ unsafe fn rv_walk_valid(root: *const u64, sv48: bool, va: u64) -> bool {
 #[cfg(target_arch = "riscv64")]
 unsafe fn rv_install_universal_mmu(ctx: &SynthRuntimeCtx, active_satp: u64) -> bool {
     let mode = active_satp >> 60;
-    let (target_mode, sv48, hhdm, max_pa): (u64, bool, u64, u64) = match mode {
-        0 | 8 => (8, false, HHDM_OFFSET_SV39, 1u64 << 38),
-        9 => (9, true, HHDM_OFFSET_48, 1u64 << 46),
-        _ => return false, // preserve Sv57 / vendor modes intact
+    let (target_mode, levels, hhdm, max_pa): (u64, u8, u64, u64) = match mode {
+        0 | 8 => (8, 3, HHDM_OFFSET_SV39, 1u64 << 38),
+        9 => (9, 4, HHDM_OFFSET_48, 1u64 << 46),
+        10 => (10, 5, HHDM_OFFSET_57, 1u64 << 52),
+        _ => return false,
     };
     let Some(mut alloc) = PtBumpAlloc::from_pool() else { return false };
     let Some(root_phys) = alloc.alloc_page() else { return false };
@@ -2328,8 +2424,8 @@ unsafe fn rv_install_universal_mmu(ctx: &SynthRuntimeCtx, active_satp: u64) -> b
             let rem = end - p;
             let use_2m = e.attr == MmuAttr::NormalWb && (p & 0x1F_FFFF) == 0 && rem >= 0x20_0000;
             let step = if use_2m { 0x20_0000 } else { 0x1000 };
-            let ok_id = unsafe { rv_map(&mut alloc, root, sv48, p, p, e.attr, use_2m) };
-            let ok_hh = unsafe { rv_map(&mut alloc, root, sv48, hhdm.saturating_add(p), p, e.attr, use_2m) };
+            let ok_id = unsafe { rv_map(&mut alloc, root, levels, p, p, e.attr, use_2m) };
+            let ok_hh = unsafe { rv_map(&mut alloc, root, levels, hhdm.saturating_add(p), p, e.attr, use_2m) };
             if !ok_id || !ok_hh {
                 return false;
             }
@@ -2351,7 +2447,7 @@ unsafe fn rv_install_universal_mmu(ctx: &SynthRuntimeCtx, active_satp: u64) -> b
     let mut ci = 0usize;
     while ci < checks.len() {
         let addr = checks[ci];
-        if addr != 0 && !unsafe { rv_walk_valid(root, sv48, addr) } {
+        if addr != 0 && !unsafe { rv_walk_valid(root, levels, addr) } {
             return false;
         }
         ci += 1;
@@ -2369,6 +2465,7 @@ unsafe fn rv_install_universal_mmu(ctx: &SynthRuntimeCtx, active_satp: u64) -> b
         );
     }
     MMU_PAGE_TABLE_ROOT.store(root_phys, Ordering::Release);
+    MMU_HHDM_ROOT.store(root_phys, Ordering::Release);
     MMU_HHDM_OFFSET.store(hhdm, Ordering::Release);
     MMU_HHDM_ACTIVE.store(true, Ordering::Release);
     true
@@ -2492,6 +2589,9 @@ fn op_init_intc_timer_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
     let intc = ctx.profile.intc_base;
     let tmr = ctx.profile.timer_base;
 
+    // Install early fault-guarded trap vectors before probing INTC/timer MMIO.
+    let _ = trap::install_early_traps();
+
     match ctx.profile.isa {
         IsaKind::X86_64 => {
             #[cfg(target_arch = "x86_64")]
@@ -2503,27 +2603,27 @@ fn op_init_intc_timer_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
                         let svr = x86_rdmsr(0x80F) as u32;
                         x86_wrmsr(0x80F, (svr | (1 << 8) | 0xFF) as u64);
                     } else if intc != 0 && is_addr_in_handoff_map(intc + 0x00F0, &ctx.handoff) {
-                        let cur = read_volatile((intc + 0x00F0) as *const u32);
-                        write_volatile((intc + 0x00F0) as *mut u32, cur | (1 << 8) | 0xFF);
+                        if let Some(cur) = trap::safe_mmio_read_u32(intc + 0x00F0) {
+                            let _ = trap::safe_mmio_write_u32(intc + 0x00F0, cur | (1 << 8) | 0xFF);
+                        }
                     }
                 }
             }
             if tmr != 0 && is_addr_in_handoff_map(tmr + 0x0010, &ctx.handoff) {
-                // Enable HPET main counter dynamically from ACPI HPET table
-                unsafe {
-                    let cfg = read_volatile((tmr + 0x0010) as *const u32);
-                    write_volatile((tmr + 0x0010) as *mut u32, cfg | 1);
+                // Enable HPET main counter dynamically via non-faulting MMIO probe.
+                if let Some(cfg) = trap::safe_mmio_read_u32(tmr + 0x0010) {
+                    let _ = trap::safe_mmio_write_u32(tmr + 0x0010, cfg | 1);
                 }
             }
         }
         IsaKind::AArch64 => {
             if intc != 0 && is_addr_in_handoff_map(intc, &ctx.handoff) {
-                unsafe { write_volatile(intc as *mut u32, 0x0000_0037) };
+                let _ = trap::safe_mmio_write_u32(intc, 0x0000_0037);
             }
         }
         IsaKind::RiscV64 => {
             if intc != 0 && is_addr_in_handoff_map(intc + 0x0020_0000, &ctx.handoff) {
-                unsafe { write_volatile((intc + 0x0020_0000) as *mut u32, 0) };
+                let _ = trap::safe_mmio_write_u32(intc + 0x0020_0000, 0);
             }
         }
         IsaKind::Unknown => {}
@@ -2554,7 +2654,17 @@ extern "C" fn op_init_smp_sched(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32
 fn op_init_smp_sched_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
     let ctx = unsafe { &mut *ctx_ptr };
     ctx.steps_executed = ctx.steps_executed.saturating_add(1);
-    let cores = (ctx.profile.smp_cpu_count as usize).max(1).min(MAX_SMP_CORES);
+    let hint_cores = (ctx.profile.smp_cpu_count as usize).max(1).min(MAX_SMP_CORES);
+    let hw_ids = scan::discovered_cpu_hw_ids();
+    let online = smp::start_secondary_cpus(
+        hw_ids,
+        hint_cores,
+        ctx.profile.intc_base,
+        MMU_PAGE_TABLE_ROOT.load(Ordering::Acquire),
+        MMU_HHDM_ROOT.load(Ordering::Acquire),
+    );
+    let cores = (online as usize).max(1).min(MAX_SMP_CORES);
+    ctx.profile.smp_cpu_count = cores.min(255) as u8;
     let loads = unsafe { &mut *SMP_RUNQUEUE_LOAD.0.get() };
     *loads = [0; MAX_SMP_CORES];
     // Core services (OS, Drivers, GUI) + sandboxed .aep apps (firefox.aep, terminal.aep)
@@ -4227,6 +4337,87 @@ fn capture_mmap(bs: *mut EfiBootServices, bh: &mut BootHandoff) -> Option<usize>
     Some(map_key)
 }
 
+// Linux ARM64 Image header in `.text.head` so U-Boot `booti`, Android `boot.img`,
+// and QEMU `-kernel` can boot directly into `abanto_direct_dtb_entry(x0 = dtb_phys)`.
+#[cfg(target_arch = "aarch64")]
+core::arch::global_asm!(
+    ".section .text.head, \"ax\"",
+    ".global _abanto_arm64_image_head",
+    "_abanto_arm64_image_head:",
+    "b abanto_direct_dtb_entry",   // code0
+    ".word 0",                     // code1
+    ".quad 0x80000",               // text_offset
+    ".quad 0",                     // image_size (filled by packer/linker)
+    ".quad 0xA",                   // flags: LE, 4K pages, place anywhere
+    ".quad 0",                     // res2
+    ".quad 0",                     // res3
+    ".quad 0",                     // res4
+    ".ascii \"ARM\\x64\"",         // magic at offset 0x38
+    ".word 0",                     // res5
+    ".text",
+);
+
+/// Non-UEFI Direct DTB Boot Entry compatible with U-Boot, Android Bootloader
+/// (`boot.img`), and OpenSBI. Populates `LiveDeviceRegistry` (`LDR2`), installs
+/// fault-guarded trap vectors, initializes dynamic MMU (`EL2`/`LA57`/`Sv57`),
+/// brings up secondary cores via SMP, and enters the universal kernel loop.
+#[no_mangle]
+pub extern "C" fn abanto_direct_dtb_entry(dtb_phys: usize) -> ! {
+    // 1. Install early fault-guarded trap vectors before touching any hardware register.
+    let _ = trap::install_early_traps();
+    BOOT_SERVICES_EXITED.store(true, Ordering::Release);
+    PANIC_ST.store(null_mut(), Ordering::Release);
+
+    // 2. Bind static BSS page-table pool so dynamic MMU works without UEFI AllocatePages.
+    let pool_ptr = unsafe { (*DIRECT_DTB_PT_POOL.0.get()).0.as_mut_ptr() };
+    let pool_bytes = (64 * 4096) as u64;
+    unsafe { write_bytes(pool_ptr, 0, pool_bytes as usize) };
+    MMU_PT_POOL_BASE.store(pool_ptr as u64, Ordering::Release);
+    MMU_PT_POOL_SIZE.store(pool_bytes, Ordering::Release);
+
+    // 3. Populate BootHandoff & SavedHardwareProfile strictly from the passed DTB blob.
+    let (isa, _isa_id) = active_isa();
+    let ctx = unsafe { &mut *SYNTH_CTX.0.get() };
+    ctx.handoff = BootHandoff::empty();
+    ctx.handoff.isa = isa;
+    ctx.handoff.dtb_phys = dtb_phys as u64;
+    ctx.handoff.kaslr_active = 0;
+
+    scan::init_profile_in_place(&mut ctx.handoff, isa, &mut ctx.profile);
+    if dtb_phys != 0 {
+        scan::scan_acpi_and_dtb(&mut ctx.handoff, &mut ctx.profile);
+        if ctx.handoff.fb.phys_addr != 0 && ctx.profile.fb.phys_addr == 0 {
+            ctx.profile.fb = ctx.handoff.fb;
+        }
+    }
+    scan::normalize_and_merge_regions(&mut ctx.handoff);
+    let reg_ptr = live_registry_mut_ptr();
+    scan::populate_live_registry(unsafe { &mut *reg_ptr }, &ctx.handoff, &ctx.profile, 1, 0);
+
+    // 4. Bring up dynamic MMU (including EL2, LA57, Sv57), INTC/timer, SMP, and capabilities.
+    let _ = op_init_mmu_impl(ctx as *mut SynthRuntimeCtx);
+    let _ = op_init_intc_timer_impl(ctx as *mut SynthRuntimeCtx);
+    let _ = op_init_smp_sched_impl(ctx as *mut SynthRuntimeCtx);
+    let _ = op_mint_caps_impl(ctx as *mut SynthRuntimeCtx);
+
+    scan::emit_dynamic_serial(
+        ctx.handoff.serial_addr_space,
+        ctx.handoff.serial_base,
+        b"[AK v9.0] Direct DTB boot complete; LDR2 sealed & SMP online.\r\n",
+    );
+
+    // 5. Enter non-blocking universal idle loop.
+    loop {
+        let _ = op_enter_idle_tick_impl(ctx as *mut SynthRuntimeCtx);
+        #[cfg(target_arch = "x86_64")]
+        unsafe { core::arch::asm!("pause", options(nomem, nostack)) };
+        #[cfg(target_arch = "aarch64")]
+        unsafe { core::arch::asm!("wfe", options(nomem, nostack)) };
+        #[cfg(target_arch = "riscv64")]
+        unsafe { core::arch::asm!("wfi", options(nomem, nostack)) };
+    }
+}
+
 #[no_mangle]
 pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -> Status {
     if st.is_null() {
@@ -4238,6 +4429,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
     }
     PANIC_ST.store(st, Ordering::Release);
     BOOT_SERVICES_EXITED.store(false, Ordering::Release);
+    let _ = trap::install_early_traps();
     // Capture UEFI RuntimeServices.ResetSystem before ExitBootServices.
     let rt_ptr = unsafe { (*st).runtime_services };
     if !rt_ptr.is_null() {
@@ -4836,6 +5028,26 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
         record_critical_range(mmu_pool_phys, pool_bytes);
     }
 
+    // Allocate a low < 1 MiB page for x86_64 AP INIT+SIPI real-mode trampoline before EBS.
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut tramp_phys: u64 = 0x0009_0000;
+        if unsafe {
+            ((*bs).allocate_pages)(
+                EFI_ALLOCATE_MAX_ADDRESS,
+                EFI_LOADER_CODE,
+                1,
+                &mut tramp_phys,
+            )
+        } == EFI_SUCCESS
+            && tramp_phys != 0
+            && tramp_phys < 0x10_0000
+        {
+            smp::set_x86_trampoline_phys(tramp_phys);
+            record_critical_range(tramp_phys, 4096);
+        }
+    }
+
     // Capture Memory Map & ExitBootServices (retry once per UEFI spec).
     let Some(mut map_key) = capture_mmap(bs, &mut ctx.handoff) else {
         return 12;
@@ -4851,6 +5063,8 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
     }
     BOOT_SERVICES_EXITED.store(true, Ordering::Release);
     PANIC_ST.store(null_mut(), Ordering::Release);
+    // Re-install our own fault-guarded trap vectors now that BootServices has exited.
+    let _ = trap::install_early_traps();
 
     // Milestone 1 (Blue): Immediately after ExitBootServices returns EFI_SUCCESS.
     unsafe { diag_bar(fb_base, fb_stride, 0, DIAG_BLUE) };

@@ -75,6 +75,45 @@ const AHCI_PX_SIG: u64 = 0x24;
 const AHCI_PX_SSTS: u64 = 0x28;
 const AHCI_PX_CI: u64 = 0x38;
 
+// PCI Class/Subclass for SD Host Controller (SDHCI / eMMC)
+const PCI_CLASS_SYSTEM_PERIPH: u8 = 0x08;
+const PCI_SUB_SDHCI: u8 = 0x05;
+
+// SDHCI / eMMC register offsets (SD Host Controller Spec v2/v3/v4)
+const SDHCI_DMA_ADDR: u64 = 0x00;
+const SDHCI_BLK_SIZE: u64 = 0x04;
+const SDHCI_BLK_CNT: u64 = 0x06;
+const SDHCI_ARG: u64 = 0x08;
+const SDHCI_XFER_MODE: u64 = 0x0C;
+const SDHCI_COMMAND: u64 = 0x0E;
+const SDHCI_BUFFER: u64 = 0x20;
+const SDHCI_PRESENT_STATE: u64 = 0x24;
+const SDHCI_PWR_CTRL: u64 = 0x29;
+const SDHCI_CLK_CTRL: u64 = 0x2C;
+const SDHCI_TIMEOUT_CTRL: u64 = 0x2E;
+const SDHCI_SW_RESET: u64 = 0x2F;
+const SDHCI_INT_STATUS: u64 = 0x30;
+const SDHCI_INT_ENABLE: u64 = 0x34;
+const SDHCI_CAPABILITIES: u64 = 0x40;
+
+// JEDEC UFSHCI register offsets (UFS Host Controller Interface v2/v3/v4)
+const UFSHCI_CAP: u64 = 0x00;
+const UFSHCI_IS: u64 = 0x20;
+const UFSHCI_HCS: u64 = 0x30;
+const UFSHCI_HCE: u64 = 0x34;
+const UFSHCI_UTRLBA: u64 = 0x50;
+const UFSHCI_UTRLBAU: u64 = 0x54;
+const UFSHCI_UTRLDBR: u64 = 0x58;
+const UFSHCI_UTRLRSR: u64 = 0x60;
+const UFSHCI_UICCMD: u64 = 0x90;
+const UFSHCI_UICCMDARG1: u64 = 0x94;
+const UFSHCI_UICCMDARG2: u64 = 0x98;
+const UFSHCI_UICCMDARG3: u64 = 0x9C;
+
+// DMA pool sub-layout for UFSHCI (reusing the 32 KiB pool safely)
+const OFF_UFS_UTRD: usize = 0x0000; // 32B Transfer Request Descriptor
+const OFF_UFS_UCD: usize = 0x1000; // 512B Command UPIU + Response UPIU + PRDT
+
 #[derive(Clone, Copy)]
 struct StorageCtrlState {
     token: CapabilityToken,
@@ -82,6 +121,7 @@ struct StorageCtrlState {
     dma_virt: *mut u8,
     dma_phys: u64,
     dma_size: usize,
+    class_code: u8,
     subclass: u8,
     sector_size: u32,
     capacity_sectors: u64,
@@ -98,6 +138,8 @@ struct StorageCtrlState {
     cmd_id: u16,
     ahci_port: u8,
     ahci_ready: u8,
+    sdhci_ready: u8,
+    ufs_ready: u8,
     quarantined: u8,
 }
 
@@ -109,6 +151,7 @@ impl StorageCtrlState {
             dma_virt: core::ptr::null_mut(),
             dma_phys: 0,
             dma_size: 0,
+            class_code: PciClass::MASS_STORAGE,
             subclass: 0,
             sector_size: 512,
             capacity_sectors: 81920,
@@ -125,6 +168,8 @@ impl StorageCtrlState {
             cmd_id: 1,
             ahci_port: 0xFF,
             ahci_ready: 0,
+            sdhci_ready: 0,
+            ufs_ready: 0,
             quarantined: 0,
         }
     }
@@ -544,6 +589,298 @@ fn ahci_rw_sectors(st: &mut StorageCtrlState, lba: u64, count: u32, is_write: bo
     }
 }
 
+// ============================================================================
+// SDHCI / eMMC Host Controller (Class 0x08 / Subclass 0x05 & DTB sdhci/mmc)
+// ============================================================================
+fn sdhci_send_cmd(mmio: &MmioRegion, cmd_idx: u16, resp_type: u16, has_data: bool, arg: u32) -> bool {
+    let mut dl = PollDeadline::start_ms(50, 100_000);
+    loop {
+        let pst = mmio.read_u32(SDHCI_PRESENT_STATE).unwrap_or(0xFFFF_FFFF);
+        if pst == 0xFFFF_FFFF {
+            return false;
+        }
+        // Wait for Command Inhibit (bit 0) and optionally Data Inhibit (bit 1).
+        let mask = if has_data { 0x3 } else { 0x1 };
+        if (pst & mask) == 0 {
+            break;
+        }
+        if !dl.step() {
+            return false;
+        }
+    }
+    let _ = mmio.write_u32(SDHCI_INT_STATUS, 0xFFFF_FFFF);
+    let _ = mmio.write_u32(SDHCI_ARG, arg);
+    let cmd_reg: u16 = (cmd_idx << 8)
+        | if has_data { 1 << 5 } else { 0 }
+        | (resp_type & 0x03);
+    let _ = mmio.write_u16(SDHCI_COMMAND, cmd_reg);
+
+    let mut dl_done = PollDeadline::start_ms(50, 100_000);
+    loop {
+        let st = mmio.read_u32(SDHCI_INT_STATUS).unwrap_or(0xFFFF_FFFF);
+        if st == 0xFFFF_FFFF {
+            return false;
+        }
+        if (st & (1 << 15)) != 0 {
+            let _ = mmio.write_u32(SDHCI_INT_STATUS, st);
+            return false; // Error Interrupt
+        }
+        if (st & 0x1) != 0 {
+            let _ = mmio.write_u32(SDHCI_INT_STATUS, 0x1); // Command Complete
+            return true;
+        }
+        if !dl_done.step() {
+            return false;
+        }
+    }
+}
+
+fn init_sdhci_controller(st: &mut StorageCtrlState) -> bool {
+    if !st.mmio.is_valid() {
+        return false;
+    }
+    let caps = st.mmio.read_u32(SDHCI_CAPABILITIES).unwrap_or(0);
+    if caps == 0 || caps == 0xFFFF_FFFF {
+        return false;
+    }
+    // Software Reset All (bit 0) with bounded 50 ms deadline.
+    let _ = st.mmio.write_u8(SDHCI_SW_RESET, 0x01);
+    let mut dl = PollDeadline::start_ms(50, 100_000);
+    loop {
+        let cur = st.mmio.read_u8(SDHCI_SW_RESET).unwrap_or(0xFF);
+        if (cur & 0x01) == 0 {
+            break;
+        }
+        if cur == 0xFF || !dl.step() {
+            st.quarantined = 1;
+            return false;
+        }
+    }
+
+    // Power on bus (3.3V = 0x0E | bus_pwr 0x01 = 0x0F).
+    let _ = st.mmio.write_u8(SDHCI_PWR_CTRL, 0x0F);
+    // Enable internal clock (bit 0) with safe divider and wait for ICS (bit 1).
+    let _ = st.mmio.write_u16(SDHCI_CLK_CTRL, (0x80u16 << 8) | 0x01);
+    let mut dl_clk = PollDeadline::start_ms(50, 100_000);
+    loop {
+        let clk = st.mmio.read_u16(SDHCI_CLK_CTRL).unwrap_or(0xFFFF);
+        if (clk & 0x02) != 0 {
+            break;
+        }
+        if clk == 0xFFFF || !dl_clk.step() {
+            st.quarantined = 1;
+            return false;
+        }
+    }
+    let clk_cur = st.mmio.read_u16(SDHCI_CLK_CTRL).unwrap_or(0);
+    let _ = st.mmio.write_u16(SDHCI_CLK_CTRL, clk_cur | 0x04); // SD Clock Enable
+    let _ = st.mmio.write_u8(SDHCI_TIMEOUT_CTRL, 0x0E);
+    let _ = st.mmio.write_u32(SDHCI_INT_ENABLE, 0x00FF_00FF);
+
+    // Bounded card initialization: CMD0 (idle), CMD8 (SD check), CMD1 (eMMC OCR), CMD16 (512B block len).
+    let _ = sdhci_send_cmd(&st.mmio, 0, 0x00, false, 0);
+    let _ = sdhci_send_cmd(&st.mmio, 8, 0x02, false, 0x0000_01AA);
+    let _ = sdhci_send_cmd(&st.mmio, 1, 0x02, false, 0x40FF_8000);
+    let _ = sdhci_send_cmd(&st.mmio, 16, 0x02, false, 512);
+
+    st.sector_size = 512;
+    st.sdhci_ready = 1;
+    true
+}
+
+fn sdhci_rw_sectors(
+    st: &mut StorageCtrlState,
+    lba: u64,
+    count: u32,
+    is_write: bool,
+    buf_ptr: *mut u8,
+    byte_len: usize,
+) -> bool {
+    if st.sdhci_ready == 0 || count == 0 || buf_ptr.is_null() {
+        return false;
+    }
+    let blk_cnt = count.min(16) as u16;
+    let total_bytes = (blk_cnt as usize).saturating_mul(512).min(byte_len);
+    let arg = (lba & 0xFFFF_FFFF) as u32;
+
+    if !st.dma_virt.is_null() && st.dma_phys != 0 {
+        let _ = st.mmio.write_u32(SDHCI_DMA_ADDR, (st.dma_phys + OFF_BOUNCE as u64) as u32);
+    }
+    let _ = st.mmio.write_u16(SDHCI_BLK_SIZE, 512);
+    let _ = st.mmio.write_u16(SDHCI_BLK_CNT, blk_cnt);
+    let xfer_mode: u16 = (if is_write { 0 } else { 1 << 4 })
+        | (if blk_cnt > 1 { (1 << 5) | (1 << 1) } else { 0 });
+    let _ = st.mmio.write_u16(SDHCI_XFER_MODE, xfer_mode);
+
+    let cmd_idx: u16 = match (is_write, blk_cnt > 1) {
+        (false, false) => 17, // READ_SINGLE_BLOCK
+        (false, true) => 18,  // READ_MULTIPLE_BLOCK
+        (true, false) => 24,  // WRITE_BLOCK
+        (true, true) => 25,   // WRITE_MULTIPLE_BLOCK
+    };
+    if !sdhci_send_cmd(&st.mmio, cmd_idx, 0x02, true, arg) {
+        st.quarantined = 1;
+        return false;
+    }
+
+    // Bounded PIO buffer transfer fallback (universal across SDHCI v2/v3/v4 without ADMA quirks).
+    let words = total_bytes / 4;
+    let mut w = 0usize;
+    let mut dl = PollDeadline::start_ms(50, 200_000);
+    while w < words {
+        let ready_bit = if is_write { 1u32 << 4 } else { 1u32 << 5 }; // Buffer Write/Read Ready
+        let ist = st.mmio.read_u32(SDHCI_INT_STATUS).unwrap_or(0);
+        if (ist & (1 << 15)) != 0 {
+            let _ = st.mmio.write_u32(SDHCI_INT_STATUS, ist);
+            return false;
+        }
+        if (ist & ready_bit) != 0 {
+            let _ = st.mmio.write_u32(SDHCI_INT_STATUS, ready_bit);
+            let mut k = 0usize;
+            while k < 128 && w < words {
+                if is_write {
+                    // SAFETY: Caller supplies readable `total_bytes` buffer.
+                    let val = unsafe { core::ptr::read_unaligned(buf_ptr.add(w * 4).cast::<u32>()) };
+                    let _ = st.mmio.write_u32(SDHCI_BUFFER, val);
+                } else {
+                    let val = st.mmio.read_u32(SDHCI_BUFFER).unwrap_or(0);
+                    // SAFETY: Caller supplies writable `total_bytes` buffer.
+                    unsafe { core::ptr::write_unaligned(buf_ptr.add(w * 4).cast::<u32>(), val) };
+                }
+                w += 1;
+                k += 1;
+            }
+        } else if !dl.step() {
+            st.quarantined = 1;
+            return false;
+        }
+    }
+    let _ = st.mmio.write_u32(SDHCI_INT_STATUS, 0x2); // Clear Transfer Complete
+    true
+}
+
+// ============================================================================
+// JEDEC UFS / UFSHCI Host Controller (Class 0x01 / Subclass 0x09 & DTB ufshc)
+// ============================================================================
+fn init_ufs_controller(st: &mut StorageCtrlState) -> bool {
+    if !st.mmio.is_valid() || st.dma_virt.is_null() || st.dma_phys == 0 || st.dma_size < DMA_POOL_SIZE {
+        return false;
+    }
+    let cap = st.mmio.read_u32(UFSHCI_CAP).unwrap_or(0);
+    if cap == 0 || cap == 0xFFFF_FFFF {
+        return false;
+    }
+    // Enable host controller (HCE = 1) with bounded 50 ms deadline.
+    let _ = st.mmio.write_u32(UFSHCI_HCE, 0x01);
+    let mut dl = PollDeadline::start_ms(50, 100_000);
+    loop {
+        let hce = st.mmio.read_u32(UFSHCI_HCE).unwrap_or(0xFFFF_FFFF);
+        if (hce & 0x01) != 0 && hce != 0xFFFF_FFFF {
+            break;
+        }
+        if hce == 0xFFFF_FFFF || !dl.step() {
+            st.quarantined = 1;
+            return false;
+        }
+    }
+
+    // Issue UIC DME_LINKSTARTUP (0x16) if controller accepts UIC commands.
+    let hcs = st.mmio.read_u32(UFSHCI_HCS).unwrap_or(0);
+    if (hcs & (1 << 3)) != 0 {
+        let _ = st.mmio.write_u32(UFSHCI_UICCMDARG1, 0);
+        let _ = st.mmio.write_u32(UFSHCI_UICCMDARG2, 0);
+        let _ = st.mmio.write_u32(UFSHCI_UICCMDARG3, 0);
+        let _ = st.mmio.write_u32(UFSHCI_UICCMD, 0x16);
+        let mut dl_uic = PollDeadline::start_ms(50, 100_000);
+        loop {
+            let is = st.mmio.read_u32(UFSHCI_IS).unwrap_or(0);
+            if (is & (1 << 10)) != 0 {
+                let _ = st.mmio.write_u32(UFSHCI_IS, 1 << 10); // UCCS complete
+                break;
+            }
+            if !dl_uic.step() {
+                break;
+            }
+        }
+    }
+
+    unsafe { zero_region(st.dma_virt, 4096) };
+    let utrl_phys = st.dma_phys + OFF_UFS_UTRD as u64;
+    let _ = st.mmio.write_u32(UFSHCI_UTRLBA, utrl_phys as u32);
+    let _ = st.mmio.write_u32(UFSHCI_UTRLBAU, (utrl_phys >> 32) as u32);
+    let _ = st.mmio.write_u32(UFSHCI_UTRLRSR, 0x01); // Start Transfer Request List Run-Stop
+
+    st.sector_size = 4096; // Standard UFS LUN block size (falls back seamlessly via byte_len)
+    st.ufs_ready = 1;
+    true
+}
+
+fn ufs_rw_sectors(st: &mut StorageCtrlState, lba: u64, count: u32, is_write: bool, byte_len: usize) -> bool {
+    if st.ufs_ready == 0 || st.dma_virt.is_null() || st.dma_size < OFF_BOUNCE + 4096 {
+        return false;
+    }
+    let utrd = unsafe { st.dma_virt.add(OFF_UFS_UTRD) };
+    let ucd = unsafe { st.dma_virt.add(OFF_UFS_UCD) };
+    let ucd_phys = st.dma_phys + OFF_UFS_UCD as u64;
+    let buf_phys = st.dma_phys + OFF_BOUNCE as u64;
+
+    let cmd_dir: u32 = if is_write { 0x02 << 25 } else { 0x01 << 25 }; // DD: Host->Dev / Dev->Host
+    let dw0: u32 = (1 << 28) | cmd_dir | (1 << 24); // CT=UFS Storage, I=1
+    let cdb_op: u8 = if is_write { 0x2A } else { 0x28 }; // SCSI WRITE(10) / READ(10)
+    let xfer_blks = count.max(1).min(16) as u16;
+    let lba32 = (lba & 0xFFFF_FFFF) as u32;
+
+    unsafe {
+        zero_region(utrd, 32);
+        zero_region(ucd, 512);
+        // UTRD header (32 bytes)
+        core::ptr::write_volatile(utrd.cast::<u32>(), dw0);
+        core::ptr::write_volatile(utrd.add(8).cast::<u32>(), 0x0F); // OCS = invalid before completion
+        core::ptr::write_volatile(utrd.add(16).cast::<u32>(), ucd_phys as u32);
+        core::ptr::write_volatile(utrd.add(20).cast::<u32>(), (ucd_phys >> 32) as u32);
+        // Response UPIU offset (16 DW = 64B, len 16 DW), PRDT offset (32 DW = 128B, len 1 entry)
+        core::ptr::write_volatile(utrd.add(24).cast::<u32>(), (16u32 << 16) | 16);
+        core::ptr::write_volatile(utrd.add(28).cast::<u32>(), (32u32 << 16) | 1);
+
+        // Command UPIU at UCD + 0x00
+        core::ptr::write_volatile(ucd.add(0), 0x01); // Transaction Type = Command UPIU
+        core::ptr::write_volatile(ucd.add(1), if is_write { 0x20 } else { 0x40 }); // Flags (W / R)
+        core::ptr::write_volatile(ucd.add(2), 0x00); // LUN 0
+        core::ptr::write_volatile(ucd.add(3), 0x01); // Task tag
+        // Expected Data Transfer Length (big-endian at +12)
+        let dlen_be = (byte_len as u32).to_be_bytes();
+        core::ptr::copy_nonoverlapping(dlen_be.as_ptr(), ucd.add(12), 4);
+        // CDB READ(10)/WRITE(10) at +16
+        core::ptr::write_volatile(ucd.add(16), cdb_op);
+        let lba_be = lba32.to_be_bytes();
+        core::ptr::copy_nonoverlapping(lba_be.as_ptr(), ucd.add(18), 4);
+        let cnt_be = xfer_blks.to_be_bytes();
+        core::ptr::copy_nonoverlapping(cnt_be.as_ptr(), ucd.add(23), 2);
+
+        // PRDT entry 0 at UCD + 128 (16 bytes)
+        let prdt = ucd.add(128);
+        core::ptr::write_volatile(prdt.cast::<u32>(), buf_phys as u32);
+        core::ptr::write_volatile(prdt.add(4).cast::<u32>(), (buf_phys >> 32) as u32);
+        core::ptr::write_volatile(prdt.add(12).cast::<u32>(), byte_len.saturating_sub(1) as u32);
+    }
+
+    core::sync::atomic::fence(Ordering::SeqCst);
+    let _ = st.mmio.write_u32(UFSHCI_UTRLDBR, 1); // Ring Doorbell slot 0
+
+    let mut dl = PollDeadline::start_ms(50, 100_000);
+    loop {
+        let dbr = st.mmio.read_u32(UFSHCI_UTRLDBR).unwrap_or(1);
+        if (dbr & 1) == 0 {
+            let ocs = unsafe { core::ptr::read_volatile(utrd.add(8).cast::<u32>()) } & 0xFF;
+            return ocs == 0;
+        }
+        if !dl.step() {
+            st.quarantined = 1;
+            return false;
+        }
+    }
+}
+
 struct SyncStorageSlots(UnsafeCell<[StorageCtrlState; MAX_DRIVER_SLOTS]>);
 // SAFETY: Managed sequentially per slot across C-ABI block callbacks.
 unsafe impl Sync for SyncStorageSlots {}
@@ -704,6 +1041,21 @@ extern "C" fn blk_read_sectors(
         st.last_lba = lba;
         return AbiStatus::Ok as i32;
     }
+    if st.ufs_ready != 0 && !st.dma_virt.is_null() {
+        if !ufs_rw_sectors(st, lba, count, false, copy_len) {
+            return AbiStatus::InvalidRingOrStorage as i32;
+        }
+        unsafe { core::ptr::copy_nonoverlapping(st.dma_virt.add(OFF_BOUNCE), buf_ptr, copy_len) };
+        st.last_lba = lba;
+        return AbiStatus::Ok as i32;
+    }
+    if st.sdhci_ready != 0 {
+        if !sdhci_rw_sectors(st, lba, count, false, buf_ptr, copy_len) {
+            return AbiStatus::InvalidRingOrStorage as i32;
+        }
+        st.last_lba = lba;
+        return AbiStatus::Ok as i32;
+    }
     if st.mmio.is_valid() {
         let _ = st.mmio.read_u32(0x00);
     }
@@ -756,6 +1108,19 @@ extern "C" fn blk_write_sectors(
     }
     if st.ahci_ready != 0 {
         if !ahci_rw_sectors(st, lba, count, true, copy_len) {
+            return AbiStatus::InvalidRingOrStorage as i32;
+        }
+        return AbiStatus::Ok as i32;
+    }
+    if st.ufs_ready != 0 {
+        if !ufs_rw_sectors(st, lba, count, true, copy_len) {
+            return AbiStatus::InvalidRingOrStorage as i32;
+        }
+        return AbiStatus::Ok as i32;
+    }
+    if st.sdhci_ready != 0 {
+        let mut_ptr = buf_ptr as *mut u8;
+        if !sdhci_rw_sectors(st, lba, count, true, mut_ptr, copy_len) {
             return AbiStatus::InvalidRingOrStorage as i32;
         }
         return AbiStatus::Ok as i32;
@@ -862,11 +1227,12 @@ static STORAGE_OPS: SyncStorageOps = SyncStorageOps(UnsafeCell::new(BlockDeviceO
 }));
 
 fn is_storage_node(class_code: u8, subclass: u8, prog_if: u8, logical: DeviceClass) -> bool {
-    let exact_pci = class_code == PciClass::MASS_STORAGE
+    let exact_pci = (class_code == PciClass::MASS_STORAGE
         && (subclass == PciClass::STORAGE_NVME_SUB
             || subclass == PciClass::STORAGE_AHCI_SUB
             || subclass == PciClass::STORAGE_UFS_SUB
-            || subclass == PciClass::STORAGE_SCSI_SUB);
+            || subclass == PciClass::STORAGE_SCSI_SUB))
+        || (class_code == PCI_CLASS_SYSTEM_PERIPH && subclass == PCI_SUB_SDHCI);
     let _ = prog_if;
     exact_pci
         || logical == DeviceClass::StorageNvme
@@ -877,6 +1243,7 @@ fn is_storage_node(class_code: u8, subclass: u8, prog_if: u8, logical: DeviceCla
 fn bind_storage_controller_slot(
     slot_idx: usize,
     token: &CapabilityToken,
+    class_code: u8,
     subclass: u8,
 ) -> bool {
     if slot_idx >= MAX_DRIVER_SLOTS {
@@ -904,13 +1271,22 @@ fn bind_storage_controller_slot(
     }
     st.token = *token;
     st.mmio = mmio;
+    st.class_code = class_code;
     st.subclass = subclass;
     st.sector_size = 512;
     st.capacity_sectors = 81920;
     st.nvme_ready = 0;
     st.ahci_ready = 0;
+    st.sdhci_ready = 0;
+    st.ufs_ready = 0;
     if mmio.is_valid() {
-        if subclass == PciClass::STORAGE_NVME_SUB {
+        if class_code == PCI_CLASS_SYSTEM_PERIPH && subclass == PCI_SUB_SDHCI {
+            let _ = init_sdhci_controller(st);
+        } else if subclass == PciClass::STORAGE_UFS_SUB {
+            if !init_ufs_controller(st) {
+                let _ = init_sdhci_controller(st);
+            }
+        } else if subclass == PciClass::STORAGE_NVME_SUB {
             let _ = init_nvme_controller(st);
         } else if subclass == PciClass::STORAGE_AHCI_SUB {
             let _ = init_ahci_controller(st);
@@ -975,10 +1351,11 @@ pub extern "C" fn adm_module_init(
     while i < ncnt {
         let node = &prof.nodes[i];
         if node_matches_class(node, PciClass::MASS_STORAGE, PciClass::WILDCARD, PciClass::WILDCARD)
+            || node_matches_class(node, PCI_CLASS_SYSTEM_PERIPH, PCI_SUB_SDHCI, PciClass::WILDCARD)
             || is_storage_node(node.class_code, node.subclass, node.prog_if, node.logical_class)
         {
             let slot_idx = (bound as usize).min(MAX_DRIVER_SLOTS - 1);
-            if bind_storage_controller_slot(slot_idx, &node.cap, node.subclass) {
+            if bind_storage_controller_slot(slot_idx, &node.cap, node.class_code, node.subclass) {
                 bound = bound.saturating_add(1);
             }
         }
@@ -993,7 +1370,7 @@ pub extern "C" fn adm_module_init(
         let _ = KSVC.register_subsystem(SubsystemKind::Storage, ops_ref);
         let _ = KSVC.klog(
             KlogLevel::INFO,
-            b"[storage_nvme_ahci.adm] Bound class 0x01 storage controller & registered BlockDeviceOps.",
+            b"[storage_nvme_ahci.adm] Bound NVMe/AHCI/UFS/SDHCI storage controller & registered BlockDeviceOps.",
         );
     }
     bound
@@ -1050,7 +1427,7 @@ pub extern "C" fn abanto_drv_storage_entry(req_ptr: *mut DriverAbiRequest) -> i3
             let node = &prof.nodes[i];
             if is_storage_node(node.class_code, node.subclass, node.prog_if, node.logical_class) {
                 let slot_idx = (bound as usize).min(MAX_DRIVER_SLOTS - 1);
-                if bind_storage_controller_slot(slot_idx, &node.cap, node.subclass) {
+                if bind_storage_controller_slot(slot_idx, &node.cap, node.class_code, node.subclass) {
                     bound = bound.saturating_add(1);
                 }
             }
@@ -1102,12 +1479,12 @@ pub extern "C" fn abanto_drv_storage_entry(req_ptr: *mut DriverAbiRequest) -> i3
             req.result = AbiStatus::StaleHandle as i32;
             return req.result;
         }
-        let subclass = match req.hotplug.token.class {
-            c if c == DeviceClass::StorageAhci as u8 => PciClass::STORAGE_AHCI_SUB,
-            c if c == DeviceClass::StorageUfs as u8 => PciClass::STORAGE_UFS_SUB,
-            _ => PciClass::STORAGE_NVME_SUB,
+        let (class_code, subclass) = match req.hotplug.token.class {
+            c if c == DeviceClass::StorageAhci as u8 => (PciClass::MASS_STORAGE, PciClass::STORAGE_AHCI_SUB),
+            c if c == DeviceClass::StorageUfs as u8 => (PciClass::MASS_STORAGE, PciClass::STORAGE_UFS_SUB),
+            _ => (PciClass::MASS_STORAGE, PciClass::STORAGE_NVME_SUB),
         };
-        let ok = bind_storage_controller_slot(slot_idx, &req.hotplug.token, subclass);
+        let ok = bind_storage_controller_slot(slot_idx, &req.hotplug.token, class_code, subclass);
         let rc = if ok {
             SLOT_DRIVER_IDS[slot_idx].store(handle.raw(), Ordering::Release);
             if handle.generation() > SLOT_NEXT_GEN[slot_idx].load(Ordering::Acquire) {

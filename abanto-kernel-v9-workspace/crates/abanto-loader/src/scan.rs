@@ -8,7 +8,7 @@
 use abanto_abi::{
     ct_eq_32, hmac_sha256, sha256_digest, AcpiTableSummary, BootHandoff, BusType,
     CpuTopologySummary, DeviceBarResource, DeviceCategory, DeviceClass, DeviceLifecycleState,
-    DeviceResource, DiscoveryBusSource, HardwareNode, IsaKind, LiveDeviceRegistry, MemRegion,
+    DeviceResource, DiscoveryBusSource, FbInfo, HardwareNode, IsaKind, LiveDeviceRegistry, MemRegion,
     MmioBar, PciSegmentDesc, ResFlags, SavedHardwareProfile, UniversalDevice,
     UniversalDeviceSlot, AHWP9_MAGIC, LIVE_REGISTRY_MAGIC, LIVE_REGISTRY_VERSION,
     MAX_ACPI_TABLES, MAX_HARDWARE_NODES, MAX_MEM_REGIONS, MAX_MMIO_BARS, MAX_PCIE_SEGMENTS,
@@ -165,6 +165,7 @@ fn classify_pci(class_code: u8, subclass: u8, prog_if: u8) -> DeviceClass {
         (0x01, 0x08, _) => DeviceClass::StorageNvme,
         (0x01, 0x06, _) => DeviceClass::StorageAhci,
         (0x01, 0x09, _) => DeviceClass::StorageUfs,
+        (0x08, 0x05, _) => DeviceClass::StorageUfs, // SD/eMMC Host Controller (SDHCI)
         (0x0C, 0x03, 0x30) => DeviceClass::UsbXhci,
         (0x0C, 0x03, _) => DeviceClass::UsbHid,
         (0x09, _, _) => DeviceClass::UsbHid,
@@ -204,7 +205,7 @@ fn classify_compat_slice(compat: &[u8]) -> DeviceClass {
         DeviceClass::StorageNvme
     } else if slice_contains_any(compat, &[b"ahci", b"sata"]) {
         DeviceClass::StorageAhci
-    } else if slice_contains_any(compat, &[b"ufshc", b"ufs"]) {
+    } else if slice_contains_any(compat, &[b"ufshc", b"ufs", b"sdhci", b"mmc-pwrseq", b"sdmmc", b"emmc", b"mmc"]) {
         DeviceClass::StorageUfs
     } else if slice_contains_any(compat, &[b"virtio,mmio", b"ethernet", b"macb", b"gmac", b"emac"]) {
         DeviceClass::NetworkEth
@@ -555,6 +556,51 @@ fn scan_aml_for_hid_devices(aml_ptr: *const u8, aml_len: usize, handoff: &mut Bo
     }
 }
 
+const MAX_DISCOVERED_CPUS: usize = 32;
+struct SyncCpuIds(core::cell::UnsafeCell<[u64; MAX_DISCOVERED_CPUS]>);
+// SAFETY: Populated sequentially during boot discovery before SMP startup.
+unsafe impl Sync for SyncCpuIds {}
+
+static DISCOVERED_CPU_IDS: SyncCpuIds = SyncCpuIds(core::cell::UnsafeCell::new([0u64; MAX_DISCOVERED_CPUS]));
+static DISCOVERED_CPU_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+// 0 = unknown, 1 = smc, 2 = hvc
+static PSCI_CONDUIT_MODE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+fn record_cpu_hw_id(hw_id: u64) {
+    let n = DISCOVERED_CPU_COUNT.load(core::sync::atomic::Ordering::Acquire);
+    if n >= MAX_DISCOVERED_CPUS {
+        return;
+    }
+    // SAFETY: Single-core firmware discovery phase.
+    let arr = unsafe { &mut *DISCOVERED_CPU_IDS.0.get() };
+    let mut i = 0usize;
+    while i < n {
+        if arr[i] == hw_id {
+            return;
+        }
+        i += 1;
+    }
+    arr[n] = hw_id;
+    DISCOVERED_CPU_COUNT.store(n + 1, core::sync::atomic::Ordering::Release);
+}
+
+pub fn discovered_cpu_hw_ids() -> &'static [u64] {
+    let n = DISCOVERED_CPU_COUNT
+        .load(core::sync::atomic::Ordering::Acquire)
+        .min(MAX_DISCOVERED_CPUS);
+    // SAFETY: Read-only slice of entries populated during boot discovery.
+    unsafe { core::slice::from_raw_parts((*DISCOVERED_CPU_IDS.0.get()).as_ptr(), n) }
+}
+
+#[allow(dead_code)]
+pub fn psci_uses_hvc() -> Option<bool> {
+    match PSCI_CONDUIT_MODE.load(core::sync::atomic::Ordering::Acquire) {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
+
 fn parse_madt_subtables(tbl_ptr: *const u8, tlen: usize, hdr_size: usize, prof: &mut SavedHardwareProfile) {
     let mut off = hdr_size + 8;
     let mut cpu_cnt: u16 = 0;
@@ -567,20 +613,26 @@ fn parse_madt_subtables(tbl_ptr: *const u8, tlen: usize, hdr_size: usize, prof: 
         }
         match rtype {
             0 if rlen >= 8 => {
+                let apic_id = unsafe { *tbl_ptr.add(off + 3) } as u64;
                 let flags = unsafe { read_unaligned(tbl_ptr.add(off + 4).cast::<u32>()) };
                 if (flags & 0x3) != 0 {
+                    record_cpu_hw_id(apic_id);
                     cpu_cnt = cpu_cnt.saturating_add(1);
                 }
             }
             9 if rlen >= 16 => {
+                let x2apic_id = unsafe { read_unaligned(tbl_ptr.add(off + 4).cast::<u32>()) } as u64;
                 let flags = unsafe { read_unaligned(tbl_ptr.add(off + 8).cast::<u32>()) };
                 if (flags & 0x3) != 0 {
+                    record_cpu_hw_id(x2apic_id);
                     cpu_cnt = cpu_cnt.saturating_add(1);
                 }
             }
             11 if rlen >= 80 => {
                 let flags = unsafe { read_unaligned(tbl_ptr.add(off + 12).cast::<u32>()) };
+                let mpidr = unsafe { read_unaligned(tbl_ptr.add(off + 68).cast::<u64>()) };
                 if (flags & 0x1) != 0 {
+                    record_cpu_hw_id(mpidr);
                     cpu_cnt = cpu_cnt.saturating_add(1);
                 }
             }
@@ -589,7 +641,9 @@ fn parse_madt_subtables(tbl_ptr: *const u8, tlen: usize, hdr_size: usize, prof: 
             }
             24 if rlen >= 36 => {
                 let flags = unsafe { read_unaligned(tbl_ptr.add(off + 4).cast::<u32>()) };
+                let hart_id = unsafe { read_unaligned(tbl_ptr.add(off + 12).cast::<u64>()) };
                 if (flags & 0x1) != 0 {
+                    record_cpu_hw_id(hart_id);
                     cpu_cnt = cpu_cnt.saturating_add(1);
                 }
             }
@@ -782,6 +836,13 @@ struct DtbNodeScope {
     bus_start: u8,
     bus_end: u8,
     is_i2c_child: bool,
+    is_psci: bool,
+    is_simple_fb: bool,
+    fb_width: u32,
+    fb_height: u32,
+    fb_stride_bytes: u32,
+    cpu_hw_id: u64,
+    has_cpu_hw_id: bool,
     i2c_slave_addr: u16,
     hid_descr_addr: u16,
 }
@@ -814,6 +875,13 @@ impl DtbNodeScope {
             bus_start: 0,
             bus_end: 255,
             is_i2c_child: false,
+            is_psci: false,
+            is_simple_fb: false,
+            fb_width: 0,
+            fb_height: 0,
+            fb_stride_bytes: 0,
+            cpu_hw_id: 0,
+            has_cpu_hw_id: false,
             i2c_slave_addr: 0,
             hid_descr_addr: 0,
         }
@@ -1061,6 +1129,51 @@ fn parse_dtb_full(dtb_phys: u64, handoff: &mut BootHandoff, prof: &mut SavedHard
 
                     if sc.is_cpu && sc.name.starts_with(b"cpu@") {
                         cpu_cnt = cpu_cnt.saturating_add(1);
+                        if sc.has_cpu_hw_id {
+                            record_cpu_hw_id(sc.cpu_hw_id);
+                        } else {
+                            record_cpu_hw_id((cpu_cnt - 1) as u64);
+                        }
+                    }
+                    if sc.is_memory && !sc.is_reserved_mem && sc.reg_count > 0 {
+                        let mut mr = 0usize;
+                        while mr < (sc.reg_count as usize) && handoff.region_count < handoff.regions.len() {
+                            let r = sc.regs[mr];
+                            if r.size > 0 {
+                                handoff.regions[handoff.region_count] = MemRegion {
+                                    base: r.phys_addr,
+                                    length: r.size,
+                                    kind: 1, // usable RAM from DTB
+                                    _pad: 0,
+                                };
+                                handoff.region_count += 1;
+                            }
+                            mr += 1;
+                        }
+                    }
+                    if sc.is_simple_fb && reg0_base != 0 && handoff.fb.phys_addr == 0 {
+                        let w = sc.fb_width;
+                        let h = sc.fb_height;
+                        let stride_px = if sc.fb_stride_bytes >= 4 {
+                            sc.fb_stride_bytes / 4
+                        } else {
+                            w
+                        };
+                        let fb_sz = if reg0_size > 0 {
+                            reg0_size
+                        } else {
+                            (stride_px as u64).saturating_mul(h as u64).saturating_mul(4)
+                        };
+                        if w > 0 && h > 0 && fb_sz > 0 {
+                            handoff.fb = FbInfo {
+                                phys_addr: reg0_base,
+                                size_bytes: fb_sz,
+                                width: w,
+                                height: h,
+                                stride_pixels: stride_px,
+                                pixel_format: 1, // BGRX/XRGB32
+                            };
+                        }
                     }
                     if sc.is_intc && reg0_base != 0 && prof.intc_base == 0 {
                         prof.intc_base = reg0_base;
@@ -1112,9 +1225,18 @@ fn parse_dtb_full(dtb_phys: u64, handoff: &mut BootHandoff, prof: &mut SavedHard
                             udev.bars = sc.regs;
                             udev.subsystem_id = sc.i2c_slave_addr;
                             udev.subsystem_vendor_id = sc.hid_descr_addr;
+                            let compat_sl = &sc.compat[..sc.compat_len];
                             if sc.i2c_slave_addr != 0 || sc.hid_descr_addr != 0 {
                                 udev.class_code = 0x09;
                                 udev.subclass = 0x04;
+                                udev.prog_if = 0x01;
+                            } else if slice_contains_any(compat_sl, &[b"sdhci", b"mmc-pwrseq", b"sdmmc", b"emmc", b"mmc"]) {
+                                udev.class_code = 0x08;
+                                udev.subclass = 0x05;
+                                udev.prog_if = 0x01;
+                            } else if slice_contains_any(compat_sl, &[b"ufshc", b"ufs"]) {
+                                udev.class_code = 0x01;
+                                udev.subclass = 0x09;
                                 udev.prog_if = 0x01;
                             } else if cls == DeviceClass::I2cBus {
                                 udev.class_code = 0x0C;
@@ -1207,10 +1329,37 @@ fn parse_dtb_full(dtb_phys: u64, handoff: &mut BootHandoff, prof: &mut SavedHard
                         if slice_contains_any(sl, &[b"hid-over-i2c", b"i2c-hid-of"]) {
                             top.is_i2c_child = true;
                         }
+                        if slice_contains_any(sl, &[b"arm,psci"]) {
+                            top.is_psci = true;
+                        }
+                        if slice_contains_any(sl, &[b"simple-framebuffer"]) {
+                            top.is_simple_fb = true;
+                        }
+                    } else if top.is_psci && cstr_eq_bounded(str_ptr, str_avail, b"method") && plen > 0 {
+                        let sl = unsafe { core::slice::from_raw_parts(val_ptr, plen) };
+                        if slice_contains_any(sl, &[b"hvc"]) {
+                            PSCI_CONDUIT_MODE.store(2, core::sync::atomic::Ordering::Release);
+                        } else if slice_contains_any(sl, &[b"smc"]) {
+                            PSCI_CONDUIT_MODE.store(1, core::sync::atomic::Ordering::Release);
+                        }
+                    } else if top.is_simple_fb && cstr_eq_bounded(str_ptr, str_avail, b"width") && plen == 4 {
+                        top.fb_width = u32::from_be(unsafe { read_unaligned(val_ptr.cast::<u32>()) });
+                    } else if top.is_simple_fb && cstr_eq_bounded(str_ptr, str_avail, b"height") && plen == 4 {
+                        top.fb_height = u32::from_be(unsafe { read_unaligned(val_ptr.cast::<u32>()) });
+                    } else if top.is_simple_fb && cstr_eq_bounded(str_ptr, str_avail, b"stride") && plen == 4 {
+                        top.fb_stride_bytes = u32::from_be(unsafe { read_unaligned(val_ptr.cast::<u32>()) });
                     } else if cstr_eq_bounded(str_ptr, str_avail, b"hid-descr-addr") && plen == 4 {
                         top.hid_descr_addr = (u32::from_be(unsafe { read_unaligned(val_ptr.cast::<u32>()) }) & 0xFFFF) as u16;
                     } else if cstr_eq_bounded(str_ptr, str_avail, b"reg") {
-                        if top.is_i2c_child && plen == 4 {
+                        if top.is_cpu && plen >= 4 {
+                            let id = if plen >= 8 {
+                                read_be_cells(val_ptr, 0, 2)
+                            } else {
+                                read_be_cells(val_ptr, 0, 1)
+                            };
+                            top.cpu_hw_id = id;
+                            top.has_cpu_hw_id = true;
+                        } else if top.is_i2c_child && plen == 4 {
                             let slave = u32::from_be(unsafe { read_unaligned(val_ptr.cast::<u32>()) });
                             top.i2c_slave_addr = (slave & 0x03FF) as u16;
                         } else {
