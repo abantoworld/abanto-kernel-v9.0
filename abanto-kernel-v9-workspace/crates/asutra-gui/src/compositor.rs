@@ -30,6 +30,12 @@ use crate::layout::{
 };
 use crate::personalize::{
     PersonalizeState, ThemeId, DESKTOP_LAYOUT_XML, LAUNCHER_LAYOUT_XML, PANEL_LAYOUT_XML,
+    PLASMA_3D_THEME_XML,
+};
+use crate::raster3d::{
+    draw_centered_text_shadow, draw_icon_3d, draw_shadow_3d, draw_text_shadow,
+    draw_twilight_wallpaper_3d, fill_beveled_tile_3d, fill_glass_panel_3d, fill_rounded_grad,
+    stroke_rounded_rect, Icon3dKind,
 };
 use crate::trash::{TrashRegistry, MAX_TRASH_ENTRIES};
 use crate::window::{
@@ -37,19 +43,21 @@ use crate::window::{
     COMMAND_COUNT, MAX_WINDOWS, PALETTE_ITEMS, PALETTE_ROW_H, PALETTE_VISIBLE_ROWS,
 };
 use crate::xml_ui::{
-    eval_xml_ui, parse_desktop_xml, parse_launcher_xml, parse_panel_xml, XmlActionHit,
-    XmlDesktopSpec, XmlDrawNode, XmlLauncherSpec, XmlPanelSpec, XmlTagKind, MAX_XML_ACTIONS,
+    eval_xml_ui, parse_desktop_xml, parse_launcher_xml, parse_panel_xml, parse_plasma_3d_xml,
+    Plasma3dSpec, XmlActionHit, XmlDesktopSpec, XmlDrawNode, XmlLauncherSpec, XmlPanelSpec,
+    XmlTagKind, MAX_XML_ACTIONS,
 };
 use abanto_abi::{
     apm_pack_name24, apm_unpack_name24, CapPerm, DesktopShortcutEntry, DeviceClass, DeviceEvent,
     DriverHandle, FbInfo, IpcMessage, IsaKind, KernelTelemetryView, PowerAction, PowerState,
     SpscRing, ABI_OP_ATTACH_APP_SURFACE, ABI_OP_POWER_STATE, APM_FLAG_APP,
     APM_FLAG_CREATE_SHORTCUT, APM_FLAG_DRIVER, APM_FLAG_SHORTCUT_REMOVE, APM_IPC_OP_INSTALL,
-    APM_IPC_OP_SHORTCUT_UPDATE, APM_MAX_SHORTCUTS, APP_IPC_OP_LAUNCH_APP,
+    APM_IPC_OP_SHORTCUT_UPDATE, APM_MAX_SHORTCUTS, APP_IPC_OP_BG_COLOR, APP_IPC_OP_CAP_TOGGLE,
+    APP_IPC_OP_DRIVER_DISABLE, APP_IPC_OP_DRIVER_RELOAD, APP_IPC_OP_LAUNCH_APP,
     APP_IPC_OP_LAUNCH_WIZARD, APP_IPC_OP_NAV_URL, APP_IPC_OP_THEME_CYCLE, APP_IPC_OP_VFS_SYNC,
     HID_OP_HEARTBEAT, HID_OP_HOTPLUG, HID_OP_KEY, HID_OP_MOUSE, HID_OP_SCROLL, HID_OP_TOUCHPAD,
-    INVALID_DRIVER_ID, KEY_EXT_BACKSPACE, KEY_EXT_DOWN, KEY_EXT_ENTER, KEY_EXT_ESC, KEY_EXT_UP,
-    KEY_MOD_ALT, KEY_MOD_CTRL, MAX_DRIVER_SLOTS, MAX_TELEMETRY_NODES,
+    INVALID_DRIVER_ID, KEY_EXT_BACKSPACE, KEY_EXT_DOWN, KEY_EXT_ENTER, KEY_EXT_ESC, KEY_EXT_SUPER,
+    KEY_EXT_UP, KEY_MOD_ALT, KEY_MOD_CTRL, MAX_DRIVER_SLOTS, MAX_TELEMETRY_NODES,
 };
 pub use abanto_abi::GUI_IPC_OP_POWER_EVENT;
 use core::cell::UnsafeCell;
@@ -228,6 +236,7 @@ struct CompositorState {
     desktop_spec: XmlDesktopSpec,
     panel_spec: XmlPanelSpec,
     launcher_spec: XmlLauncherSpec,
+    plasma_spec: Plasma3dSpec,
     launcher: LauncherState,
     wm: WindowManager,
     personalize: PersonalizeState,
@@ -286,6 +295,7 @@ impl SetupWizardState {
         self.install_dispatched = false;
     }
 
+    #[allow(dead_code)]
     fn name_bytes(&self) -> &[u8] {
         &self.name[..(self.name_len as usize).min(24)]
     }
@@ -315,6 +325,7 @@ impl DesktopContextMenu {
         }
     }
 
+    #[allow(dead_code)]
     fn name_bytes(&self) -> &[u8] {
         &self.target_name[..(self.target_len as usize).min(24)]
     }
@@ -357,6 +368,7 @@ static COMP: SyncCompositor = SyncCompositor(UnsafeCell::new(CompositorState {
     desktop_spec: XmlDesktopSpec::empty(),
     panel_spec: XmlPanelSpec::empty(),
     launcher_spec: XmlLauncherSpec::empty(),
+    plasma_spec: Plasma3dSpec::default_spec(),
     launcher: LauncherState::new(),
     wm: WindowManager::new(),
     personalize: PersonalizeState::new(),
@@ -465,6 +477,8 @@ fn launch_app_by_name(st: &mut CompositorState, name: &[u8]) {
         dispatch_app_action(st, b"app:firefox");
     } else if names_eq_ci_gui(name, b"filemanager.aep") {
         dispatch_app_action(st, b"app:explorer");
+    } else if names_eq_ci_gui(name, b"settings.aep") {
+        dispatch_app_action(st, b"app:settings");
     } else {
         let _ = st.wm.find_or_focus_kind(WindowKind::ApmCenter, st.personalize.shell);
     }
@@ -595,9 +609,32 @@ pub fn init(fb: &FbInfo) {
     st.prev_buttons = 0;
     st.personalize = PersonalizeState::new();
     st.personalize.apply_theme(ThemeId::BreezeDark);
+    let plasma = parse_plasma_3d_xml(PLASMA_3D_THEME_XML);
+    st.plasma_spec = plasma;
     st.desktop_spec = parse_desktop_xml(DESKTOP_LAYOUT_XML, &st.personalize.theme);
     st.panel_spec = parse_panel_xml(PANEL_LAYOUT_XML, &st.personalize.theme);
+    st.panel_spec.height = plasma.taskbar_h;
+    st.panel_spec.bg = plasma.taskbar_bg;
+    st.panel_spec.alpha = plasma.taskbar_alpha;
+    st.panel_spec.accent = plasma.active_underline;
     st.launcher_spec = parse_launcher_xml(LAUNCHER_LAYOUT_XML, &st.personalize.theme);
+    st.launcher_spec.width = plasma.launcher_w;
+    st.launcher_spec.height = plasma.launcher_h;
+    st.launcher_spec.sidebar_pct = ((plasma.sidebar_w * 100) / plasma.launcher_w.max(1)).clamp(24, 38);
+    st.launcher_spec.bg = plasma.launcher_bg;
+    st.launcher_spec.body_bg = 0xFF12_141A;
+    st.launcher_spec.alpha = plasma.launcher_alpha;
+    st.launcher_spec.border = plasma.launcher_border;
+    st.launcher_spec.accent = plasma.active_underline;
+    st.launcher_spec.user = plasma.user;
+    st.launcher_spec.user_len = plasma.user_len;
+    st.launcher_spec.placeholder = plasma.placeholder;
+    st.launcher_spec.placeholder_len = plasma.placeholder_len;
+    if plasma.cat_count > 0 {
+        st.launcher_spec.cat_count = plasma.cat_count;
+        st.launcher_spec.categories = plasma.categories;
+        st.launcher_spec.cat_lens = plasma.cat_lens;
+    }
     st.launcher = LauncherState::new();
     st.shaders = [
         build_glass_sdf_shader(st.personalize.corner_radius),
@@ -911,6 +948,21 @@ fn execute_launch_target(st: &mut CompositorState, target: AppLaunchTarget) {
     let paradigm = st.personalize.shell;
     match target {
         AppLaunchTarget::OpenWindow(kind) => {
+            let pkg_name: Option<&[u8]> = match kind {
+                WindowKind::Terminal => Some(b"terminal.aep"),
+                WindowKind::Firefox => Some(b"firefox.aep"),
+                WindowKind::Explorer => Some(b"filemanager.aep"),
+                WindowKind::Personalize => Some(b"settings.aep"),
+                _ => None,
+            };
+            if let Some(name) = pkg_name {
+                let mut msg = IpcMessage::empty();
+                msg.src_pid = 3;
+                msg.dst_pid = 1;
+                msg.opcode = APP_IPC_OP_LAUNCH_APP;
+                msg.payload = apm_pack_name24(name);
+                let _ = IPC_TX_RING.push(msg);
+            }
             let _ = st.wm.find_or_focus_kind(kind, paradigm);
         }
         AppLaunchTarget::ToggleOverview => {
@@ -1458,6 +1510,18 @@ fn handle_pointer_down(st: &mut CompositorState, px: i32, py: i32) {
             if launch_btn.contains(px, py) {
                 emit_ipc_event(GUI_IPC_OP_AEP_LAUNCH, aep_loader::app_count() as u64, 0);
             }
+        } else if w.kind == WindowKind::Personalize && w.aep_slot >= 0 {
+            let rel_x = (px - (w.rect.x + 2)).max(0) as u64;
+            let rel_y = (py - (w.rect.y + TITLE_H + 1)).max(0) as u64;
+            let mut msg = IpcMessage::empty();
+            msg.src_pid = 3;
+            msg.dst_pid = 8;
+            msg.opcode = HID_OP_MOUSE;
+            msg.arg0 = rel_x;
+            msg.arg1 = rel_y;
+            msg.payload[0] = 1u64 << 32;
+            let _ = IPC_TX_RING.push(msg);
+            st.wm.damage.mark_dirty(w.rect);
         }
         return;
     }
@@ -1632,7 +1696,26 @@ pub fn process_hid_ring(ring: &SpscRing<IpcMessage, 64>) -> bool {
             st.personalize.apply_theme(next);
             st.wm.damage.mark_full();
             dirty = true;
-        } else if msg.opcode == APP_IPC_OP_VFS_SYNC || msg.opcode == APP_IPC_OP_NAV_URL {
+        } else if msg.opcode == APP_IPC_OP_BG_COLOR {
+            let col = (msg.arg0 & 0xFFFF_FFFF) as u32 | 0xFF00_0000;
+            st.personalize.theme.wallpaper_top = col;
+            st.personalize.theme.wallpaper_mid = lerp_argb(col, 0xFF0B_1220, 96, 255);
+            st.personalize.theme.wallpaper_bot = lerp_argb(col, 0xFF02_0617, 160, 255);
+            st.wm.damage.mark_full();
+            dirty = true;
+        } else if msg.opcode == APP_IPC_OP_CAP_TOGGLE {
+            let (nbuf, nlen) = apm_unpack_name24(msg.payload);
+            let new_caps = (msg.arg0 & 0xFFFF_FFFF) as u32;
+            if nlen > 0 {
+                aep_loader::set_surface_caps(&nbuf[..nlen], new_caps);
+            }
+            st.wm.damage.mark_full();
+            dirty = true;
+        } else if msg.opcode == APP_IPC_OP_DRIVER_RELOAD
+            || msg.opcode == APP_IPC_OP_DRIVER_DISABLE
+            || msg.opcode == APP_IPC_OP_VFS_SYNC
+            || msg.opcode == APP_IPC_OP_NAV_URL
+        {
             st.wm.damage.mark_full();
             dirty = true;
         } else if msg.opcode == APP_IPC_OP_LAUNCH_WIZARD {
@@ -1674,7 +1757,7 @@ pub fn process_hid_ring(ring: &SpscRing<IpcMessage, 64>) -> bool {
                 st.wm.palette.open = !st.wm.palette.open;
                 st.wm.palette.clear();
                 st.wm.damage.mark_full();
-            } else if (alt || ctrl) && ch == b' ' {
+            } else if ext_kc == KEY_EXT_SUPER || ((alt || ctrl) && ch == b' ') {
                 st.launcher.open = !st.launcher.open;
                 if st.launcher.open {
                     st.launcher.clear_query();
@@ -2154,6 +2237,10 @@ fn draw_firefox_window(fb: &FbInfo, win: &Window, tel: &KernelTelemetryView, st:
 
 fn draw_personalize_window(fb: &FbInfo, win: &Window, st: &mut CompositorState, focused: bool) {
     draw_window_chrome(fb, win, st, focused);
+    if win.aep_slot >= 0 && blit_aep_surface(fb, win, win.aep_slot as usize) {
+        st.xml_action_count = 0;
+        return;
+    }
     let inner = Rect::new(win.rect.x + 8, win.rect.y + TITLE_H + 6, win.rect.w - 16, win.rect.h - TITLE_H - 14);
     let xml = st.personalize.build_settings_xml();
     let theme = st.personalize.theme;
@@ -2573,6 +2660,45 @@ fn format_two_digits(val: u64, dst: &mut LineFmt) {
     dst.push_byte(b'0' + (val % 10) as u8);
 }
 
+fn desktop_icon_kind(action: &[u8]) -> Icon3dKind {
+    if action == b"app:notes" {
+        Icon3dKind::DocText
+    } else if action == b"app:firefox" {
+        Icon3dKind::Firefox
+    } else if action == b"app:explorer" {
+        Icon3dKind::FileManager
+    } else if action == b"app:terminal" {
+        Icon3dKind::Terminal
+    } else if action == b"app:trash" {
+        Icon3dKind::Trash
+    } else if action == b"app:telemetry" {
+        Icon3dKind::SysMonitor
+    } else if action == b"app:settings" {
+        Icon3dKind::Settings
+    } else {
+        Icon3dKind::AppStore
+    }
+}
+
+fn launcher_app_icon_kind(idx: usize) -> Icon3dKind {
+    match idx {
+        0 => Icon3dKind::FileManager,
+        1 => Icon3dKind::Terminal,
+        2 => Icon3dKind::Firefox,
+        3 => Icon3dKind::SysMonitor,
+        4 => Icon3dKind::Settings,
+        5 => Icon3dKind::AppStore,
+        6 => Icon3dKind::Trash,
+        7 => Icon3dKind::Overview3d,
+        8 => Icon3dKind::DocText,
+        9 => Icon3dKind::Brave,
+        10 => Icon3dKind::ThemePalette,
+        11 => Icon3dKind::AutoTile,
+        12 => Icon3dKind::ShellMode,
+        _ => Icon3dKind::DocsHelp,
+    }
+}
+
 fn draw_desktop_icons(fb: &FbInfo, st: &CompositorState) {
     if !st.personalize.shell.has_breeze_panel() || st.wm.overview_open || st.wm.active_workspace != 0 {
         return;
@@ -2586,28 +2712,24 @@ fn draw_desktop_icons(fb: &FbInfo, st: &CompositorState) {
         let r = desktop_icon_rect(&st.desktop_spec, sh, ph, i);
         let selected = st.launcher.selected_desktop_icon == i as i8;
         if selected {
-            fill_rounded_rect_raw(fb, r, 5, st.desktop_spec.accent, 68);
-            stroke_rect_raw(fb, r, st.desktop_spec.accent);
+            fill_glass_panel_3d(fb, r, 7, 0xFF2B_5B84, 118, 0xFF60_A5FA, 210, 0xFFFF_FFFF, 64, 6);
         }
-        let tile = Rect::new(r.x + (r.w - 40) / 2, r.y + 4, 40, 40);
-        fill_rounded_rect_raw(fb, tile, 6, ic.bg, 232);
-        stroke_rect_raw(fb, tile, ic.border);
-        fill_rect_raw(fb, Rect::new(tile.x + 2, tile.y + 2, tile.w - 4, 3), ic.border, 220);
-
-        let badge = &ic.badge[..(ic.badge_len as usize).min(ic.badge.len())];
-        draw_centered_text(fb, tile, tile.y + 17, badge, st.desktop_spec.fg);
+        let tile = Rect::new(r.x + (r.w - 44) / 2, r.y + 4, 44, 44);
+        draw_shadow_3d(fb, tile, 8, 10);
+        let act = &ic.action[..(ic.action_len as usize).min(ic.action.len())];
+        draw_icon_3d(fb, tile, desktop_icon_kind(act), st.desktop_spec.fg, ic.border);
 
         let lbl = &ic.label[..(ic.label_len as usize).min(ic.label.len())];
-        draw_centered_text(fb, r, r.y + 49, lbl, st.desktop_spec.fg);
+        draw_centered_text_shadow(fb, r, r.y + 52, lbl, 0xFFF8_FAFC, 210);
 
         if ic.sublabel_len > 0 {
             let sub = &ic.sublabel[..(ic.sublabel_len as usize).min(ic.sublabel.len())];
-            draw_centered_text(fb, r, r.y + 61, sub, st.desktop_spec.muted);
+            draw_centered_text_shadow(fb, r, r.y + 64, sub, 0xFFCB_D5E1, 190);
         }
         i += 1;
     }
 
-    // Dynamic Desktop Shortcuts created by Wizard / apm / context menu
+    // Dynamic Desktop Shortcuts created by Wizard / `apm install --shortcut`
     let mut ord = 0usize;
     let mut si = 0usize;
     while si < APM_MAX_SHORTCUTS {
@@ -2616,17 +2738,17 @@ fn draw_desktop_icons(fb: &FbInfo, st: &CompositorState) {
             let r = dynamic_shortcut_rect(st, sh, ph, ord);
             let selected = st.selected_shortcut == si as i8;
             if selected {
-                fill_rounded_rect_raw(fb, r, 5, st.desktop_spec.accent, 78);
-                stroke_rect_raw(fb, r, st.desktop_spec.accent);
+                fill_glass_panel_3d(fb, r, 7, 0xFF2B_5B84, 128, 0xFF60_A5FA, 220, 0xFFFF_FFFF, 72, 6);
             }
-            let tile = Rect::new(r.x + (r.w - 40) / 2, r.y + 4, 40, 40);
-            let bg = if sc.icon_kind == 1 { 0xFF0F_3D3E } else { 0xFF1E_293B };
-            let bdr = if sc.icon_kind == 1 { 0xFF10_B981 } else { 0xFF38_BDF8 };
-            fill_rounded_rect_raw(fb, tile, 6, bg, 236);
-            stroke_rect_raw(fb, tile, bdr);
-            let badge: &[u8] = if sc.icon_kind == 1 { b"DRV" } else { b"APP" };
-            draw_centered_text(fb, tile, tile.y + 17, badge, st.desktop_spec.fg);
-            draw_centered_text(fb, r, r.y + 49, sc.name_bytes(), st.desktop_spec.fg);
+            let tile = Rect::new(r.x + (r.w - 44) / 2, r.y + 4, 44, 44);
+            let icon_kind = if sc.icon_kind == 1 {
+                Icon3dKind::Settings
+            } else {
+                Icon3dKind::AppStore
+            };
+            draw_shadow_3d(fb, tile, 8, 12);
+            draw_icon_3d(fb, tile, icon_kind, 0xFFF8_FAFC, 0xFF38_BDF8);
+            draw_centered_text_shadow(fb, r, r.y + 52, sc.name_bytes(), 0xFFF8_FAFC, 210);
             ord += 1;
         }
         si += 1;
@@ -2857,26 +2979,36 @@ fn draw_breeze_tray_glyph(fb: &FbInfo, r: Rect, kind_idx: usize, active: bool, a
 fn draw_breeze_panel(fb: &FbInfo, st: &CompositorState) {
     let sw = fb.width as i32;
     let sh = fb.height as i32;
+    let pl = &st.plasma_spec;
     let ph = st.panel_spec.height;
     let bar = breeze_panel_rect(sw, sh, ph);
 
-    fill_rect_raw(fb, bar, st.panel_spec.bg, st.panel_spec.alpha);
-    fill_rect_raw(fb, Rect::new(bar.x, bar.y, bar.w, 1), st.panel_spec.border, 255);
+    // 42px Alpha-blended glassmorphism taskbar with elevation_3d shadow & 1px #FFFFFF25 highlight
+    fill_glass_panel_3d(
+        fb,
+        bar,
+        0,
+        pl.taskbar_bg,
+        pl.taskbar_alpha,
+        0xFF2D_3748,
+        140,
+        pl.taskbar_highlight,
+        pl.taskbar_highlight_alpha,
+        pl.taskbar_elevation,
+    );
 
-    // 1. Left App Launcher button
+    // 1. Beveled 3D Start Button (`abanto_logo_3d`)
     let lbtn = breeze_launcher_btn_rect(sh, ph);
     if st.launcher.open {
-        fill_rounded_rect_raw(fb, lbtn, 4, st.panel_spec.accent, 85);
-        stroke_rect_raw(fb, lbtn, st.panel_spec.accent);
-        fill_rect_raw(fb, Rect::new(lbtn.x + 3, lbtn.bottom() - 3, lbtn.w - 6, 3), st.panel_spec.accent, 255);
+        fill_beveled_tile_3d(fb, lbtn, 6, 0xFF25_63EB, 0xFF1E_3A8A, pl.active_underline, 240, true);
+        fill_rect_raw(fb, Rect::new(lbtn.x + 4, lbtn.bottom() - 2, lbtn.w - 8, 2), pl.active_underline, 255);
     } else {
-        fill_rounded_rect_raw(fb, lbtn, 4, st.panel_spec.border, 190);
-        stroke_rect_raw(fb, lbtn, st.panel_spec.border);
+        fill_beveled_tile_3d(fb, lbtn, 6, 0xFF26_2C38, 0xFF16_1A22, 0xFF4A_5568, 220, false);
     }
-    let lbadge = &st.panel_spec.launcher_badge[..(st.panel_spec.launcher_badge_len as usize).min(8)];
-    draw_centered_text(fb, lbtn, lbtn.y + (lbtn.h - 8) / 2, lbadge, st.panel_spec.accent);
+    let logo_r = Rect::new(lbtn.x + 4, lbtn.y + 4, (lbtn.w - 8).max(16), (lbtn.h - 8).max(16));
+    draw_icon_3d(fb, logo_r, Icon3dKind::AbantoLogo, 0xFFF8_FAFC, pl.active_underline);
 
-    // 2. Pinned & Running Task Icons with active bottom #3DAEE9 indicator bar
+    // 2. Pinned & Running Task Apps with active `#3B82F6` underline
     let task_cnt = st.panel_spec.task_count;
     let mut ti = 0usize;
     while ti < task_cnt {
@@ -2905,47 +3037,49 @@ fn draw_breeze_panel(fb: &FbInfo, st: &CompositorState) {
         }
 
         if is_focused {
-            fill_rounded_rect_raw(fb, tr, 4, st.panel_spec.border, 235);
+            fill_beveled_tile_3d(fb, tr, 5, 0xFF2E_3748, 0xFF1E_2430, 0xFF4B_5563, 215, true);
         } else if is_open {
-            fill_rounded_rect_raw(fb, tr, 4, st.panel_spec.border, 130);
+            fill_rounded_grad(fb, tr, 5, 0xFF24_2B36, 0xFF1A_1F28, 165);
         }
         if is_open {
             let bar_h = if is_focused { 3 } else { 2 };
             fill_rect_raw(
                 fb,
-                Rect::new(tr.x + 4, tr.bottom() - bar_h, tr.w - 8, bar_h),
-                st.panel_spec.accent,
+                Rect::new(tr.x + 6, tr.bottom() - bar_h, tr.w - 12, bar_h),
+                pl.active_underline,
                 255,
             );
         }
 
-        let badge = &task.badge[..(task.badge_len as usize).min(task.badge.len())];
         let label = &task.label[..(task.label_len as usize).min(task.label.len())];
+        let icon_r = Rect::new(tr.x + 6, tr.y + (tr.h - 22) / 2, 22, 22);
         if tr.w >= 92 {
-            fill_rounded_rect_raw(fb, Rect::new(tr.x + 6, tr.y + 8, 22, tr.h - 16), 3, 0xFF1B_1E20, 220);
-            draw_text_fit(fb, tr.x + 8, tr.y + (tr.h - 8) / 2, 20, badge, st.panel_spec.accent);
-            draw_text_fit(
+            draw_icon_3d(fb, icon_r, desktop_icon_kind(act), st.panel_spec.fg, pl.active_underline);
+            draw_text_shadow(
                 fb,
-                tr.x + 32,
+                tr.x + 33,
                 tr.y + (tr.h - 8) / 2,
-                tr.w - 36,
+                tr.w - 37,
                 label,
-                if is_focused { st.panel_spec.fg } else { st.panel_spec.muted },
+                if is_focused { 0xFFF8_FAFC } else { 0xFFCB_D5E1 },
+                150,
             );
         } else {
-            draw_centered_text(fb, tr, tr.y + (tr.h - 8) / 2, badge, st.panel_spec.fg);
+            let cr = Rect::new(tr.x + (tr.w - 22) / 2, tr.y + (tr.h - 22) / 2, 22, 22);
+            draw_icon_3d(fb, cr, desktop_icon_kind(act), st.panel_spec.fg, pl.active_underline);
         }
         ti += 1;
     }
 
-    // 3. Right section: Workspace switcher + Dynamic ABI System Tray + Two-Line Clock
+    // 3. Right Section: Workspace chip + 3D System Tray Icons + Two-Line Clock
     let ws_r = breeze_ws_rect(sw, sh, ph);
     if !ws_r.is_empty() {
-        fill_rounded_rect_raw(fb, ws_r, 3, st.panel_spec.border, 190);
+        fill_beveled_tile_3d(fb, ws_r, 4, 0xFF27_2E3B, 0xFF1A_1F29, 0xFF47_5569, 210, false);
         let ws_lbl = [b'W', b'1' + st.wm.active_workspace];
-        draw_centered_text(fb, ws_r, ws_r.y + (ws_r.h - 8) / 2, &ws_lbl, st.panel_spec.accent);
+        draw_centered_text_shadow(fb, ws_r, ws_r.y + (ws_r.h - 8) / 2, &ws_lbl, 0xFF38_BDF8, 120);
     }
 
+    let tray_icons = [Icon3dKind::Usb, Icon3dKind::Wifi, Icon3dKind::Speaker, Icon3dKind::Power];
     let tray_states = [
         st.has_usb_hid != 0,
         st.has_net != 0,
@@ -2956,21 +3090,16 @@ fn draw_breeze_panel(fb: &FbInfo, st: &CompositorState) {
     while tri < 4 {
         let tr = breeze_tray_rect(sw, sh, ph, tri);
         if !tr.is_empty() {
-            draw_breeze_tray_glyph(
-                fb,
-                tr,
-                tri,
-                tray_states[tri],
-                st.panel_spec.accent,
-                st.panel_spec.fg,
-                st.panel_spec.muted,
-            );
+            let ic_col = if tray_states[tri] { 0xFFF8_FAFC } else { 0xFF64_748B };
+            let ac_col = if tray_states[tri] { pl.active_underline } else { 0xFF47_5569 };
+            let ir = Rect::new(tr.x + (tr.w - 16) / 2, tr.y + (tr.h - 16) / 2, 16, 16);
+            draw_icon_3d(fb, ir, tray_icons[tri], ic_col, ac_col);
         }
         tri += 1;
     }
 
     let clk_r = breeze_clock_rect(sw, sh, ph);
-    let total_mins = (10u64 * 60 + 42).saturating_add(st.heartbeat_ticks / 60);
+    let total_mins = (16u64 * 60 + 12).saturating_add(st.heartbeat_ticks / 60);
     let mins_in_day = total_mins % (24 * 60);
     let hour24 = mins_in_day / 60;
     let minute = mins_in_day % 60;
@@ -2980,19 +3109,19 @@ fn draw_breeze_panel(fb: &FbInfo, st: &CompositorState) {
         h => h,
     };
     let mut time_fmt = LineFmt::new();
-    format_two_digits(hour12, &mut time_fmt);
+    time_fmt.push_u64(hour12);
     time_fmt.push_byte(b':');
     format_two_digits(minute, &mut time_fmt);
     time_fmt.push_bytes(if is_pm { b" PM" } else { b" AM" });
-    draw_centered_text(fb, clk_r, clk_r.y + 5, time_fmt.as_bytes(), st.panel_spec.fg);
+    draw_centered_text_shadow(fb, clk_r, clk_r.y + 5, time_fmt.as_bytes(), 0xFFF8_FAFC, 150);
 
     let day_offset = total_mins / (24 * 60);
-    let day = 1 + ((30 + day_offset) % 31);
+    let day = 1 + (day_offset % 31);
     let mut date_fmt = LineFmt::new();
-    date_fmt.push_bytes(b"12/");
+    date_fmt.push_bytes(b"03/");
     format_two_digits(day, &mut date_fmt);
-    date_fmt.push_bytes(b"/26");
-    draw_centered_text(fb, clk_r, clk_r.y + 19, date_fmt.as_bytes(), st.panel_spec.muted);
+    date_fmt.push_bytes(b"/27");
+    draw_centered_text_shadow(fb, clk_r, clk_r.y + 19, date_fmt.as_bytes(), 0xFFCB_D5E1, 130);
 }
 
 fn draw_breeze_launcher(fb: &FbInfo, st: &CompositorState) {
@@ -3003,59 +3132,62 @@ fn draw_breeze_launcher(fb: &FbInfo, st: &CompositorState) {
     let sh = fb.height as i32;
     let ph = st.panel_spec.height;
     let spec = &st.launcher_spec;
+    let pl = &st.plasma_spec;
     let pop = launcher_popup_rect(spec, sw, sh, ph);
 
-    emit_gpu(
+    // Outer 3D glassmorphism shell (`#1E222AE6`, `#4A556880` border, `elevation_3d=24`, `#FFFFFF25` top highlight)
+    fill_glass_panel_3d(
         fb,
-        GuiGpuCommand {
-            op: GuiGpuOp::Card3D,
-            alpha: spec.alpha,
-            radius: 6,
-            shader_slot: 0,
-            rect: pop,
-            color0: spec.bg,
-            color1: spec.body_bg,
-            border: spec.border,
-            z_depth: 96,
-        },
+        pop,
+        pl.launcher_radius,
+        pl.launcher_bg,
+        pl.launcher_alpha,
+        pl.launcher_border,
+        pl.launcher_border_alpha,
+        0xFFFF_FFFF,
+        0x25,
+        pl.launcher_elevation,
     );
-    flush_gpu_ring(fb);
 
-    // 1. Top Header Bar (User Avatar + Username left, Search... input box right)
+    // 1. Top Header Bar (`52px`, `#161920F0`): 3D gear avatar + username + Search... + Pin
     let hdr = launcher_header_rect(pop);
-    fill_rect_raw(fb, Rect::new(hdr.x + 1, hdr.bottom() - 1, hdr.w - 2, 1), spec.border, 255);
+    fill_rounded_grad(fb, Rect::new(hdr.x + 1, hdr.y + 1, hdr.w - 2, hdr.h - 2), pl.launcher_radius.saturating_sub(1), pl.header_bg, 0xFF12_151C, pl.header_alpha);
+    fill_rect_raw(fb, Rect::new(hdr.x + 1, hdr.bottom() - 1, hdr.w - 2, 1), 0xFF2D_3748, 220);
 
-    let avatar = Rect::new(hdr.x + 12, hdr.y + 9, 28, 28);
-    fill_rounded_rect_raw(fb, avatar, 14, spec.body_bg, 255);
-    stroke_rect_raw(fb, avatar, spec.accent);
-    draw_centered_text(fb, avatar, avatar.y + 10, b"AK", spec.accent);
+    let avatar = Rect::new(hdr.x + 14, hdr.y + 10, 32, 32);
+    draw_shadow_3d(fb, avatar, 16, 6);
+    draw_icon_3d(fb, avatar, Icon3dKind::AbantoLogo, 0xFFF8_FAFC, pl.active_underline);
 
     let user = &spec.user[..(spec.user_len as usize).min(spec.user.len())];
-    draw_text_fit(fb, avatar.right() + 10, hdr.y + 19, 88, user, spec.fg);
+    draw_text_shadow(fb, avatar.right() + 10, hdr.y + 22, 132, user, 0xFFF8_FAFC, 140);
 
-    let search_x = hdr.x + 136;
-    let search_r = Rect::new(search_x, hdr.y + 10, (hdr.right() - search_x - 12).max(120), 26);
-    fill_rounded_rect_raw(fb, search_r, 3, spec.body_bg, 255);
-    stroke_rect_raw(fb, search_r, spec.border);
-    fill_rect_raw(fb, Rect::new(search_r.x, search_r.bottom() - 2, search_r.w, 2), spec.accent, 255);
+    let search_x = hdr.x + 196.min(hdr.w / 3);
+    let search_w = (hdr.right() - search_x - 42).max(120);
+    let search_r = Rect::new(search_x, hdr.y + 10, search_w, 32);
+    fill_rounded_grad(fb, search_r, 4, 0xFF0F_1218, 0xFF16_1A22, 245);
+    stroke_rounded_rect(fb, search_r, 4, pl.active_underline, if st.launcher.query_len > 0 { 240 } else { 150 });
+    fill_rect_raw(fb, Rect::new(search_r.x + 2, search_r.bottom() - 2, search_r.w - 4, 2), pl.active_underline, 255);
 
     let mut qfmt = LineFmt::new();
     if st.launcher.query_len == 0 {
         let ph_txt = &spec.placeholder[..(spec.placeholder_len as usize).min(spec.placeholder.len())];
         qfmt.push_bytes(ph_txt);
-        draw_text_fit(fb, search_r.x + 8, search_r.y + 9, search_r.w - 16, qfmt.as_bytes(), spec.muted);
+        draw_text_shadow(fb, search_r.x + 10, search_r.y + 12, search_r.w - 20, qfmt.as_bytes(), 0xFF94_A3B8, 90);
     } else {
         qfmt.push_bytes(st.launcher.query_bytes());
         qfmt.push_byte(b'_');
-        draw_text_fit(fb, search_r.x + 8, search_r.y + 9, search_r.w - 16, qfmt.as_bytes(), spec.fg);
+        draw_text_shadow(fb, search_r.x + 10, search_r.y + 12, search_r.w - 20, qfmt.as_bytes(), 0xFFF8_FAFC, 140);
     }
 
-    // 2. Main Split View: Left Sidebar (~28%) + Right 4-Column Content Grid (~72%)
+    let pin_r = Rect::new(hdr.right() - 32, hdr.y + 18, 16, 16);
+    draw_icon_3d(fb, pin_r, Icon3dKind::Pin, 0xFFCB_D5E1, pl.active_underline);
+
+    // 2. Left Sidebar (`#181B22D8`) + Right 4-Column 3D Icon Grid
     let sb = launcher_sidebar_rect(pop, spec.sidebar_pct);
     let gr = launcher_grid_rect(pop, spec.sidebar_pct);
-    fill_rect_raw(fb, sb, spec.bg, 210);
-    fill_rect_raw(fb, gr, spec.body_bg, 230);
-    fill_rect_raw(fb, Rect::new(sb.right() - 1, sb.y, 1, sb.h), spec.border, 255);
+    fill_rect_raw(fb, sb, pl.sidebar_bg, pl.sidebar_alpha);
+    fill_rect_raw(fb, gr, 0xFF14_171E, 210);
+    fill_rect_raw(fb, Rect::new(sb.right() - 1, sb.y, 1, sb.h), 0xFF2D_3748, 220);
 
     if st.launcher.tab == LauncherTab::Applications {
         let cat_count = spec.cat_count.clamp(1, LAUNCHER_CAT_COUNT);
@@ -3064,97 +3196,122 @@ fn draw_breeze_launcher(fb: &FbInfo, st: &CompositorState) {
             let cr = launcher_category_rect(pop, spec.sidebar_pct, ci);
             let active = ci == st.launcher.category;
             if active {
-                fill_rounded_rect_raw(fb, cr, 3, spec.accent, 75);
-                fill_rect_raw(fb, Rect::new(cr.x, cr.y + 2, 3, cr.h - 4), spec.accent, 255);
+                fill_beveled_tile_3d(fb, cr, 4, pl.cat_highlight_bg, 0xFF1D_4263, 0xFF60_A5FA, 235, false);
+                fill_rect_raw(fb, Rect::new(cr.x + 1, cr.y + 3, 3, cr.h - 6), 0xFF60_A5FA, 255);
             }
+            let ic_name = if ci < pl.cat_count && pl.cat_icon_lens[ci] > 0 {
+                &pl.cat_icons[ci][..(pl.cat_icon_lens[ci] as usize).min(16)]
+            } else {
+                b"grid_3d"
+            };
+            let ic_r = Rect::new(cr.x + 9, cr.y + (cr.h - 16) / 2, 16, 16);
+            draw_icon_3d(fb, ic_r, Icon3dKind::from_name(ic_name), 0xFFF8_FAFC, pl.active_underline);
+
             let lbl = if ci < spec.cat_count && spec.cat_lens[ci] > 0 {
                 &spec.categories[ci][..(spec.cat_lens[ci] as usize).min(20)]
             } else {
                 FALLBACK_CATS[ci]
             };
-            draw_text_fit(
+            draw_text_shadow(
                 fb,
-                cr.x + 10,
+                cr.x + 31,
                 cr.y + (cr.h - 8) / 2,
-                cr.w - 14,
+                cr.w - 35,
                 lbl,
-                if active { spec.fg } else { spec.muted },
+                if active { 0xFFF8_FAFC } else { 0xFFCB_D5E1 },
+                130,
             );
             ci += 1;
         }
 
         let mut matched = [0usize; LAUNCHER_APP_COUNT];
         let cnt = st.launcher.matching_apps(&mut matched);
-        let max_rows = ((gr.h - 12) / 84).max(1) as usize;
+        let row_h = 94.min((gr.h - 16).max(76) / 3).max(78);
+        let max_rows = ((gr.h - 12) / row_h).max(1) as usize;
         let max_vis = max_rows * LAUNCHER_COLS;
         let start = (st.launcher.scroll_row * LAUNCHER_COLS).min(cnt);
         let mut vi = 0usize;
         while vi < max_vis && start + vi < cnt {
-            let app = &LAUNCHER_APPS[matched[start + vi]];
+            let app_idx = matched[start + vi];
+            let app = &LAUNCHER_APPS[app_idx];
             let cell = launcher_grid_cell_rect(pop, spec.sidebar_pct, vi);
-            let icon_r = Rect::new(cell.x + (cell.w - 48) / 2, cell.y + 4, 48, 48);
-            fill_rounded_rect_raw(fb, icon_r, 6, app.bg, 240);
-            stroke_rect_raw(fb, icon_r, app.accent);
-            fill_rect_raw(fb, Rect::new(icon_r.x + 2, icon_r.y + 2, icon_r.w - 4, 3), app.accent, 220);
-            draw_centered_text(fb, icon_r, icon_r.y + 20, app.badge, spec.fg);
-            draw_centered_text(fb, cell, cell.y + 58, app.label, spec.fg);
+            let hovered = vi == st.launcher.hovered_item;
+            if hovered {
+                fill_beveled_tile_3d(fb, cell, 6, 0xFF28_3040, 0xFF1A_202C, 0xFF60_A5FA, 130, true);
+            } else {
+                fill_rounded_grad(fb, cell, 6, pl.hover_rgba, pl.hover_rgba, 14);
+            }
+            let icon_r = Rect::new(cell.x + (cell.w - 48) / 2, cell.y + 6, 48, 48);
+            draw_shadow_3d(fb, icon_r, 8, 10);
+            draw_icon_3d(fb, icon_r, launcher_app_icon_kind(app_idx), 0xFFF8_FAFC, app.accent);
+            draw_centered_text_shadow(fb, cell, cell.y + 60, app.label, 0xFFF8_FAFC, 180);
             vi += 1;
         }
         if cnt > max_vis {
-            let track = Rect::new(gr.right() - 6, gr.y + 8, 3, (gr.h - 16).max(20));
-            fill_rect_raw(fb, track, spec.border, 200);
-            let thumb_h = ((track.h * max_vis as i32) / cnt as i32).max(18);
+            let track = Rect::new(gr.right() - 7, gr.y + 8, 4, (gr.h - 16).max(20));
+            fill_rounded_grad(fb, track, 2, 0xFF2D_3748, 0xFF1E_2530, 210);
+            let thumb_h = ((track.h * max_vis as i32) / cnt as i32).max(20);
             let thumb_y = track.y + ((track.h - thumb_h) * start as i32) / (cnt - max_vis).max(1) as i32;
-            fill_rect_raw(fb, Rect::new(track.x, thumb_y, track.w, thumb_h), spec.accent, 255);
+            fill_rounded_grad(fb, Rect::new(track.x, thumb_y, track.w, thumb_h), 2, 0xFF60_A5FA, pl.active_underline, 255);
         }
     } else {
-        draw_text_fit(fb, sb.x + 12, sb.y + 14, sb.w - 20, b"Computer Places", spec.accent);
-        draw_text_fit(fb, sb.x + 12, sb.y + 34, sb.w - 20, b"AFS24 Volumes", spec.muted);
-        draw_text_fit(fb, sb.x + 12, sb.y + 52, sb.w - 20, b"ADM9 Drivers", spec.muted);
+        draw_text_shadow(fb, sb.x + 12, sb.y + 14, sb.w - 20, b"Computer Places", 0xFF38_BDF8, 130);
+        draw_text_shadow(fb, sb.x + 12, sb.y + 34, sb.w - 20, b"AFS24 Volumes", 0xFFCB_D5E1, 110);
+        draw_text_shadow(fb, sb.x + 12, sb.y + 52, sb.w - 20, b"ADM9 Drivers", 0xFFCB_D5E1, 110);
 
         let mut matched = [0usize; LAUNCHER_PLACE_COUNT];
         let cnt = st.launcher.matching_places(&mut matched);
         let mut vi = 0usize;
         while vi < cnt {
-            let pl = &LAUNCHER_PLACES[matched[vi]];
+            let pl_item = &LAUNCHER_PLACES[matched[vi]];
             let cell = launcher_grid_cell_rect(pop, spec.sidebar_pct, vi);
-            let icon_r = Rect::new(cell.x + (cell.w - 48) / 2, cell.y + 4, 48, 48);
-            fill_rounded_rect_raw(fb, icon_r, 6, spec.bg, 240);
-            stroke_rect_raw(fb, icon_r, pl.accent);
-            draw_centered_text(fb, icon_r, icon_r.y + 20, pl.badge, pl.accent);
-            draw_centered_text(fb, cell, cell.y + 58, pl.label, spec.fg);
-            draw_centered_text(fb, cell, cell.y + 70, pl.sublabel, spec.muted);
+            fill_rounded_grad(fb, cell, 6, 0xFF1F_2633, 0xFF16_1B24, 150);
+            let icon_r = Rect::new(cell.x + (cell.w - 44) / 2, cell.y + 6, 44, 44);
+            let kind = match matched[vi] {
+                5 => Icon3dKind::Trash,
+                4 => Icon3dKind::Settings,
+                _ => Icon3dKind::FileManager,
+            };
+            draw_shadow_3d(fb, icon_r, 8, 8);
+            draw_icon_3d(fb, icon_r, kind, 0xFFF8_FAFC, pl_item.accent);
+            draw_centered_text_shadow(fb, cell, cell.y + 54, pl_item.label, 0xFFF8_FAFC, 170);
+            draw_centered_text_shadow(fb, cell, cell.y + 66, pl_item.sublabel, 0xFF94_A3B8, 130);
             vi += 1;
         }
     }
 
-    // 3. Bottom Footer Bar: Left Tabs (Applications | Places) + Right Power Actions
+    // 3. Bottom Footer Bar (`44px`, `#14171DF5`): Applications | Places + Sleep | Restart | Shut Down | Leave...
     let ft = launcher_footer_rect(pop);
-    fill_rect_raw(fb, ft, spec.bg, 245);
-    fill_rect_raw(fb, Rect::new(ft.x + 1, ft.y, ft.w - 2, 1), spec.border, 255);
+    fill_rect_raw(fb, ft, pl.footer_bg, pl.footer_alpha);
+    fill_rect_raw(fb, Rect::new(ft.x + 1, ft.y, ft.w - 2, 1), pl.footer_border, 255);
 
     let tab_labels: [&[u8]; 2] = [b"Applications", b"Places"];
+    let tab_icons = [Icon3dKind::Grid, Icon3dKind::Compass];
     let tabs = [LauncherTab::Applications, LauncherTab::Places];
     let mut tbi = 0usize;
     while tbi < 2 {
         let tr = launcher_footer_tab_rect(pop, tbi);
         let active = st.launcher.tab == tabs[tbi];
         if active {
-            fill_rounded_rect_raw(fb, tr, 4, spec.accent, 68);
-            fill_rect_raw(fb, Rect::new(tr.x + 4, tr.y, tr.w - 8, 2), spec.accent, 255);
+            fill_beveled_tile_3d(fb, tr, 4, 0xFF2B_5B84, 0xFF1D_4263, 0xFF60_A5FA, 210, false);
+            fill_rect_raw(fb, Rect::new(tr.x + 6, tr.y, tr.w - 12, 2), pl.active_underline, 255);
         }
-        draw_centered_text(fb, tr, tr.y + 10, tab_labels[tbi], if active { spec.fg } else { spec.muted });
+        draw_icon_3d(fb, Rect::new(tr.x + 6, tr.y + 7, 16, 16), tab_icons[tbi], 0xFFF8_FAFC, pl.active_underline);
+        draw_text_shadow(fb, tr.x + 25, tr.y + 11, tr.w - 28, tab_labels[tbi], if active { 0xFFF8_FAFC } else { 0xFF94_A3B8 }, 120);
         tbi += 1;
     }
 
-    let pwr_labels: [&[u8]; 3] = [b"Sleep", b"Restart", b"Shut Down"];
-    let pwr_accents: [u32; 3] = [spec.accent, COL_AMBER, COL_MUTED_RED];
+    let pwr_labels: [&[u8]; 4] = [b"Sleep", b"Restart", b"Shut Down", b"Leave"];
+    let pwr_icons = [Icon3dKind::Moon, Icon3dKind::Refresh, Icon3dKind::Power, Icon3dKind::Exit];
+    let pwr_accents: [u32; 4] = [0xFF38_BDF8, 0xFFF5_9E0B, 0xFFEF_4444, 0xFF64_748B];
     let mut pi = 0usize;
-    while pi < 3 {
+    while pi < 4 {
         let pr = launcher_power_btn_rect(pop, pi);
-        fill_rounded_rect_raw(fb, pr, 4, spec.body_bg, 240);
-        stroke_rect_raw(fb, pr, pwr_accents[pi]);
-        draw_centered_text(fb, pr, pr.y + 10, pwr_labels[pi], spec.fg);
+        if pr.right() <= ft.right() - 2 {
+            fill_beveled_tile_3d(fb, pr, 4, 0xFF22_2834, 0xFF15_1922, pwr_accents[pi], 235, false);
+            draw_icon_3d(fb, Rect::new(pr.x + 5, pr.y + 7, 16, 16), pwr_icons[pi], 0xFFF8_FAFC, pwr_accents[pi]);
+            draw_text_shadow(fb, pr.x + 22, pr.y + 11, pr.w - 24, pwr_labels[pi], 0xFFF8_FAFC, 120);
+        }
         pi += 1;
     }
 }
@@ -3235,37 +3392,47 @@ pub fn render_desktop_with_telemetry(fb: &FbInfo, tel: &KernelTelemetryView) {
     let st = unsafe { &mut *COMP.0.get() };
     st.xml_action_count = 0;
 
-    // 3-stop Gradient wallpaper via GPU command ring
-    let half_h = (fb.height as i32) / 2;
-    emit_gpu(
-        fb,
-        GuiGpuCommand {
-            op: GuiGpuOp::GradientRect,
-            alpha: 255,
-            radius: 0,
-            shader_slot: 3,
-            rect: Rect::new(0, 0, fb.width as i32, half_h.max(1)),
-            color0: st.personalize.theme.wallpaper_top,
-            color1: st.personalize.theme.wallpaper_mid,
-            border: 0,
-            z_depth: 0,
-        },
-    );
-    emit_gpu(
-        fb,
-        GuiGpuCommand {
-            op: GuiGpuOp::GradientRect,
-            alpha: 255,
-            radius: 0,
-            shader_slot: 3,
-            rect: Rect::new(0, half_h, fb.width as i32, (fb.height as i32 - half_h).max(1)),
-            color0: st.personalize.theme.wallpaper_mid,
-            color1: st.personalize.theme.wallpaper_bot,
-            border: 0,
-            z_depth: 0,
-        },
-    );
-    flush_gpu_ring(fb);
+    // HD 3D Twilight Lantern wallpaper for AbantoPlasma3D default theme; GPU gradient for other themes
+    if st.personalize.theme_id == ThemeId::BreezeDark {
+        draw_twilight_wallpaper_3d(
+            fb,
+            st.personalize.theme.wallpaper_top,
+            st.personalize.theme.wallpaper_mid,
+            st.personalize.theme.wallpaper_bot,
+            st.plasma_spec.wallpaper_vignette,
+        );
+    } else {
+        let half_h = (fb.height as i32) / 2;
+        emit_gpu(
+            fb,
+            GuiGpuCommand {
+                op: GuiGpuOp::GradientRect,
+                alpha: 255,
+                radius: 0,
+                shader_slot: 3,
+                rect: Rect::new(0, 0, fb.width as i32, half_h.max(1)),
+                color0: st.personalize.theme.wallpaper_top,
+                color1: st.personalize.theme.wallpaper_mid,
+                border: 0,
+                z_depth: 0,
+            },
+        );
+        emit_gpu(
+            fb,
+            GuiGpuCommand {
+                op: GuiGpuOp::GradientRect,
+                alpha: 255,
+                radius: 0,
+                shader_slot: 3,
+                rect: Rect::new(0, half_h, fb.width as i32, (fb.height as i32 - half_h).max(1)),
+                color0: st.personalize.theme.wallpaper_mid,
+                color1: st.personalize.theme.wallpaper_bot,
+                border: 0,
+                z_depth: 0,
+            },
+        );
+        flush_gpu_ring(fb);
+    }
 
     // Subtle spatial dot matrix for non-Breeze themes
     if st.personalize.theme_id != ThemeId::BreezeDark {

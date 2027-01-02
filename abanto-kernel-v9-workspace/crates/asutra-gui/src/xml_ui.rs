@@ -7,7 +7,7 @@
 //! `<col>`, `<panel>`, `<button>`, `<label>`, `<progress>`.
 //! Zero heap allocation, zero syscalls, zero floating-point math.
 
-use crate::core_util::{ascii_eq_ignore_case, parse_hex_color, parse_i32_ascii, parse_u64_ascii, trim_ascii};
+use crate::core_util::{ascii_eq_ignore_case, parse_hex_color, parse_i32_ascii, parse_rgba_hex, parse_u64_ascii, trim_ascii};
 use crate::layout::Rect;
 
 pub const MAX_XML_STACK: usize = 16;
@@ -908,4 +908,263 @@ where
         }
     }
     action_count
+}
+
+/// Zero-heap parsed specification for `themes/asutra_plasma_3d.xml`.
+#[derive(Copy, Clone)]
+pub struct Plasma3dSpec {
+    pub wallpaper_vignette: bool,
+    pub launcher_w: i32,
+    pub launcher_h: i32,
+    pub launcher_bg: u32,
+    pub launcher_alpha: u8,
+    pub launcher_border: u32,
+    pub launcher_border_alpha: u8,
+    pub launcher_radius: u8,
+    pub launcher_elevation: u8,
+    pub header_h: i32,
+    pub header_bg: u32,
+    pub header_alpha: u8,
+    pub sidebar_w: i32,
+    pub sidebar_bg: u32,
+    pub sidebar_alpha: u8,
+    pub cat_highlight_bg: u32,
+    pub footer_h: i32,
+    pub footer_bg: u32,
+    pub footer_alpha: u8,
+    pub footer_border: u32,
+    pub hover_rgba: u32,
+    pub hover_alpha: u8,
+    pub taskbar_h: i32,
+    pub taskbar_bg: u32,
+    pub taskbar_alpha: u8,
+    pub taskbar_highlight: u32,
+    pub taskbar_highlight_alpha: u8,
+    pub taskbar_elevation: u8,
+    pub active_underline: u32,
+    pub user: [u8; 20],
+    pub user_len: u8,
+    pub placeholder: [u8; 20],
+    pub placeholder_len: u8,
+    pub cat_count: usize,
+    pub categories: [[u8; 20]; MAX_XML_LAUNCHER_CATS],
+    pub cat_lens: [u8; MAX_XML_LAUNCHER_CATS],
+    pub cat_icons: [[u8; 16]; MAX_XML_LAUNCHER_CATS],
+    pub cat_icon_lens: [u8; MAX_XML_LAUNCHER_CATS],
+}
+
+impl Plasma3dSpec {
+    pub const fn default_spec() -> Self {
+        Self {
+            wallpaper_vignette: true,
+            launcher_w: 660,
+            launcher_h: 520,
+            launcher_bg: 0xFF1E_222A,
+            launcher_alpha: 0xE6,
+            launcher_border: 0xFF4A_5568,
+            launcher_border_alpha: 0x80,
+            launcher_radius: 6,
+            launcher_elevation: 24,
+            header_h: 52,
+            header_bg: 0xFF16_1920,
+            header_alpha: 0xF0,
+            sidebar_w: 205,
+            sidebar_bg: 0xFF18_1B22,
+            sidebar_alpha: 0xD8,
+            cat_highlight_bg: 0xFF2B_5B84,
+            footer_h: 44,
+            footer_bg: 0xFF14_171D,
+            footer_alpha: 0xF5,
+            footer_border: 0xFF2D_3748,
+            hover_rgba: 0xFFFF_FFFF,
+            hover_alpha: 0x1A,
+            taskbar_h: 42,
+            taskbar_bg: 0xFF14_171C,
+            taskbar_alpha: 0xE8,
+            taskbar_highlight: 0xFFFF_FFFF,
+            taskbar_highlight_alpha: 0x25,
+            taskbar_elevation: 12,
+            active_underline: 0xFF3B_82F6,
+            user: [b'J', b'i', b'v', b'e', b'n', b'd', b'r', b'a', b' ', b'S', b'a', b'h', 0, 0, 0, 0, 0, 0, 0, 0],
+            user_len: 12,
+            placeholder: [b'S', b'e', b'a', b'r', b'c', b'h', b'.', b'.', b'.', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            placeholder_len: 9,
+            cat_count: 0,
+            categories: [[0; 20]; MAX_XML_LAUNCHER_CATS],
+            cat_lens: [0; MAX_XML_LAUNCHER_CATS],
+            cat_icons: [[0; 16]; MAX_XML_LAUNCHER_CATS],
+            cat_icon_lens: [0; MAX_XML_LAUNCHER_CATS],
+        }
+    }
+}
+
+fn find_attr<'a>(inner: &'a [u8], target_key: &[u8]) -> Option<&'a [u8]> {
+    let mut i = 0usize;
+    while i < inner.len() {
+        while i < inner.len() && is_ws(inner[i]) {
+            i += 1;
+        }
+        let ks = i;
+        while i < inner.len() && !is_ws(inner[i]) && inner[i] != b'=' {
+            i += 1;
+        }
+        let key = trim_ascii(&inner[ks..i]);
+        while i < inner.len() && is_ws(inner[i]) {
+            i += 1;
+        }
+        if i >= inner.len() || inner[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < inner.len() && is_ws(inner[i]) {
+            i += 1;
+        }
+        if i >= inner.len() {
+            break;
+        }
+        let q = inner[i];
+        let val = if q == b'"' || q == b'\'' {
+            i += 1;
+            let vs = i;
+            while i < inner.len() && inner[i] != q {
+                i += 1;
+            }
+            let slice = &inner[vs..i];
+            if i < inner.len() {
+                i += 1;
+            }
+            slice
+        } else {
+            let vs = i;
+            while i < inner.len() && !is_ws(inner[i]) {
+                i += 1;
+            }
+            &inner[vs..i]
+        };
+        if ascii_eq_ignore_case(key, target_key) {
+            return Some(val);
+        }
+    }
+    None
+}
+
+/// Parses `themes/asutra_plasma_3d.xml` zero-heap into `Plasma3dSpec`.
+pub fn parse_plasma_3d_xml(xml: &[u8]) -> Plasma3dSpec {
+    let mut spec = Plasma3dSpec::default_spec();
+    let mut i = 0usize;
+    while i < xml.len() {
+        let Some(rel) = xml[i..].iter().position(|&b| b == b'<') else { break; };
+        let lt = i + rel;
+        let Some(gt) = find_tag_close(xml, lt + 1) else { break; };
+        let mut body = trim_ascii(&xml[lt + 1..gt]);
+        i = gt + 1;
+        if body.is_empty() || body[0] == b'/' || body[0] == b'!' || body[0] == b'?' {
+            continue;
+        }
+        if body.last() == Some(&b'/') {
+            body = trim_ascii(&body[..body.len() - 1]);
+        }
+        let name_end = body.iter().position(|&b| is_ws(b)).unwrap_or(body.len());
+        let name = &body[..name_end];
+        let attrs = &body[name_end..];
+
+        if ascii_eq_ignore_case(name, b"DesktopWallpaper") {
+            if let Some(v) = find_attr(attrs, b"vignette") {
+                spec.wallpaper_vignette = ascii_eq_ignore_case(v, b"true");
+            }
+        } else if ascii_eq_ignore_case(name, b"AppLauncherPopup") {
+            if let Some(v) = find_attr(attrs, b"width").and_then(parse_i32_ascii) {
+                spec.launcher_w = v.clamp(320, 900);
+            }
+            if let Some(v) = find_attr(attrs, b"height").and_then(parse_i32_ascii) {
+                spec.launcher_h = v.clamp(240, 720);
+            }
+            if let Some((rgb, a)) = find_attr(attrs, b"bg_rgba").and_then(parse_rgba_hex) {
+                spec.launcher_bg = rgb;
+                spec.launcher_alpha = a;
+            }
+            if let Some((rgb, a)) = find_attr(attrs, b"border_rgba").and_then(parse_rgba_hex) {
+                spec.launcher_border = rgb;
+                spec.launcher_border_alpha = a;
+            }
+            if let Some(v) = find_attr(attrs, b"corner_radius").and_then(parse_u64_ascii) {
+                spec.launcher_radius = v.min(20) as u8;
+            }
+            if let Some(v) = find_attr(attrs, b"elevation_3d").and_then(parse_u64_ascii) {
+                spec.launcher_elevation = v.min(36) as u8;
+            }
+        } else if ascii_eq_ignore_case(name, b"LauncherHeader") {
+            if let Some(v) = find_attr(attrs, b"height").and_then(parse_i32_ascii) {
+                spec.header_h = v.clamp(40, 72);
+            }
+            if let Some((rgb, a)) = find_attr(attrs, b"bg_rgba").and_then(parse_rgba_hex) {
+                spec.header_bg = rgb;
+                spec.header_alpha = a;
+            }
+        } else if ascii_eq_ignore_case(name, b"UserProfile") {
+            if let Some(v) = find_attr(attrs, b"name") {
+                spec.user_len = copy_decoded_attr(v, &mut spec.user);
+            }
+        } else if ascii_eq_ignore_case(name, b"SearchInput") {
+            if let Some(v) = find_attr(attrs, b"placeholder") {
+                spec.placeholder_len = copy_decoded_attr(v, &mut spec.placeholder);
+            }
+        } else if ascii_eq_ignore_case(name, b"CategorySidebar") {
+            if let Some(v) = find_attr(attrs, b"width").and_then(parse_i32_ascii) {
+                spec.sidebar_w = v.clamp(120, 260);
+            }
+            if let Some((rgb, a)) = find_attr(attrs, b"bg_rgba").and_then(parse_rgba_hex) {
+                spec.sidebar_bg = rgb;
+                spec.sidebar_alpha = a;
+            }
+        } else if ascii_eq_ignore_case(name, b"CategoryItem") && spec.cat_count < MAX_XML_LAUNCHER_CATS {
+            let idx = spec.cat_count;
+            if let Some(lbl) = find_attr(attrs, b"label") {
+                spec.cat_lens[idx] = copy_decoded_attr(lbl, &mut spec.categories[idx]);
+            }
+            if let Some(ic) = find_attr(attrs, b"icon") {
+                spec.cat_icon_lens[idx] = copy_decoded_attr(ic, &mut spec.cat_icons[idx]);
+            }
+            if let Some((rgb, _)) = find_attr(attrs, b"highlight_bg").and_then(parse_rgba_hex) {
+                spec.cat_highlight_bg = rgb;
+            }
+            spec.cat_count += 1;
+        } else if ascii_eq_ignore_case(name, b"AppIconGrid") {
+            if let Some((rgb, a)) = find_attr(attrs, b"hover_rgba").and_then(parse_rgba_hex) {
+                spec.hover_rgba = rgb;
+                spec.hover_alpha = a;
+            }
+        } else if ascii_eq_ignore_case(name, b"LauncherFooter") {
+            if let Some(v) = find_attr(attrs, b"height").and_then(parse_i32_ascii) {
+                spec.footer_h = v.clamp(36, 60);
+            }
+            if let Some((rgb, a)) = find_attr(attrs, b"bg_rgba").and_then(parse_rgba_hex) {
+                spec.footer_bg = rgb;
+                spec.footer_alpha = a;
+            }
+            if let Some((rgb, _)) = find_attr(attrs, b"border_top").and_then(parse_rgba_hex) {
+                spec.footer_border = rgb;
+            }
+        } else if ascii_eq_ignore_case(name, b"BottomTaskbar") {
+            if let Some(v) = find_attr(attrs, b"height").and_then(parse_i32_ascii) {
+                spec.taskbar_h = v.clamp(36, 56);
+            }
+            if let Some((rgb, a)) = find_attr(attrs, b"bg_rgba").and_then(parse_rgba_hex) {
+                spec.taskbar_bg = rgb;
+                spec.taskbar_alpha = a;
+            }
+            if let Some((rgb, a)) = find_attr(attrs, b"top_highlight_3d").and_then(parse_rgba_hex) {
+                spec.taskbar_highlight = rgb;
+                spec.taskbar_highlight_alpha = a;
+            }
+            if let Some(v) = find_attr(attrs, b"elevation_3d").and_then(parse_u64_ascii) {
+                spec.taskbar_elevation = v.min(24) as u8;
+            }
+        } else if ascii_eq_ignore_case(name, b"TaskbarPinnedApps") {
+            if let Some((rgb, _)) = find_attr(attrs, b"active_underline").and_then(parse_rgba_hex) {
+                spec.active_underline = rgb;
+            }
+        }
+    }
+    spec
 }

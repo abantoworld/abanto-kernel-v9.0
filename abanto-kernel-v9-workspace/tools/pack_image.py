@@ -24,6 +24,7 @@ GPT + FAT32 UEFI disk image containing:
   /app/terminal.aep
   /app/firefox.aep
   /app/filemanager.aep
+  /app/settings.aep
 """
 
 from __future__ import annotations
@@ -869,6 +870,7 @@ def pack_image(
     app_term_bytes = build_universal(b"AEP9", "terminal", ".elf", b"AEP9-TERMINAL", require_elf=True)
     app_ff_bytes = build_universal(b"AEP9", "firefox", ".elf", b"AEP9-FIREFOX", require_elf=True)
     app_fm_bytes = build_universal(b"AEP9", "filemanager", ".elf", b"AEP9-FILEMGR", require_elf=True)
+    app_settings_bytes = build_universal(b"AEP9", "settings", ".elf", b"AEP9-SETTINGS", require_elf=True)
 
     (dist / "abanto-kernel.akb").write_bytes(akb_bytes)
     (dist / "abanto-kernel.abi").write_bytes(abi_bytes)
@@ -886,6 +888,7 @@ def pack_image(
     (dist / "app" / "terminal.aep").write_bytes(app_term_bytes)
     (dist / "app" / "firefox.aep").write_bytes(app_ff_bytes)
     (dist / "app" / "filemanager.aep").write_bytes(app_fm_bytes)
+    (dist / "app" / "settings.aep").write_bytes(app_settings_bytes)
 
     esp_files: List[Tuple[str, str, bytes]] = [
         ("system", "abanto-kernel.akb", akb_bytes),
@@ -904,6 +907,7 @@ def pack_image(
         ("app", "terminal.aep", app_term_bytes),
         ("app", "firefox.aep", app_ff_bytes),
         ("app", "filemanager.aep", app_fm_bytes),
+        ("app", "settings.aep", app_settings_bytes),
     ]
 
     profile_path = dist / "hardware.profile"
@@ -927,6 +931,7 @@ def pack_image(
         ("app/terminal.aep", 7, app_term_bytes),
         ("app/firefox.aep", 7, app_ff_bytes),
         ("app/filemanager.aep", 7, app_fm_bytes),
+        ("app/settings.aep", 7, app_settings_bytes),
     ]
     if profile_path.exists():
         bundle_entries.append(("system/hardware.profile", 8, profile_path.read_bytes()))

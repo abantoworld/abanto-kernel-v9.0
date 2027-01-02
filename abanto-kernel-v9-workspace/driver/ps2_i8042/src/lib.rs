@@ -652,7 +652,7 @@ fn bind_from_live_registry_ps2(reg: &LiveDeviceRegistry) -> u32 {
                 active: 1,
                 mmio_base: data_addr,
                 mmio_size: if s.bar_count > 0 { s.bars[0].size.max(8) } else { 8 },
-                irq_vector: s.irq_lines[0],
+                irq_vector: if s.irq_line != 0 { s.irq_line } else { s.gsi },
                 nonce: s.nonce,
             };
             let slot_idx = (bound as usize).min(MAX_DRIVER_SLOTS - 1);

@@ -238,6 +238,34 @@ pub fn parse_hex_color(raw: &[u8]) -> Option<u32> {
     Some(val)
 }
 
+/// Parses CSS `#RRGGBB` or `#RRGGBBAA` into `(0xFFRRGGBB, alpha)`.
+pub fn parse_rgba_hex(raw: &[u8]) -> Option<(u32, u8)> {
+    let s = trim_ascii(raw);
+    let hex = if s.first() == Some(&b'#') {
+        &s[1..]
+    } else if s.len() >= 2 && s[0] == b'0' && (s[1] == b'x' || s[1] == b'X') {
+        &s[2..]
+    } else {
+        s
+    };
+    if hex.len() != 6 && hex.len() != 8 {
+        return None;
+    }
+    let mut val: u32 = 0;
+    let mut i = 0usize;
+    while i < hex.len() {
+        val = (val << 4) | hex_nibble(hex[i])?;
+        i += 1;
+    }
+    if hex.len() == 6 {
+        Some((0xFF00_0000 | val, 255))
+    } else {
+        let rgb = 0xFF00_0000 | (val >> 8);
+        let a = (val & 0xFF) as u8;
+        Some((rgb, a))
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Softfloat-Safe Q16.16 Fixed-Point Math (x86_64 / AArch64 / RISC-V 64)
 // ---------------------------------------------------------------------------

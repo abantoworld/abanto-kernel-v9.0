@@ -592,7 +592,7 @@ impl WindowManager {
             WindowKind::Explorer => (&b"filemanager.aep  [Ring-3 AFS24 | PID 6]"[..], 0xFF3B_82F6, 2),
             WindowKind::ApmCenter => (&b"AEP8 Surface Loader & Sandbox"[..], 0xFF10_B981, 3),
             WindowKind::Chrome => (&b"chrome.aep  [Sandboxed Surface]"[..], 0xFFFA_CC15, -1),
-            WindowKind::Personalize => (&b"ASUTRA XML Personalize & Themes"[..], 0xFF14_B8A6, -1),
+            WindowKind::Personalize => (&b"Settings  [settings.aep | Ring-3 | PID 8]"[..], 0xFF14_B8A6, 4),
             WindowKind::RecycleBin => (&b"Recycle Bin  [abanto://trash | 30d]"[..], 0xFFA7_8BFA, -1),
             WindowKind::ExternalAep => (&b"app.aep  [Sandboxed Surface]"[..], 0xFF38_BDF8, -1),
         };

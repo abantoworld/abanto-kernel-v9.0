@@ -533,7 +533,7 @@ fn seed_defaults_if_empty(vol: &mut Afs24Volume) {
     if vol.pkg_store.count > 0 {
         return;
     }
-    let seeds: [(&[u8], [u8; 4], u32, u32, u32, u8); 11] = [
+    let seeds: [(&[u8], [u8; 4], u32, u32, u32, u8); 12] = [
         (b"hybrid_input.adm", ADM9_MAGIC, APM_FLAG_DRIVER | APM_FLAG_INSTALLED, 24576, 0x03, 0x09),
         (b"usb_xhci_hid.adm", ADM9_MAGIC, APM_FLAG_DRIVER | APM_FLAG_INSTALLED, 20480, 0x07, 0x0C),
         (b"ps2_i8042.adm", ADM9_MAGIC, APM_FLAG_DRIVER | APM_FLAG_INSTALLED, 16384, 0x03, 0x09),
@@ -545,6 +545,7 @@ fn seed_defaults_if_empty(vol: &mut Afs24Volume) {
         (b"terminal.aep", AEP9_MAGIC, APM_FLAG_APP | APM_FLAG_INSTALLED, 24576, 0x0D, 0),
         (b"firefox.aep", AEP9_MAGIC, APM_FLAG_APP | APM_FLAG_INSTALLED, 28672, 0x0F, 0),
         (b"filemanager.aep", AEP9_MAGIC, APM_FLAG_APP | APM_FLAG_INSTALLED, 24576, 0x0E, 0),
+        (b"settings.aep", AEP9_MAGIC, APM_FLAG_APP | APM_FLAG_INSTALLED, 28672, 0x0F, 0),
     ];
     let mut i = 0usize;
     while i < seeds.len() && i < APM_MAX_PACKAGES {

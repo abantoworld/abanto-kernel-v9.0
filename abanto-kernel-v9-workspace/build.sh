@@ -47,7 +47,7 @@ if command -v cargo >/dev/null 2>&1; then
       -p abanto-drv-usb-xhci-hid -p abanto-drv-ps2-i8042 -p abanto-drv-i2c-touchpad \
       -p abanto-drv-storage-nvme-ahci -p abanto-drv-net-eth-wifi \
       -p abanto-drv-audio-hda -p abanto-drv-gpu-display \
-      -p abanto-app-terminal -p abanto-app-firefox -p abanto-app-filemanager
+      -p abanto-app-terminal -p abanto-app-firefox -p abanto-app-filemanager -p abanto-app-settings
 
     echo "[AK9] Linking standalone ELF64 PIE slices (OS + Drivers + GUI + Apps) for ${arch}..."
     "${RUST_LLD}" -flavor gnu \
@@ -161,6 +161,14 @@ if command -v cargo >/dev/null 2>&1; then
       -e abanto_app_filemanager_entry -u abanto_app_filemanager_entry \
       "target/${arch}-abanto/release/libabanto_app_filemanager.a" \
       -o "build/slices/filemanager-${arch}.elf"
+
+    "${RUST_LLD}" -flavor gnu \
+      -T "${mod_ld}" \
+      -z max-page-size=0x1000 \
+      --pie --no-dynamic-linker --gc-sections \
+      -e abanto_app_settings_entry -u abanto_app_settings_entry \
+      "target/${arch}-abanto/release/libabanto_app_settings.a" \
+      -o "build/slices/settings-${arch}.elf"
 
     echo "[AK9] Building pure #![no_std] AKB9-IR Synthesizing UEFI Bootstrapper (${efi_name}) for ${uefi_target}..."
     rm -f "efi/BOOT/${efi_name}"

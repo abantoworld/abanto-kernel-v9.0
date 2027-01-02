@@ -9,6 +9,7 @@ use crate::trash::DEFAULT_TRASH_RETENTION_DAYS;
 use crate::xml_ui::{parse_theme_xml, XmlTheme};
 
 pub const BREEZE_THEME_XML: &[u8] = include_bytes!("../ui/theme.xml");
+pub const PLASMA_3D_THEME_XML: &[u8] = include_bytes!("../themes/asutra_plasma_3d.xml");
 pub const DESKTOP_LAYOUT_XML: &[u8] = include_bytes!("../ui/desktop.xml");
 pub const PANEL_LAYOUT_XML: &[u8] = include_bytes!("../ui/panel.xml");
 pub const LAUNCHER_LAYOUT_XML: &[u8] = include_bytes!("../ui/launcher.xml");

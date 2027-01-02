@@ -25,7 +25,9 @@ use abanto_abi::{
     AEP9_MAGIC, AOS9_MAGIC, APM_FLAG_APP, APM_FLAG_CREATE_SHORTCUT, APM_FLAG_DRIVER,
     APM_FLAG_DYNAMIC_LOAD, APM_FLAG_SHORTCUT_REMOVE, APM_IPC_OP_INFO, APM_IPC_OP_INSTALL,
     APM_IPC_OP_LIST, APM_IPC_OP_REMOVE, APM_IPC_OP_SHORTCUT_UPDATE, APM_MAX_PACKAGES,
-    APP_IPC_OP_VFS_SYNC, AUI9_MAGIC, CACHE_STATUS_HIT, CACHE_STATUS_READY, DEV_IOCTL_POWER,
+    APP_IPC_OP_BG_COLOR, APP_IPC_OP_CAP_TOGGLE, APP_IPC_OP_DRIVER_DISABLE,
+    APP_IPC_OP_DRIVER_RELOAD, APP_IPC_OP_VFS_SYNC, AUI9_MAGIC, CACHE_STATUS_HIT,
+    CACHE_STATUS_READY, DEV_IOCTL_POWER,
     GUI_ABI_VERSION, GUI_IPC_OP_POWER_EVENT, HID_OP_HOTPLUG, HID_OP_KEY, HID_OP_MOUSE,
     HID_OP_SCROLL, HID_OP_TOUCHPAD, INVALID_DRIVER_ID, KEY_EXT_TAB, KEY_MOD_ALT, MAX_DRIVER_SLOTS,
     MAX_HARDWARE_NODES, MAX_TELEMETRY_NODES, UNIVERSAL_MMIO_BASE,
@@ -1000,6 +1002,7 @@ static DRV_GPU_MOD: StaticCell<LoadedModule> = StaticCell(UnsafeCell::new(Loaded
 static APP_TERM_MOD: StaticCell<LoadedModule> = StaticCell(UnsafeCell::new(LoadedModule::empty()));
 static APP_FF_MOD: StaticCell<LoadedModule> = StaticCell(UnsafeCell::new(LoadedModule::empty()));
 static APP_FM_MOD: StaticCell<LoadedModule> = StaticCell(UnsafeCell::new(LoadedModule::empty()));
+static APP_SETTINGS_MOD: StaticCell<LoadedModule> = StaticCell(UnsafeCell::new(LoadedModule::empty()));
 static CORE_OS_MOD: StaticCell<LoadedModule> = StaticCell(UnsafeCell::new(LoadedModule::empty()));
 static CORE_DRV_MOD: StaticCell<LoadedModule> = StaticCell(UnsafeCell::new(LoadedModule::empty()));
 static CORE_GUI_MOD: StaticCell<LoadedModule> = StaticCell(UnsafeCell::new(LoadedModule::empty()));
@@ -1081,6 +1084,7 @@ struct AppSurfaceBuf([u32; APP_SURF_PIXELS]);
 static APP_SURF_TERM: StaticCell<AppSurfaceBuf> = StaticCell(UnsafeCell::new(AppSurfaceBuf([0u32; APP_SURF_PIXELS])));
 static APP_SURF_FF: StaticCell<AppSurfaceBuf> = StaticCell(UnsafeCell::new(AppSurfaceBuf([0u32; APP_SURF_PIXELS])));
 static APP_SURF_FM: StaticCell<AppSurfaceBuf> = StaticCell(UnsafeCell::new(AppSurfaceBuf([0u32; APP_SURF_PIXELS])));
+static APP_SURF_SETTINGS: StaticCell<AppSurfaceBuf> = StaticCell(UnsafeCell::new(AppSurfaceBuf([0u32; APP_SURF_PIXELS])));
 
 static DRIVER_SLOTS: DriverSlotTable<MAX_DRIVER_SLOTS> = DriverSlotTable::new();
 static NODE_DRIVER_HANDLES: [AtomicU32; MAX_HARDWARE_NODES] =
@@ -2400,6 +2404,13 @@ fn collect_mmu_map_entries(ctx: &SynthRuntimeCtx, cur_sp: u64, out: &mut [MmuMap
     push_mmu_entry(
         out,
         &mut cnt,
+        APP_SURF_SETTINGS.0.get() as u64,
+        core::mem::size_of::<AppSurfaceBuf>() as u64,
+        MmuAttr::UserCodeData,
+    );
+    push_mmu_entry(
+        out,
+        &mut cnt,
         KSVC_DMA_ARENA.0.get() as u64,
         KSVC_DMA_ARENA_BYTES as u64,
         MmuAttr::UserFramebufferNc,
@@ -2409,7 +2420,7 @@ fn collect_mmu_map_entries(ctx: &SynthRuntimeCtx, cur_sp: u64, out: &mut [MmuMap
         push_mmu_entry(out, &mut cnt, reg_ptr as u64, reg_bytes, MmuAttr::UserCodeData);
     }
 
-    let user_mods: [&StaticCell<LoadedModule>; 14] = [
+    let user_mods: [&StaticCell<LoadedModule>; 15] = [
         &CORE_OS_MOD,
         &CORE_DRV_MOD,
         &CORE_GUI_MOD,
@@ -2424,6 +2435,7 @@ fn collect_mmu_map_entries(ctx: &SynthRuntimeCtx, cur_sp: u64, out: &mut [MmuMap
         &APP_TERM_MOD,
         &APP_FF_MOD,
         &APP_FM_MOD,
+        &APP_SETTINGS_MOD,
     ];
     let mut mi = 0usize;
     while mi < user_mods.len() {
@@ -3892,6 +3904,74 @@ fn dispatch_app_op(
     let _ = invoke_module_user_mode(mod_info.entry, req_addr, 0, 0, 0, 0, PERIPH_APP);
 }
 
+fn dispatch_app_pointer_op(
+    mod_info: LoadedModule,
+    pid: u16,
+    active_dir: u8,
+    surf_ptr: *mut u32,
+    px: i16,
+    py: i16,
+    buttons: u8,
+    generation: u32,
+) {
+    if mod_info.entry == 0 || surf_ptr.is_null() {
+        return;
+    }
+    let perms = CapPerm::FB_PRESENT
+        | CapPerm::IPC_SEND
+        | CapPerm::IPC_RECV
+        | CapPerm::FS_READ
+        | CapPerm::FS_WRITE;
+    let cap = CapabilityToken {
+        slot_id: pid as u32 + 20,
+        generation: generation.max(1),
+        perms,
+        node_index: 0,
+        class: 0,
+        active: 1,
+        mmio_base: 0,
+        mmio_size: 0,
+        irq_vector: 0,
+        nonce: 0xAE99_0000 ^ (pid as u32),
+    };
+    let sh = unsafe { &mut *USER_SHARED.0.get() };
+    sh.app_req = AppAbiRequest {
+        abi_version: GUI_ABI_VERSION,
+        op: AppAbiOp::InputPointer as u32,
+        result: 0,
+        flags: 0,
+        key_char: 0,
+        key_mods: 0,
+        pointer_buttons: buttons,
+        _pad0: 0,
+        pointer_x: px,
+        pointer_y: py,
+        scroll_dx: 0,
+        scroll_dy: 0,
+        theme_id: 0,
+        surface: AppSurfaceGrant {
+            cap,
+            pid,
+            active_dir,
+            _pad0: 0,
+            width: APP_SURF_W,
+            height: APP_SURF_H,
+            stride_px: APP_SURF_W,
+            pixels_ptr: surf_ptr,
+            pixel_count: APP_SURF_PIXELS,
+            tx_ring: &sh.app_tx_ring as *const _,
+        },
+        telemetry: &sh.last_telemetry as *const KernelTelemetryView,
+        vfs: &sh.vfs_snapshot as *const VfsDirSnapshot,
+        struct_size: core::mem::size_of::<AppAbiRequest>() as u32,
+        _reserved: 0,
+        ext_keycode: 0,
+        _ext_pad: [0; 6],
+    };
+    let req_addr = (&mut sh.app_req as *mut AppAbiRequest as usize) as u64;
+    let _ = invoke_module_user_mode(mod_info.entry, req_addr, 0, 0, 0, 0, PERIPH_APP);
+}
+
 fn push_attach_app_surface(pid: u16, workspace: u8, surf_ptr: *const u32, generation: u32) {
     let mut msg = IpcMessage::empty();
     msg.opcode = ABI_OP_ATTACH_APP_SURFACE;
@@ -4032,12 +4112,15 @@ fn notify_os_and_apps_hotplug(
     let term_mod = unsafe { *APP_TERM_MOD.0.get() };
     let ff_mod = unsafe { *APP_FF_MOD.0.get() };
     let fm_mod = unsafe { *APP_FM_MOD.0.get() };
+    let settings_mod = unsafe { *APP_SETTINGS_MOD.0.get() };
     let term_surf = unsafe { (*APP_SURF_TERM.0.get()).0.as_mut_ptr() };
     let ff_surf = unsafe { (*APP_SURF_FF.0.get()).0.as_mut_ptr() };
     let fm_surf = unsafe { (*APP_SURF_FM.0.get()).0.as_mut_ptr() };
+    let settings_surf = unsafe { (*APP_SURF_SETTINGS.0.get()).0.as_mut_ptr() };
     let _ = dispatch_app_hotplug_op(term_mod, 5, term_surf, driver_id, attached, class_code, generation);
     let _ = dispatch_app_hotplug_op(ff_mod, 4, ff_surf, driver_id, attached, class_code, generation);
     let _ = dispatch_app_hotplug_op(fm_mod, 6, fm_surf, driver_id, attached, class_code, generation);
+    let _ = dispatch_app_hotplug_op(settings_mod, 8, settings_surf, driver_id, attached, class_code, generation);
 }
 
 fn mod_entry_for_class(class_code: u8, subclass: u8, prog_if: u8, fallback_entry: u64) -> u64 {
@@ -4265,9 +4348,11 @@ fn poll_extra_driver_ring(
     let term_mod = unsafe { *APP_TERM_MOD.0.get() };
     let ff_mod = unsafe { *APP_FF_MOD.0.get() };
     let fm_mod = unsafe { *APP_FM_MOD.0.get() };
+    let settings_mod = unsafe { *APP_SETTINGS_MOD.0.get() };
     let term_surf = unsafe { (*APP_SURF_TERM.0.get()).0.as_mut_ptr() };
     let ff_surf = unsafe { (*APP_SURF_FF.0.get()).0.as_mut_ptr() };
     let fm_surf = unsafe { (*APP_SURF_FM.0.get()).0.as_mut_ptr() };
+    let settings_surf = unsafe { (*APP_SURF_SETTINGS.0.get()).0.as_mut_ptr() };
 
     while let Some(msg) = ring.pop() {
         if msg.opcode == HID_OP_KEY {
@@ -4279,6 +4364,7 @@ fn poll_extra_driver_ring(
                 let next = match cur {
                     5 => 4,
                     4 => 6,
+                    6 => 8,
                     _ => 5,
                 };
                 FOCUSED_APP_PID.store(next, Ordering::Release);
@@ -4302,6 +4388,19 @@ fn poll_extra_driver_ring(
                         6,
                         VfsDirKind::System as u8,
                         fm_surf,
+                        AppAbiOp::InputKey,
+                        ch,
+                        ext_kc,
+                        mods,
+                        0,
+                        0,
+                        generation,
+                    ),
+                    8 => dispatch_app_op(
+                        settings_mod,
+                        8,
+                        VfsDirKind::System as u8,
+                        settings_surf,
                         AppAbiOp::InputKey,
                         ch,
                         ext_kc,
@@ -4347,6 +4446,19 @@ fn poll_extra_driver_ring(
                     5,
                     VfsDirKind::System as u8,
                     term_surf,
+                    AppAbiOp::InputPointer,
+                    0,
+                    0,
+                    0,
+                    dx,
+                    dy,
+                    generation,
+                ),
+                8 => dispatch_app_op(
+                    settings_mod,
+                    8,
+                    VfsDirKind::System as u8,
+                    settings_surf,
                     AppAbiOp::InputPointer,
                     0,
                     0,
@@ -4765,6 +4877,68 @@ fn op_hotplug_daemon_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
                 0,
                 ctx.profile.generation,
             );
+            let settings_mod = unsafe { *APP_SETTINGS_MOD.0.get() };
+            let settings_surf = unsafe { (*APP_SURF_SETTINGS.0.get()).0.as_mut_ptr() };
+            dispatch_app_op(
+                settings_mod,
+                8,
+                app_msg.arg0 as u8,
+                settings_surf,
+                AppAbiOp::VfsSync,
+                0,
+                0,
+                0,
+                0,
+                0,
+                ctx.profile.generation,
+            );
+        } else if app_msg.opcode == APP_IPC_OP_DRIVER_RELOAD {
+            let slot_idx = app_msg.arg0 as usize;
+            let cls = (app_msg.arg1 & 0xFF) as u8;
+            if slot_idx < trap::TOTAL_QUARANTINE_SLOTS {
+                PERIPH_QUARANTINED[slot_idx].store(false, Ordering::Release);
+            }
+            if slot_idx < MAX_HARDWARE_NODES {
+                let did = NODE_DRIVER_HANDLES[slot_idx].load(Ordering::Acquire);
+                if did != INVALID_DRIVER_ID {
+                    let settings_mod = unsafe { *APP_SETTINGS_MOD.0.get() };
+                    let settings_surf = unsafe { (*APP_SURF_SETTINGS.0.get()).0.as_mut_ptr() };
+                    let _ = dispatch_app_hotplug_op(settings_mod, 8, settings_surf, did, 1, cls, ctx.profile.generation);
+                }
+            }
+        } else if app_msg.opcode == APP_IPC_OP_DRIVER_DISABLE {
+            let slot_idx = app_msg.arg0 as usize;
+            let cls = (app_msg.arg1 & 0xFF) as u8;
+            if slot_idx < trap::TOTAL_QUARANTINE_SLOTS {
+                PERIPH_QUARANTINED[slot_idx].store(true, Ordering::Release);
+            }
+            if slot_idx < MAX_HARDWARE_NODES {
+                let did = NODE_DRIVER_HANDLES[slot_idx].load(Ordering::Acquire);
+                if did != INVALID_DRIVER_ID {
+                    let settings_mod = unsafe { *APP_SETTINGS_MOD.0.get() };
+                    let settings_surf = unsafe { (*APP_SURF_SETTINGS.0.get()).0.as_mut_ptr() };
+                    let _ = dispatch_app_hotplug_op(settings_mod, 8, settings_surf, did, 0, cls, ctx.profile.generation);
+                }
+            }
+        } else if app_msg.opcode == HID_OP_MOUSE && app_msg.dst_pid == 8 {
+            FOCUSED_APP_PID.store(8, Ordering::Release);
+            let px = (app_msg.arg0 & 0xFFFF) as i16;
+            let py = (app_msg.arg1 & 0xFFFF) as i16;
+            let buttons = ((app_msg.payload[0] >> 32) & 0xFF) as u8;
+            let settings_mod = unsafe { *APP_SETTINGS_MOD.0.get() };
+            let settings_surf = unsafe { (*APP_SURF_SETTINGS.0.get()).0.as_mut_ptr() };
+            dispatch_app_pointer_op(
+                settings_mod,
+                8,
+                VfsDirKind::System as u8,
+                settings_surf,
+                px,
+                py,
+                buttons,
+                ctx.profile.generation,
+            );
+        } else if app_msg.opcode == APP_IPC_OP_CAP_TOGGLE || app_msg.opcode == APP_IPC_OP_BG_COLOR {
+            // Forwarded directly to GUI compositor ring below.
         }
         let _ = user_gui_event_ring().push(app_msg);
     }
@@ -5003,13 +5177,16 @@ fn render_gui_frame(ctx: &mut SynthRuntimeCtx, early_mode: bool) -> i32 {
         let term_mod = unsafe { *APP_TERM_MOD.0.get() };
         let ff_mod = unsafe { *APP_FF_MOD.0.get() };
         let fm_mod = unsafe { *APP_FM_MOD.0.get() };
+        let settings_mod = unsafe { *APP_SETTINGS_MOD.0.get() };
         let term_surf = unsafe { (*APP_SURF_TERM.0.get()).0.as_mut_ptr() };
         let ff_surf = unsafe { (*APP_SURF_FF.0.get()).0.as_mut_ptr() };
         let fm_surf = unsafe { (*APP_SURF_FM.0.get()).0.as_mut_ptr() };
+        let settings_surf = unsafe { (*APP_SURF_SETTINGS.0.get()).0.as_mut_ptr() };
 
         dispatch_app_op(term_mod, 5, VfsDirKind::System as u8, term_surf, AppAbiOp::Init, 0, 0, 0, 0, 0, ctx.profile.generation);
         dispatch_app_op(ff_mod, 4, VfsDirKind::System as u8, ff_surf, AppAbiOp::Init, 0, 0, 0, 0, 0, ctx.profile.generation);
         dispatch_app_op(fm_mod, 6, VfsDirKind::System as u8, fm_surf, AppAbiOp::Init, 0, 0, 0, 0, 0, ctx.profile.generation);
+        dispatch_app_op(settings_mod, 8, VfsDirKind::System as u8, settings_surf, AppAbiOp::Init, 0, 0, 0, 0, 0, ctx.profile.generation);
 
         let mut s = 0usize;
         while s < MAX_HARDWARE_NODES {
@@ -5019,6 +5196,7 @@ fn render_gui_frame(ctx: &mut SynthRuntimeCtx, early_mode: bool) -> i32 {
                     let _ = dispatch_app_hotplug_op(term_mod, 5, term_surf, did, 1, info.class_code, ctx.profile.generation);
                     let _ = dispatch_app_hotplug_op(ff_mod, 4, ff_surf, did, 1, info.class_code, ctx.profile.generation);
                     let _ = dispatch_app_hotplug_op(fm_mod, 6, fm_surf, did, 1, info.class_code, ctx.profile.generation);
+                    let _ = dispatch_app_hotplug_op(settings_mod, 8, settings_surf, did, 1, info.class_code, ctx.profile.generation);
                 }
             }
             s += 1;
@@ -5032,6 +5210,9 @@ fn render_gui_frame(ctx: &mut SynthRuntimeCtx, early_mode: bool) -> i32 {
         }
         if fm_mod.entry != 0 {
             push_attach_app_surface(6, 2, fm_surf as *const u32, ctx.profile.generation);
+        }
+        if settings_mod.entry != 0 {
+            push_attach_app_surface(8, 0, settings_surf as *const u32, ctx.profile.generation);
         }
         unsafe { *APP_SURFACES_SENT.0.get() = 1 };
     }
@@ -6174,6 +6355,7 @@ fn abanto_boot_direct_normalized(uboot: UnifiedBootContext) -> ! {
                     let term_mod = preload_bundle_module(bundle, b"app/terminal.aep", AEP9_MAGIC, isa_id);
                     let ff_mod = preload_bundle_module(bundle, b"app/firefox.aep", AEP9_MAGIC, isa_id);
                     let fm_mod = preload_bundle_module(bundle, b"app/filemanager.aep", AEP9_MAGIC, isa_id);
+                    let settings_mod = preload_bundle_module(bundle, b"app/settings.aep", AEP9_MAGIC, isa_id);
 
                     record_critical_range(os_mod.base, os_mod.size);
                     record_critical_range(drv_mod.base, drv_mod.size);
@@ -6189,6 +6371,7 @@ fn abanto_boot_direct_normalized(uboot: UnifiedBootContext) -> ! {
                     record_critical_range(term_mod.base, term_mod.size);
                     record_critical_range(ff_mod.base, ff_mod.size);
                     record_critical_range(fm_mod.base, fm_mod.size);
+                    record_critical_range(settings_mod.base, settings_mod.size);
 
                     unsafe {
                         *CORE_OS_MOD.0.get() = os_mod;
@@ -6205,6 +6388,7 @@ fn abanto_boot_direct_normalized(uboot: UnifiedBootContext) -> ! {
                         *APP_TERM_MOD.0.get() = term_mod;
                         *APP_FF_MOD.0.get() = ff_mod;
                         *APP_FM_MOD.0.get() = fm_mod;
+                        *APP_SETTINGS_MOD.0.get() = settings_mod;
                     }
                     ctx.os_entry_addr = os_mod.entry;
                     ctx.drv_entry_addr = drv_mod.entry;
@@ -6821,6 +7005,11 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
         b'l' as u16, b'e' as u16, b'm' as u16, b'a' as u16, b'n' as u16, b'a' as u16, b'g' as u16,
         b'e' as u16, b'r' as u16, b'.' as u16, b'a' as u16, b'e' as u16, b'p' as u16, 0,
     ];
+    const APP_SETTINGS_PATH: [u16; 18] = [
+        b'\\' as u16, b'a' as u16, b'p' as u16, b'p' as u16, b'\\' as u16, b's' as u16, b'e' as u16,
+        b't' as u16, b't' as u16, b'i' as u16, b'n' as u16, b'g' as u16, b's' as u16, b'.' as u16,
+        b'a' as u16, b'e' as u16, b'p' as u16, 0,
+    ];
 
     const ABI_CONTRACT_PATH: [u16; 26] = [
         b'\\' as u16, b's' as u16, b'y' as u16, b's' as u16, b't' as u16, b'e' as u16, b'm' as u16,
@@ -6856,6 +7045,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
     let term_mod = preload_fat_module(bs, root, APP_TERM_PATH.as_ptr(), AEP9_MAGIC, isa_id);
     let ff_mod = preload_fat_module(bs, root, APP_FF_PATH.as_ptr(), AEP9_MAGIC, isa_id);
     let fm_mod = preload_fat_module(bs, root, APP_FM_PATH.as_ptr(), AEP9_MAGIC, isa_id);
+    let settings_mod = preload_fat_module(bs, root, APP_SETTINGS_PATH.as_ptr(), AEP9_MAGIC, isa_id);
 
     record_critical_range(os_mod.base, os_mod.size);
     record_critical_range(drv_mod.base, drv_mod.size);
@@ -6871,6 +7061,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
     record_critical_range(term_mod.base, term_mod.size);
     record_critical_range(ff_mod.base, ff_mod.size);
     record_critical_range(fm_mod.base, fm_mod.size);
+    record_critical_range(settings_mod.base, settings_mod.size);
 
     // Dynamically discover and verify any third-party \driver\*.adm and \app\*.aep packages.
     const DRV_DIR_PATH: [u16; 8] = [b'\\' as u16, b'd' as u16, b'r' as u16, b'i' as u16, b'v' as u16, b'e' as u16, b'r' as u16, 0];
@@ -6894,6 +7085,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
         *APP_TERM_MOD.0.get() = term_mod;
         *APP_FF_MOD.0.get() = ff_mod;
         *APP_FM_MOD.0.get() = fm_mod;
+        *APP_SETTINGS_MOD.0.get() = settings_mod;
     }
 
     ctx.os_entry_addr = os_mod.entry;

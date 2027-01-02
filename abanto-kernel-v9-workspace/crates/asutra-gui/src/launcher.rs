@@ -426,23 +426,23 @@ pub fn launcher_popup_rect(spec: &XmlLauncherSpec, screen_w: i32, screen_h: i32,
 
 #[inline]
 pub fn launcher_header_rect(pop: Rect) -> Rect {
-    Rect::new(pop.x, pop.y, pop.w, 46)
+    Rect::new(pop.x, pop.y, pop.w, 52)
 }
 
 #[inline]
 pub fn launcher_footer_rect(pop: Rect) -> Rect {
-    Rect::new(pop.x, pop.bottom() - 40, pop.w, 40)
+    Rect::new(pop.x, pop.bottom() - 44, pop.w, 44)
 }
 
 #[inline]
 pub fn launcher_body_rect(pop: Rect) -> Rect {
-    Rect::new(pop.x, pop.y + 46, pop.w, (pop.h - 86).max(100))
+    Rect::new(pop.x, pop.y + 52, pop.w, (pop.h - 96).max(100))
 }
 
 #[inline]
 pub fn launcher_sidebar_rect(pop: Rect, sidebar_pct: i32) -> Rect {
     let body = launcher_body_rect(pop);
-    let sw = ((pop.w * sidebar_pct.clamp(22, 38)) / 100).max(118);
+    let sw = ((pop.w * sidebar_pct.clamp(24, 38)) / 100).clamp(132, 205);
     Rect::new(body.x, body.y, sw, body.h)
 }
 
@@ -456,38 +456,43 @@ pub fn launcher_grid_rect(pop: Rect, sidebar_pct: i32) -> Rect {
 #[inline]
 pub fn launcher_category_rect(pop: Rect, sidebar_pct: i32, idx: usize) -> Rect {
     let sb = launcher_sidebar_rect(pop, sidebar_pct);
-    let row_h = ((sb.h - 12) / (LAUNCHER_CAT_COUNT as i32)).clamp(20, 28);
-    Rect::new(sb.x + 6, sb.y + 6 + (idx as i32) * row_h, sb.w - 12, row_h - 2)
+    let row_h = ((sb.h - 12) / (LAUNCHER_CAT_COUNT as i32)).clamp(22, 34);
+    Rect::new(sb.x + 8, sb.y + 6 + (idx as i32) * row_h, sb.w - 16, row_h - 3)
 }
 
 #[inline]
 pub fn launcher_grid_cell_rect(pop: Rect, sidebar_pct: i32, visible_idx: usize) -> Rect {
     let gr = launcher_grid_rect(pop, sidebar_pct);
     let pad = 10;
-    let col_w = ((gr.w - pad * 2) / (LAUNCHER_COLS as i32)).max(64);
-    let row_h = 84;
+    let col_w = ((gr.w - pad * 2) / (LAUNCHER_COLS as i32)).max(68);
+    let row_h = 94.min((gr.h - 16).max(76) / 3).max(78);
     let col = (visible_idx % LAUNCHER_COLS) as i32;
     let row = (visible_idx / LAUNCHER_COLS) as i32;
-    Rect::new(gr.x + pad + col * col_w, gr.y + 8 + row * row_h, col_w - 4, row_h - 4)
+    Rect::new(gr.x + pad + col * col_w, gr.y + 8 + row * row_h, col_w - 6, row_h - 6)
 }
 
 #[inline]
 pub fn launcher_footer_tab_rect(pop: Rect, idx: usize) -> Rect {
     let ft = launcher_footer_rect(pop);
-    Rect::new(ft.x + 8 + (idx as i32) * 102, ft.y + 6, 96, 28)
+    Rect::new(ft.x + 10 + (idx as i32) * 108, ft.y + 7, 102, 30)
 }
 
 #[inline]
 pub fn launcher_power_btn_rect(pop: Rect, idx: usize) -> Rect {
     let ft = launcher_footer_rect(pop);
-    // idx 0 = Sleep, 1 = Restart, 2 = Shut Down (right-aligned)
-    let w = if idx == 2 { 86 } else { 70 };
-    let x = match idx {
-        0 => ft.right() - 240,
-        1 => ft.right() - 166,
-        _ => ft.right() - 92,
+    // idx 0 = Sleep, 1 = Restart, 2 = Shut Down, 3 = Leave... (right-aligned)
+    let w = match idx {
+        2 => 92,
+        3 => 74,
+        _ => 76,
     };
-    Rect::new(x.max(ft.x + 214), ft.y + 6, w, 28)
+    let x = match idx {
+        0 => ft.right() - 332,
+        1 => ft.right() - 252,
+        2 => ft.right() - 172,
+        _ => ft.right() - 78,
+    };
+    Rect::new(x.max(ft.x + 224), ft.y + 7, w, 30)
 }
 
 pub fn hit_test_launcher(
@@ -518,6 +523,9 @@ pub fn hit_test_launcher(
     }
     if launcher_power_btn_rect(pop, 2).contains(px, py) {
         return LauncherHitAction::Power(PowerAction::PowerOff);
+    }
+    if launcher_power_btn_rect(pop, 3).contains(px, py) {
+        return LauncherHitAction::Close;
     }
 
     if st.tab == LauncherTab::Applications {

@@ -1,0 +1,80 @@
+<!-- crates/asutra-gui/themes/asutra_plasma_3d.xml -->
+<AsutraTheme name="AbantoPlasma3D" resolution="HD_32BPP" antialias="4x" shadow_depth="16">
+
+  <!-- 1. 3D Dynamic Wallpaper & Desktop Icon Grid -->
+  <DesktopWallpaper id="main_bg" style="twilight_lantern_3d" vignette="true">
+    <DesktopShortcutGrid x="24" y="24" gap_x="20" gap_y="24" shadow="true">
+      <ShortcutItem id="sc_notes" label="article topics.txt" icon="doc_text_3d" target="/user/article_topics.txt" />
+      <ShortcutItem id="sc_yt" label="YouTube" icon="youtube_red_3d" target="/app/firefox.aep" />
+      <!-- apm install --shortcut dynamically appends new .aep icons here -->
+    </DesktopShortcutGrid>
+  </DesktopWallpaper>
+
+  <!-- 2. KDE Plasma-Style 3D Glass Application Launcher (Start Menu) -->
+  <AppLauncherPopup id="start_menu" x="0" y="bottom-520" width="660" height="520"
+                    bg_rgba="#1E222AE6" border_rgba="#4A556880" corner_radius="6"
+                    elevation_3d="24" backdrop_blur="true">
+
+    <!-- Top Bar: Profile Avatar + Username + HD Search Input -->
+    <LauncherHeader height="52" bg_rgba="#161920F0">
+      <UserProfile x="16" y="10" avatar="abanto_gear_3d" name="Jivendra Sah" font_weight="bold" />
+      <SearchInput id="launcher_search" x="215" y="10" width="380" height="32"
+                   placeholder="Search..." bg_rgba="#12141A" border_focus="#3B82F6" radius="4" />
+      <PinButton x="615" y="14" icon="pin_3d" />
+    </LauncherHeader>
+
+    <!-- Left Column: 3D Highlighted Category Sidebar -->
+    <CategorySidebar x="0" y="52" width="205" height="424" bg_rgba="#181B22D8">
+      <CategoryItem id="cat_fav" label="Favorites" icon="star_blue_3d" active="true" highlight_bg="#2B5B84" />
+      <CategoryItem id="cat_all" label="All Applications" icon="grid_3d" />
+      <CategoryItem id="cat_dev" label="Development" icon="code_3d" />
+      <CategoryItem id="cat_gfx" label="Graphics" icon="palette_3d" />
+      <CategoryItem id="cat_net" label="Internet" icon="globe_3d" />
+      <CategoryItem id="cat_media" label="Multimedia" icon="play_3d" />
+      <CategoryItem id="cat_office" label="Office" icon="office_3d" />
+      <CategoryItem id="cat_settings" label="Settings" icon="gear_3d" />
+      <CategoryItem id="cat_system" label="System" icon="monitor_3d" />
+      <CategoryItem id="cat_utils" label="Utilities" icon="wrench_3d" />
+      <CategoryItem id="cat_help" label="Help" icon="help_3d" />
+    </CategorySidebar>
+
+    <!-- Right Column: 4-Column 3D App Icon Grid -->
+    <AppIconGrid x="205" y="52" width="455" height="424" columns="4" cell_w="105" cell_h="96"
+                 hover_bevel_3d="true" hover_rgba="#FFFFFF1A">
+      <AppTile label="Terminal" icon="tilix_3d" exec="/app/terminal.aep" />
+      <AppTile label="Brave Browser" icon="brave_3d" exec="/app/firefox.aep" />
+      <AppTile label="Firefox Browser" icon="firefox_3d" exec="/app/firefox.aep" />
+      <AppTile label="Code Editor" icon="vscode_3d" exec="/app/editor.aep" />
+      <AppTile label="App Store (APM)" icon="discover_3d" exec="/app/filemanager.aep" />
+      <AppTile label="File Manager" icon="dolphin_3d" exec="/app/filemanager.aep" />
+      <AppTile label="System Monitor" icon="sysmon_3d" exec="/app/sysmon.aep" />
+      <AppTile label="System Settings" icon="settings_3d" exec="/app/settings.aep" />
+      <AppTile label="Konsole" icon="konsole_3d" exec="/app/terminal.aep" />
+    </AppIconGrid>
+
+    <!-- Footer Bar: Applications / Places Tabs & Real Power Actions -->
+    <LauncherFooter x="0" y="476" height="44" bg_rgba="#14171DF5" border_top="#2D3748">
+      <TabButton id="tab_apps" x="12" y="6" label="Applications" icon="grid_blue_3d" active="true" />
+      <TabButton id="tab_places" x="125" y="6" label="Places" icon="compass_3d" />
+
+      <PowerAction x="235" y="6" label="Sleep" icon="moon_3d" action="POWER_SLEEP" />
+      <PowerAction x="315" y="6" label="Restart" icon="refresh_3d" action="POWER_REBOOT" />
+      <PowerAction x="405" y="6" label="Shut Down" icon="power_red_3d" action="POWER_OFF" />
+      <PowerAction x="565" y="6" label="Leave..." icon="exit_3d" action="SESSION_LOCK" />
+    </LauncherFooter>
+  </AppLauncherPopup>
+
+  <!-- 3. Bottom Glass Taskbar & System Tray -->
+  <BottomTaskbar x="0" y="bottom-42" width="100%" height="42" bg_rgba="#14171CE8"
+                 top_highlight_3d="#FFFFFF25" elevation_3d="12">
+    <StartButton id="btn_abanto_start" x="8" y="4" width="34" height="34" icon="abanto_logo_3d" />
+    <TaskbarPinnedApps x="52" y="4" gap="8" active_underline="#3B82F6" />
+    <SystemTray x="right-210" y="6" gap="10">
+      <TrayIcon id="tray_usb" icon="usb_3d" />
+      <TrayIcon id="tray_net" icon="wifi_3d" />
+      <TrayIcon id="tray_vol" icon="speaker_3d" />
+      <ClockWidget id="tray_clock" time="4:12 PM" date="03/01/27" />
+    </SystemTray>
+  </BottomTaskbar>
+
+</AsutraTheme>

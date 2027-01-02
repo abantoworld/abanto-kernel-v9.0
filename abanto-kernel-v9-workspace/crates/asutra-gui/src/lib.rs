@@ -23,10 +23,12 @@ pub mod font8x8;
 pub mod launcher;
 pub mod layout;
 pub mod personalize;
+pub mod raster3d;
 pub mod trash;
 pub mod window;
 pub mod xml_ui;
 
+pub use personalize::PLASMA_3D_THEME_XML;
 use abanto_abi::{AbiStatus, CapPerm, GuiAbiHandshake};
 use core::panic::PanicInfo;
 
@@ -55,6 +57,7 @@ fn asutra_gui_abi_entry_impl(handshake: *const GuiAbiHandshake) -> i32 {
 
     compositor::sync_telemetry(&hs.telemetry);
     if !compositor::is_initialized() || hs.frame_seq == 0 {
+        let _plasma = xml_ui::parse_plasma_3d_xml(PLASMA_3D_THEME_XML);
         compositor::init(&hs.surface.fb);
         aep_loader::register_builtin_manifests();
         if !hs.surface.hid_event_ring.is_null() {

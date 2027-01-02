@@ -211,6 +211,7 @@ pub mod CapPerm {
     pub const FS_WRITE: u32 = 1 << 7;
     pub const FB_PRESENT: u32 = 1 << 8;
     pub const HOTPLUG_MINT: u32 = 1 << 9;
+    pub const NET_IO: u32 = 1 << 10;
 }
 
 /// Polyglot multi-ISA kernel entry header (`AKB9`, exact 64 bytes).
@@ -1720,6 +1721,10 @@ pub const APP_IPC_OP_VFS_SYNC: u32 = 0x4150_0002;
 pub const APP_IPC_OP_NAV_URL: u32 = 0x4150_0003;
 pub const APP_IPC_OP_LAUNCH_WIZARD: u32 = 0x4150_0004;
 pub const APP_IPC_OP_LAUNCH_APP: u32 = 0x4150_0005;
+pub const APP_IPC_OP_DRIVER_RELOAD: u32 = 0x4150_0006;
+pub const APP_IPC_OP_DRIVER_DISABLE: u32 = 0x4150_0007;
+pub const APP_IPC_OP_BG_COLOR: u32 = 0x4150_0008;
+pub const APP_IPC_OP_CAP_TOGGLE: u32 = 0x4150_0009;
 pub const APM_IPC_OP_INSTALL: u32 = 0x4150_4D01;
 pub const APM_IPC_OP_REMOVE: u32 = 0x4150_4D02;
 pub const APM_IPC_OP_LIST: u32 = 0x4150_4D03;

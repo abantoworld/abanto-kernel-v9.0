@@ -203,6 +203,7 @@ pub fn attach_or_update_surface(
         4 => b"firefox.aep",
         5 => b"terminal.aep",
         6 => b"filemanager.aep",
+        8 => b"settings.aep",
         _ => b"app.aep",
     };
     let n = lbl.len().min(28);
@@ -225,6 +226,33 @@ fn make_name(src: &[u8]) -> [u8; 28] {
     let n = src.len().min(28);
     buf[..n].copy_from_slice(&src[..n]);
     buf
+}
+
+pub fn set_surface_caps(name: &[u8], new_caps: u32) {
+    // SAFETY: Single GUI owner updates capability bitmask on matching surface slot.
+    let st = unsafe { &mut *REGISTRY.0.get() };
+    let mut i = 0usize;
+    while i < MAX_AEP_SURFACES {
+        if st.surfaces[i].active {
+            let sname = st.surfaces[i].name_bytes();
+            if sname.len() == name.len() {
+                let mut eq = true;
+                let mut bi = 0usize;
+                while bi < sname.len() {
+                    if sname[bi].to_ascii_lowercase() != name[bi].to_ascii_lowercase() {
+                        eq = false;
+                        break;
+                    }
+                    bi += 1;
+                }
+                if eq {
+                    st.surfaces[i].granted_caps = new_caps;
+                    st.surfaces[i].dirty = 1;
+                }
+            }
+        }
+        i += 1;
+    }
 }
 
 pub fn register_builtin_manifests() {
@@ -268,6 +296,16 @@ pub fn register_builtin_manifests() {
         crc32: 0,
         name: make_name(b"apm-center.aep"),
     };
+    let settings = Aep8Header {
+        magic: AEP8_MAGIC,
+        abi_version: 8,
+        required_caps: CapPerm::FB_PRESENT | CapPerm::IPC_SEND | CapPerm::IPC_RECV | CapPerm::FS_READ,
+        stack_pages: 12,
+        entry_offset: 0x1000,
+        code_size: 0,
+        crc32: 0,
+        name: make_name(b"settings.aep"),
+    };
 
     // SAFETY: Single loader initialization.
     let st = unsafe { &mut *REGISTRY.0.get() };
@@ -275,7 +313,8 @@ pub fn register_builtin_manifests() {
     st.apps[1] = terminal;
     st.apps[2] = filemanager;
     st.apps[3] = apm;
-    st.count = 4;
+    st.apps[4] = settings;
+    st.count = 5;
 
     st.surfaces[0] = AepSurfaceSlot {
         active: true,
@@ -326,6 +365,19 @@ pub fn register_builtin_manifests() {
         stride_px: 420,
         granted_caps: apm.required_caps,
         header: apm,
+        pixels_ptr: core::ptr::null(),
+        pixel_count: 0,
+    };
+    st.surfaces[4] = AepSurfaceSlot {
+        active: true,
+        pid: 8,
+        workspace: 0,
+        dirty: 1,
+        width: 480,
+        height: 300,
+        stride_px: 480,
+        granted_caps: settings.required_caps,
+        header: settings,
         pixels_ptr: core::ptr::null(),
         pixel_count: 0,
     };
