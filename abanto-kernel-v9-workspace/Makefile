@@ -10,4 +10,4 @@ image:
 	python3 tools/pack_image.py --out dist/abanto-v9-uefi.img
 
 clean:
-	rm -rf target dist
+	rm -rf target dist images

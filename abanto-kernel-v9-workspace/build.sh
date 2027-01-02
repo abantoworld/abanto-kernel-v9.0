@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-rm -rf dist build/slices
-mkdir -p dist dist/driver dist/app build/slices efi/BOOT
+rm -rf dist images build/slices
+mkdir -p dist dist/driver dist/app build/slices efi/BOOT images
 
 TARGETS=(
   "targets/x86_64-abanto.json:x86_64:linker/abanto_module.ld:x86_64-unknown-uefi:BOOTX64.EFI"
@@ -190,5 +190,5 @@ else
   echo "[AK9] cargo not found; running static audit, AKB9-IR generation, and image packaging only."
 fi
 
-python3 tools/pack_image.py --slices-dir build/slices --out dist/abanto-v9-uefi.img
-echo "[AK9] Done: pure AKB9-IR dist/abanto-kernel.akb (zero machine code) + dist/abanto-v9-uefi.img"
+python3 tools/pack_image.py --slices-dir build/slices --out dist/abanto-v9-uefi.img --bundle-out dist/abanto-bundle.img --images-dir images
+echo "[AK9] Done: pure AKB9-IR dist/abanto-kernel.akb + dist/abanto-bundle.img + dist/abanto-v9-uefi.img (direct images in images/)"

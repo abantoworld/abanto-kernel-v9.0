@@ -649,17 +649,25 @@ def build_esp_with_mtools(esp_sectors: int, esp_files: List[Tuple[str, str, byte
         return esp_path.read_bytes()
 
 
-def pack_image(root: Path, slices_dir: Path, out_path: Path, bundle_out: Path | None = None) -> None:
+def pack_image(
+    root: Path,
+    slices_dir: Path,
+    out_path: Path,
+    bundle_out: Path | None = None,
+    images_dir: Path | None = None,
+) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     dist = root / "dist"
     dist.mkdir(parents=True, exist_ok=True)
     (dist / "driver").mkdir(parents=True, exist_ok=True)
     (dist / "app").mkdir(parents=True, exist_ok=True)
 
-    # Remove any legacy per-ISA split files from dist/
-    for pattern in ("*-x86_64.*", "*-aarch64.*", "*-riscv64.*"):
+    # Remove any legacy per-ISA split or direct-boot files from dist/
+    for pattern in ("*-x86_64.*", "*-aarch64.*", "*-riscv64.*", "abanto-direct-*"):
         for old in dist.glob(pattern):
             old.unlink()
+
+    final_images_dir = images_dir if images_dir is not None else (root / "images")
 
     isa_map = [(1, "x86_64"), (2, "aarch64"), (3, "riscv64")]
 
@@ -940,7 +948,8 @@ def pack_image(root: Path, slices_dir: Path, out_path: Path, bundle_out: Path | 
                 arch_tag = "aarch64" if efi_name == "BOOTAA64.EFI" else "riscv64"
                 pad_len = align_up(len(loader_bytes), 4096) - len(loader_bytes)
                 direct_img = loader_bytes + (b"\x00" * pad_len) + bundle_bytes
-                direct_path = dist / f"abanto-direct-{arch_tag}.img"
+                final_images_dir.mkdir(parents=True, exist_ok=True)
+                direct_path = final_images_dir / f"abanto-direct-{arch_tag}.img"
                 direct_path.write_bytes(direct_img)
                 print(f"[DIRECT OK] Built appended non-UEFI image {direct_path} ({len(direct_img)} bytes)")
         else:
@@ -986,13 +995,20 @@ def main() -> None:
     parser.add_argument("--slices-dir", default="build/slices")
     parser.add_argument("--out", default="dist/abanto-v9-uefi.img")
     parser.add_argument("--bundle-out", default="dist/abanto-bundle.img")
+    parser.add_argument("--images-dir", default="images")
     parser.add_argument("--audit-only", action="store_true")
     args = parser.parse_args()
     root = Path(__file__).resolve().parent.parent
     if not audit_workspace(root):
         raise SystemExit(1)
     if not args.audit_only:
-        pack_image(root, root / args.slices_dir, root / args.out, root / args.bundle_out)
+        pack_image(
+            root,
+            root / args.slices_dir,
+            root / args.out,
+            root / args.bundle_out,
+            root / args.images_dir,
+        )
 
 
 if __name__ == "__main__":

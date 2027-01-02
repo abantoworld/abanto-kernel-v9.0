@@ -134,7 +134,15 @@ jobs:
           for app_name in ("terminal.aep", "firefox.aep", "filemanager.aep"):
               verify_fat(dist / "app" / app_name, b"AEP9", require_elf=True)
 
-          # 4. Verify all 3 pure #![no_std] synthesizing UEFI loaders
+          # 4. Verify architecture-neutral boot bundle & ABI9 contract in dist/
+          bundle_path = dist / "abanto-bundle.img"
+          assert bundle_path.exists(), f"ERROR: Missing {bundle_path}"
+          bundle_hdr = bundle_path.read_bytes()[:64]
+          assert bundle_hdr[:4] == b"AKBD", f"Bad bundle magic: {bundle_hdr[:4]!r}"
+          abi_path = dist / "abanto-kernel.abi"
+          assert abi_path.exists() and abi_path.read_bytes()[:4] == b"ABI9", f"Missing/invalid {abi_path}"
+
+          # 5. Verify all 3 pure #![no_std] synthesizing UEFI loaders (and non-UEFI direct images in images/)
           for efi_name in ("BOOTX64.EFI", "BOOTAA64.EFI", "BOOTRISCV64.EFI"):
               efi_path = ws / "efi" / "BOOT" / efi_name
               assert efi_path.exists(), f"ERROR: Missing UEFI loader {efi_path}"
@@ -146,6 +154,9 @@ jobs:
                   mach = struct.unpack_from("<H", efi_bytes, pe_off + 4)[0]
                   assert mach == 0x5064, f"Expected RISC-V PE machine 0x5064, got {mach:#06x}"
               print(f"Verified {efi_name} (PE/COFF MZ synthesizer loader, {len(efi_bytes)} bytes)")
+          for arch_tag in ("aarch64", "riscv64"):
+              direct_img = ws / "images" / f"abanto-direct-{arch_tag}.img"
+              assert direct_img.exists() and direct_img.stat().st_size > 0, f"Missing {direct_img}"
           '
 
       - name: 7. Boot & Capture Multi-Arch GUI Screenshots (x86_64, ARM64, RISC-V 64)
@@ -277,12 +288,15 @@ jobs:
           name: abanto-kernel-v9-artifacts
           path: |
             abanto-kernel-v9-workspace/dist/abanto-kernel.akb
+            abanto-kernel-v9-workspace/dist/abanto-kernel.abi
             abanto-kernel-v9-workspace/dist/abanto-os.aos
             abanto-kernel-v9-workspace/dist/abanto-drivers.adm
             abanto-kernel-v9-workspace/dist/asutra-gui.aui
             abanto-kernel-v9-workspace/dist/driver/*.adm
             abanto-kernel-v9-workspace/dist/app/*.aep
+            abanto-kernel-v9-workspace/dist/abanto-bundle.img
             abanto-kernel-v9-workspace/dist/abanto-v9-uefi.img
+            abanto-kernel-v9-workspace/images/abanto-direct-*.img
             abanto-kernel-v9-workspace/efi/BOOT/BOOTX64.EFI
             abanto-kernel-v9-workspace/efi/BOOT/BOOTAA64.EFI
             abanto-kernel-v9-workspace/efi/BOOT/BOOTRISCV64.EFI
@@ -307,10 +321,13 @@ jobs:
             Self-Synthesizing Architecture-Neutral `AKB9-IR` release: `abanto-kernel.akb` contains zero pre-compiled machine code; native `x86_64` / `aarch64` / `riscv64` machine code is synthesized live at boot by the pure `#![no_std]` UEFI bootstrapper (`BOOTX64.EFI`, `BOOTAA64.EFI`, `BOOTRISCV64.EFI`).
           files: |
             abanto-kernel-v9-workspace/dist/abanto-kernel.akb
+            abanto-kernel-v9-workspace/dist/abanto-kernel.abi
             abanto-kernel-v9-workspace/dist/abanto-os.aos
             abanto-kernel-v9-workspace/dist/abanto-drivers.adm
             abanto-kernel-v9-workspace/dist/asutra-gui.aui
+            abanto-kernel-v9-workspace/dist/abanto-bundle.img
             abanto-kernel-v9-workspace/dist/abanto-v9-uefi.img
+            abanto-kernel-v9-workspace/images/abanto-direct-*.img
             abanto-kernel-v9-workspace/efi/BOOT/BOOTX64.EFI
             abanto-kernel-v9-workspace/efi/BOOT/BOOTAA64.EFI
             abanto-kernel-v9-workspace/efi/BOOT/BOOTRISCV64.EFI
