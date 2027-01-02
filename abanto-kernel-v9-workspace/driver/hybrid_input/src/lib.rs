@@ -667,14 +667,12 @@ fn bind_from_live_registry(reg: &LiveDeviceRegistry) -> u32 {
 // ---------------------------------------------------------------------------
 
 #[inline]
-fn xhci_active_dma(st: &HybridState) -> &mut XhciStaticDma {
-    let ptr = if st.xhci_dma_virt_base != 0 {
+fn xhci_active_dma(st: &HybridState) -> *mut XhciStaticDma {
+    if st.xhci_dma_virt_base != 0 {
         st.xhci_dma_virt_base as *mut XhciStaticDma
     } else {
         XHCI_DMA.0.get()
-    };
-    // SAFETY: Single driver owner accesses either verified KSVC DMA arena block or static aligned DMA struct.
-    unsafe { &mut *ptr }
+    }
 }
 
 #[inline]
@@ -894,22 +892,34 @@ fn xhci_init_controller(st: &mut HybridState) {
         st.xhci_dma_phys_base = XHCI_DMA.0.get() as u64;
     }
 
-    let dma = xhci_active_dma(st);
-    let dev_ctx_phys = xhci_dma_phys(st, dma.dev_ctx.as_ptr() as u64);
-    let evt_ring_phys = xhci_dma_phys(st, dma.evt_ring.as_ptr() as u64);
-    let dcbaa_phys = xhci_dma_phys(st, dma.dcbaa.as_ptr() as u64);
-    let cmd_ring_phys = xhci_dma_phys(st, dma.cmd_ring.as_ptr() as u64);
-    let erst_phys = xhci_dma_phys(st, dma.erst.as_ptr() as u64);
-
-    dma.dcbaa[0] = 0;
-    dma.dcbaa[1] = dev_ctx_phys;
-    dma.erst[0] = XhciErstEntry {
-        ring_seg_base: evt_ring_phys,
-        ring_seg_size: 64,
-        _reserved: 0,
+    let dma_ptr = xhci_active_dma(st);
+    // SAFETY: Single driver owner accesses `dma_ptr` strictly inside this scope with no overlapping `st` borrow.
+    let (dev_ctx_phys, evt_ring_phys, dcbaa_phys, cmd_ring_phys, erst_phys, ctrl_buf_virt, ctrl_buf_len) = unsafe {
+        let dma = &*dma_ptr;
+        (
+            xhci_dma_phys(st, dma.dev_ctx.as_ptr() as u64),
+            xhci_dma_phys(st, dma.evt_ring.as_ptr() as u64),
+            xhci_dma_phys(st, dma.dcbaa.as_ptr() as u64),
+            xhci_dma_phys(st, dma.cmd_ring.as_ptr() as u64),
+            xhci_dma_phys(st, dma.erst.as_ptr() as u64),
+            dma.ctrl_buf.as_ptr() as u64,
+            dma.ctrl_buf.len(),
+        )
     };
-    st.xhci_dma_base = xhci_dma_phys(st, dma.ctrl_buf.as_ptr() as u64);
-    st.xhci_dma_len = dma.ctrl_buf.len();
+    // SAFETY: Single driver owner initializes DCBAA and ERST entries before setting `USBCMD.RS`.
+    unsafe {
+        let dma = &mut *dma_ptr;
+        dma.dcbaa[0] = 0;
+        dma.dcbaa[1] = dev_ctx_phys;
+        dma.erst[0] = XhciErstEntry {
+            ring_seg_base: evt_ring_phys,
+            ring_seg_size: 64,
+            _reserved: 0,
+        };
+    }
+    let dma_base = xhci_dma_phys(st, ctrl_buf_virt);
+    st.xhci_dma_base = dma_base;
+    st.xhci_dma_len = ctrl_buf_len;
 
     let max_slots = (hcsparams1 & 0xFF).clamp(1, 31);
     let _ = mmio_w32(st.xhci_mmio, st.xhci_mmio_size, op + XHCI_OP_CONFIG, max_slots);
@@ -953,67 +963,99 @@ fn xhci_enumerate_port(st: &mut HybridState, port_idx: u32) {
         _ => 512, // SuperSpeed+
     };
 
-    let dma = xhci_active_dma(st);
-    xhci_push_cmd(st, dma, 0, 0, TRB_TYPE_ENABLE_SLOT);
-    let slot_id = xhci_wait_cmd_completion(st, dma).unwrap_or(1).max(1);
+    let dma_ptr = xhci_active_dma(st);
+    // SAFETY: Single driver owner; `dma_ptr` is disjoint from `st` so `&mut *dma_ptr` never aliases `st`.
+    xhci_push_cmd(st, unsafe { &mut *dma_ptr }, 0, 0, TRB_TYPE_ENABLE_SLOT);
+    // SAFETY: Single driver owner; disjoint from `st`.
+    let slot_id = xhci_wait_cmd_completion(st, unsafe { &mut *dma_ptr }).unwrap_or(1).max(1);
     st.xhci_usb_slot_id = slot_id;
-    let dev_ctx_phys = xhci_dma_phys(st, dma.dev_ctx.as_ptr() as u64);
-    dma.dcbaa[slot_id as usize] = dev_ctx_phys;
 
-    // Populate Input Context (Control Context @ 0, Slot Context @ 8, EP0 Context @ 16).
-    let ep0_phys = xhci_dma_phys(st, dma.ep0_ring.as_ptr() as u64);
-    dma.input_ctx = [0u32; 64];
-    dma.input_ctx[1] = (1 << 0) | (1 << 1); // Add Slot Context (A0) + EP0 Context (A1)
-    // Slot Context: Context Entries = 1, Speed
-    dma.input_ctx[8] = (1 << 27) | (speed << 20);
-    // Slot Context: Root Hub Port Number (1-based)
-    dma.input_ctx[9] = (port_idx + 1) << 16;
-    // EP0 Control Context: EP Type = 4 (Control Bidir), CErr = 3, Max Packet Size
-    dma.input_ctx[17] = (3 << 1) | (4 << 3) | (ep0_mps << 16);
-    dma.input_ctx[18] = ((ep0_phys & !0x0F) as u32) | 1; // TR Dequeue Low | DCS=1
-    dma.input_ctx[19] = (ep0_phys >> 32) as u32;
-    dma.input_ctx[20] = 8; // Avg TRB Length
+    let (dev_ctx_phys, ep0_phys, input_ctx_phys, intr_phys, kbd_phys) = {
+        // SAFETY: Single driver owner reading buffer base addresses from `dma_ptr`.
+        let dma = unsafe { &*dma_ptr };
+        (
+            xhci_dma_phys(st, dma.dev_ctx.as_ptr() as u64),
+            xhci_dma_phys(st, dma.ep0_ring.as_ptr() as u64),
+            xhci_dma_phys(st, dma.input_ctx.as_ptr() as u64),
+            xhci_dma_phys(st, dma.intr_ring.as_ptr() as u64),
+            xhci_dma_phys(st, dma.kbd_report.as_ptr() as u64),
+        )
+    };
 
-    let input_ctx_phys = xhci_dma_phys(st, dma.input_ctx.as_ptr() as u64);
-    xhci_push_cmd(st, dma, input_ctx_phys, (slot_id as u32) << 24, TRB_TYPE_ADDRESS_DEV);
-    let _ = xhci_wait_cmd_completion(st, dma);
+    // SAFETY: Single driver owner populating DCBAA and Input Context for ADDRESS_DEVICE.
+    unsafe {
+        let dma = &mut *dma_ptr;
+        dma.dcbaa[slot_id as usize] = dev_ctx_phys;
+        dma.input_ctx = [0u32; 64];
+        dma.input_ctx[1] = (1 << 0) | (1 << 1); // Add Slot Context (A0) + EP0 Context (A1)
+        // Slot Context: Context Entries = 1, Speed
+        dma.input_ctx[8] = (1 << 27) | (speed << 20);
+        // Slot Context: Root Hub Port Number (1-based)
+        dma.input_ctx[9] = (port_idx + 1) << 16;
+        // EP0 Control Context: EP Type = 4 (Control Bidir), CErr = 3, Max Packet Size
+        dma.input_ctx[17] = (3 << 1) | (4 << 3) | (ep0_mps << 16);
+        dma.input_ctx[18] = ((ep0_phys & !0x0F) as u32) | 1; // TR Dequeue Low | DCS=1
+        dma.input_ctx[19] = (ep0_phys >> 32) as u32;
+        dma.input_ctx[20] = 8; // Avg TRB Length
+    }
+
+    // SAFETY: Single driver owner; disjoint from `st`.
+    xhci_push_cmd(st, unsafe { &mut *dma_ptr }, input_ctx_phys, (slot_id as u32) << 24, TRB_TYPE_ADDRESS_DEV);
+    // SAFETY: Single driver owner; disjoint from `st`.
+    let _ = xhci_wait_cmd_completion(st, unsafe { &mut *dma_ptr });
 
     // Enumerate Device Descriptor, Configuration, Boot Protocol, Idle, and HID Report Descriptor.
-    xhci_ctrl_setup(st, dma, 0x80, 0x06, 0x0100, 0, 18, true);
-    xhci_ctrl_setup(st, dma, 0x00, 0x09, 1, 0, 0, false);
-    xhci_ctrl_setup(st, dma, 0x21, 0x0B, 0, 0, 0, false);
-    xhci_ctrl_setup(st, dma, 0x21, 0x0A, 0, 0, 0, false);
-    xhci_ctrl_setup(st, dma, 0x81, 0x06, 0x2200, 0, 64, true);
-    let desc_len = 64usize.min(dma.ctrl_buf.len());
-    dma.report_desc[..desc_len].copy_from_slice(&dma.ctrl_buf[..desc_len]);
-    let hid_info = parse_hid_report_desc(&dma.report_desc[..desc_len]);
+    // SAFETY: Single driver owner; disjoint from `st`.
+    unsafe {
+        let dma = &mut *dma_ptr;
+        xhci_ctrl_setup(st, dma, 0x80, 0x06, 0x0100, 0, 18, true);
+        xhci_ctrl_setup(st, dma, 0x00, 0x09, 1, 0, 0, false);
+        xhci_ctrl_setup(st, dma, 0x21, 0x0B, 0, 0, 0, false);
+        xhci_ctrl_setup(st, dma, 0x21, 0x0A, 0, 0, 0, false);
+        xhci_ctrl_setup(st, dma, 0x81, 0x06, 0x2200, 0, 64, true);
+    }
+    let hid_info = {
+        // SAFETY: Single driver owner copying and parsing HID report descriptor from `dma_ptr`.
+        let dma = unsafe { &mut *dma_ptr };
+        let desc_len = 64usize.min(dma.ctrl_buf.len());
+        dma.report_desc[..desc_len].copy_from_slice(&dma.ctrl_buf[..desc_len]);
+        parse_hid_report_desc(&dma.report_desc[..desc_len])
+    };
     if hid_info.valid {
         st.xhci_hid_abs = hid_info.is_absolute;
     }
 
     // Configure Interrupt IN Endpoint 1 (DCI = 3) with dedicated `intr_ring`.
-    let intr_phys = xhci_dma_phys(st, dma.intr_ring.as_ptr() as u64);
-    dma.input_ctx = [0u32; 64];
-    dma.input_ctx[1] = (1 << 0) | (1 << 3); // Add Slot Context + EP1 IN (DCI 3)
-    dma.input_ctx[8] = (3 << 27) | (speed << 20);
-    dma.input_ctx[9] = (port_idx + 1) << 16;
-    // EP1 IN Context at dword offset 8 * 4 = 32: EP Type = 7 (Interrupt IN), CErr = 3, MPS = 8
-    dma.input_ctx[32] = 6 << 16; // Interval = 6 (8ms)
-    dma.input_ctx[33] = (3 << 1) | (7 << 3) | (8 << 16);
-    dma.input_ctx[34] = ((intr_phys & !0x0F) as u32) | 1;
-    dma.input_ctx[35] = (intr_phys >> 32) as u32;
-    dma.input_ctx[36] = 8 | (8 << 16);
-    xhci_push_cmd(st, dma, input_ctx_phys, (slot_id as u32) << 24, TRB_TYPE_CONFIG_EP);
-    let _ = xhci_wait_cmd_completion(st, dma);
+    // SAFETY: Single driver owner populating Input Context for CONFIGURE_ENDPOINT.
+    unsafe {
+        let dma = &mut *dma_ptr;
+        dma.input_ctx = [0u32; 64];
+        dma.input_ctx[1] = (1 << 0) | (1 << 3); // Add Slot Context + EP1 IN (DCI 3)
+        dma.input_ctx[8] = (3 << 27) | (speed << 20);
+        dma.input_ctx[9] = (port_idx + 1) << 16;
+        // EP1 IN Context at dword offset 8 * 4 = 32: EP Type = 7 (Interrupt IN), CErr = 3, MPS = 8
+        dma.input_ctx[32] = 6 << 16; // Interval = 6 (8ms)
+        dma.input_ctx[33] = (3 << 1) | (7 << 3) | (8 << 16);
+        dma.input_ctx[34] = ((intr_phys & !0x0F) as u32) | 1;
+        dma.input_ctx[35] = (intr_phys >> 32) as u32;
+        dma.input_ctx[36] = 8 | (8 << 16);
+    }
+    // SAFETY: Single driver owner; disjoint from `st`.
+    xhci_push_cmd(st, unsafe { &mut *dma_ptr }, input_ctx_phys, (slot_id as u32) << 24, TRB_TYPE_CONFIG_EP);
+    // SAFETY: Single driver owner; disjoint from `st`.
+    let _ = xhci_wait_cmd_completion(st, unsafe { &mut *dma_ptr });
 
     // Queue Interrupt IN Normal TRB on `intr_ring` and ring EP1 IN doorbell (DCI = 3).
-    let kbd_phys = xhci_dma_phys(st, dma.kbd_report.as_ptr() as u64);
     let ir_idx = st.xhci_intr_idx;
-    dma.intr_ring[ir_idx] = XhciTrb {
-        param: kbd_phys,
-        status: 8,
-        control: (TRB_TYPE_NORMAL << 10) | (1 << 5) | st.xhci_intr_cycle,
-    };
+    let ir_cycle = st.xhci_intr_cycle;
+    // SAFETY: Single driver owner writing Normal TRB into `intr_ring`.
+    unsafe {
+        (*dma_ptr).intr_ring[ir_idx] = XhciTrb {
+            param: kbd_phys,
+            status: 8,
+            control: (TRB_TYPE_NORMAL << 10) | (1 << 5) | ir_cycle,
+        };
+    }
     st.xhci_intr_idx = (ir_idx + 1) % 15;
     let slot_db = st.xhci_dboff.saturating_add((slot_id as u64) * 4);
     let _ = mmio_w32(st.xhci_mmio, st.xhci_mmio_size, slot_db, 3);
@@ -1141,18 +1183,21 @@ fn poll_xhci(st: &mut HybridState, ring: &SpscRing<IpcMessage, 64>, report_buf: 
     }
 
     // 2. Drain Event Ring Transfer/Command/PortChange TRBs
-    let dma = xhci_active_dma(st);
+    let dma_ptr = xhci_active_dma(st);
     let mut budget = 0usize;
     while budget < 16 {
         let idx = st.xhci_evt_idx;
-        let trb = dma.evt_ring[idx];
+        // SAFETY: Single driver polling context reading Event Ring TRB and copying report bytes.
+        let (trb, kbd, mr) = unsafe {
+            let dma = &*dma_ptr;
+            (dma.evt_ring[idx], dma.kbd_report, dma.mouse_report)
+        };
         let cycle = trb.control & 1;
         if cycle != st.xhci_evt_cycle {
             break;
         }
         let trb_type = (trb.control >> 10) & 0x3F;
         if trb_type == TRB_TYPE_TRANSFER_EVT {
-            let kbd = dma.kbd_report;
             if kbd[2] != 0 && kbd[2] != st.xhci_kbd_prev {
                 st.xhci_kbd_prev = kbd[2];
                 let mods = ((kbd[0] & 0x11 != 0) as u8 * KEY_MOD_CTRL)
@@ -1164,7 +1209,6 @@ fn poll_xhci(st: &mut HybridState, ring: &SpscRing<IpcMessage, 64>, report_buf: 
             } else if kbd[2] == 0 {
                 st.xhci_kbd_prev = 0;
             }
-            let mr = dma.mouse_report;
             let btns = mr[0] & 0x07;
             let dx = (mr[1] as i8) as i16;
             let dy = (mr[2] as i8) as i16;
@@ -1195,8 +1239,9 @@ fn poll_xhci(st: &mut HybridState, ring: &SpscRing<IpcMessage, 64>, report_buf: 
     // Update ERDP using verified physical DMA address if events were processed
     if budget > 0 {
         let rt_i0 = st.xhci_rtsoff.saturating_add(0x20);
-        let erdp_virt = (dma.evt_ring.as_ptr() as u64)
-            .saturating_add((st.xhci_evt_idx * core::mem::size_of::<XhciTrb>()) as u64);
+        // SAFETY: Single driver owner reading Event Ring base address from `dma_ptr`.
+        let evt_base = unsafe { (*dma_ptr).evt_ring.as_ptr() as u64 };
+        let erdp_virt = evt_base.saturating_add((st.xhci_evt_idx * core::mem::size_of::<XhciTrb>()) as u64);
         let erdp = xhci_dma_phys(st, erdp_virt);
         let _ = mmio_w64(st.xhci_mmio, st.xhci_mmio_size, rt_i0 + 0x18, erdp | (1 << 3));
     }
