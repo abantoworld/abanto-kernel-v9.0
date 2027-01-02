@@ -3438,6 +3438,11 @@ pub mod driver_base {
         }
 
         #[inline]
+        pub const fn virt_base(&self) -> u64 {
+            self.base
+        }
+
+        #[inline]
         pub const fn size(&self) -> u64 {
             self.size
         }

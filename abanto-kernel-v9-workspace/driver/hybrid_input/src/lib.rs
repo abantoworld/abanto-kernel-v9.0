@@ -14,7 +14,7 @@
 
 use abanto_abi::driver_base::MmioRegion;
 use abanto_abi::{
-    ak_driver_base, AbiStatus, Adm8Header, CapPerm, CapabilityToken, DeviceClass,
+    ak_driver_base, AbiStatus, Adm8Header, CapPerm, CapabilityToken,
     DeviceLifecycleState, DiscoveryBusSource, DriverAbiOp, DriverAbiRequest, HidInputOps,
     IpcMessage, KernelServiceVTable, KlogLevel, LiveDeviceRegistry, PciClass, SavedHardwareProfile,
     SpscRing, SubsystemKind, ABANTO_ABI_VERSION, ADM8_MAGIC, HID_OP_HEARTBEAT, HID_OP_HOTPLUG,
