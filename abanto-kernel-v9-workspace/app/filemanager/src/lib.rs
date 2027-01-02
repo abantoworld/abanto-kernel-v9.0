@@ -9,10 +9,12 @@
 mod canvas;
 
 use abanto_abi::{
-    AbiStatus, Aep8Header, AppAbiOp, AppAbiRequest, AppSurfaceGrant, CapPerm, DriverHandle,
-    IpcMessage, VfsDirKind, VfsDirSnapshot, ABANTO_ABI_VERSION, AEP8_MAGIC, AFS9_SNAP_MAGIC,
-    APP_IPC_OP_VFS_SYNC, INVALID_DRIVER_ID, KEY_EXT_DOWN, KEY_EXT_END, KEY_EXT_ENTER, KEY_EXT_HOME,
-    KEY_EXT_PGDN, KEY_EXT_PGUP, KEY_EXT_UP, MAX_DRIVER_SLOTS, MAX_VFS_ENTRIES,
+    apm_pack_name24, AbiStatus, Aep8Header, AppAbiOp, AppAbiRequest, AppSurfaceGrant, CapPerm,
+    DriverHandle, IpcMessage, VfsDirEntry, VfsDirKind, VfsDirSnapshot, ABANTO_ABI_VERSION,
+    AEP8_MAGIC, AFS9_SNAP_MAGIC, APM_FLAG_APP, APM_FLAG_CREATE_SHORTCUT, APM_FLAG_DRIVER,
+    APP_IPC_OP_LAUNCH_WIZARD, APP_IPC_OP_VFS_SYNC, INVALID_DRIVER_ID, KEY_EXT_DOWN, KEY_EXT_END,
+    KEY_EXT_ENTER, KEY_EXT_HOME, KEY_EXT_PGDN, KEY_EXT_PGUP, KEY_EXT_UP, MAX_DRIVER_SLOTS,
+    MAX_VFS_ENTRIES,
 };
 use canvas::{draw_text, fill_rect, stroke_rect, valid_surface, FmtLine};
 use core::cell::UnsafeCell;
@@ -55,6 +57,9 @@ struct FileManagerState {
     active_dir: u8, // 1=/system, 2=/driver, 3=/app
     selected_row: usize,
     scroll_row: usize,
+    last_click_row: usize,
+    last_click_tick: u32,
+    tick_counter: u32,
     live_drivers: u32,
     drivers: [FmDriverSlot; MAX_DRIVER_SLOTS],
 }
@@ -68,9 +73,78 @@ static FM_STATE: SyncFileManager = SyncFileManager(UnsafeCell::new(FileManagerSt
     active_dir: VfsDirKind::System as u8,
     selected_row: 0,
     scroll_row: 0,
+    last_click_row: usize::MAX,
+    last_click_tick: 0,
+    tick_counter: 0,
     live_drivers: 0,
     drivers: [FmDriverSlot::empty(); MAX_DRIVER_SLOTS],
 }));
+
+fn ends_with_ci(s: &[u8], suffix: &[u8]) -> bool {
+    if s.len() < suffix.len() {
+        return false;
+    }
+    let off = s.len() - suffix.len();
+    let mut i = 0usize;
+    while i < suffix.len() {
+        if s[off + i].to_ascii_lowercase() != suffix[i].to_ascii_lowercase() {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn find_selected_entry<'a>(
+    st: &FileManagerState,
+    vfs: Option<&'a VfsDirSnapshot>,
+) -> Option<&'a VfsDirEntry> {
+    let snap = vfs?;
+    if snap.magic != AFS9_SNAP_MAGIC {
+        return None;
+    }
+    let cnt = (snap.count as usize).min(MAX_VFS_ENTRIES);
+    let mut match_idx = 0usize;
+    let mut i = 0usize;
+    while i < cnt {
+        let e = &snap.entries[i];
+        if (e.entry_flags & 1) != 0 && e.dir_kind == st.active_dir {
+            if match_idx == st.selected_row {
+                return Some(e);
+            }
+            match_idx += 1;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn maybe_emit_wizard_ipc(surface: &AppSurfaceGrant, entry: &VfsDirEntry) -> bool {
+    let name = entry.name_bytes();
+    let is_app = ends_with_ci(name, b".aep");
+    let is_drv = ends_with_ci(name, b".adm");
+    if (!is_app && !is_drv) || surface.tx_ring.is_null() {
+        return false;
+    }
+    let flags = if is_app {
+        APM_FLAG_APP | APM_FLAG_CREATE_SHORTCUT
+    } else {
+        APM_FLAG_DRIVER
+    };
+    let req_caps = if is_app { 0x0Fu64 } else { 0x07u64 };
+    // SAFETY: Host supplies valid `SpscRing<IpcMessage, 64>`.
+    let ring = unsafe { &*surface.tx_ring };
+    let mut msg = IpcMessage::empty();
+    msg.src_pid = surface.pid;
+    msg.dst_pid = 3;
+    msg.opcode = APP_IPC_OP_LAUNCH_WIZARD;
+    msg.arg0 = (flags as u64) | ((entry.size_bytes as u64) << 32);
+    msg.arg1 = req_caps;
+    msg.payload = apm_pack_name24(name);
+    msg.token = surface.cap;
+    let _ = ring.push(msg);
+    true
+}
 
 fn dir_label(dir: u8) -> &'static [u8] {
     match dir {
@@ -174,9 +248,7 @@ fn render_filemanager(
     draw_text(s, list_x, h - 14, ft.as_bytes(), 0xFF94_A3B8);
 }
 
-#[no_mangle]
-#[link_section = ".text.entry"]
-pub extern "C" fn abanto_app_filemanager_entry(req_ptr: *mut AppAbiRequest) -> i32 {
+fn abanto_app_filemanager_entry_impl(req_ptr: *mut AppAbiRequest) -> i32 {
     if req_ptr.is_null() {
         return AbiStatus::NullPointer as i32;
     }
@@ -208,6 +280,7 @@ pub extern "C" fn abanto_app_filemanager_entry(req_ptr: *mut AppAbiRequest) -> i
         st.scroll_row = 0;
     }
 
+    st.tick_counter = st.tick_counter.wrapping_add(1);
     if req.op == AppAbiOp::InputPointer as u32 {
         if (req.pointer_buttons & 1) != 0 {
             if req.pointer_x < 96 && req.pointer_y >= 34 {
@@ -215,6 +288,7 @@ pub extern "C" fn abanto_app_filemanager_entry(req_ptr: *mut AppAbiRequest) -> i
                 st.active_dir = row + 1;
                 st.selected_row = 0;
                 st.scroll_row = 0;
+                st.last_click_row = usize::MAX;
                 if !req.surface.tx_ring.is_null() {
                     // SAFETY: Host supplies valid `SpscRing<IpcMessage, 64>`.
                     let ring = unsafe { &*req.surface.tx_ring };
@@ -227,7 +301,18 @@ pub extern "C" fn abanto_app_filemanager_entry(req_ptr: *mut AppAbiRequest) -> i
                 }
             } else if req.pointer_x >= 104 && req.pointer_y >= 52 {
                 let r = ((req.pointer_y - 52) / 18).max(0) as usize;
-                st.selected_row = st.scroll_row + r;
+                let clicked_row = st.scroll_row + r;
+                let is_dbl = st.last_click_row == clicked_row
+                    && st.tick_counter.wrapping_sub(st.last_click_tick) <= 20;
+                st.selected_row = clicked_row;
+                st.last_click_row = clicked_row;
+                st.last_click_tick = st.tick_counter;
+                if is_dbl {
+                    if let Some(entry) = find_selected_entry(st, vfs) {
+                        let _ = maybe_emit_wizard_ipc(&req.surface, entry);
+                    }
+                    st.last_click_row = usize::MAX;
+                }
             }
         }
         if req.scroll_dy > 0 {
@@ -271,14 +356,21 @@ pub extern "C" fn abanto_app_filemanager_entry(req_ptr: *mut AppAbiRequest) -> i
             st.selected_row = MAX_VFS_ENTRIES.saturating_sub(1);
             st.scroll_row = 8;
         } else if req.ext_keycode == KEY_EXT_ENTER && !req.surface.tx_ring.is_null() {
-            // SAFETY: Host supplies valid `SpscRing<IpcMessage, 64>`.
-            let ring = unsafe { &*req.surface.tx_ring };
-            let mut msg = IpcMessage::empty();
-            msg.src_pid = req.surface.pid;
-            msg.dst_pid = 1;
-            msg.opcode = APP_IPC_OP_VFS_SYNC;
-            msg.arg0 = st.active_dir as u64;
-            let _ = ring.push(msg);
+            let launched = if let Some(entry) = find_selected_entry(st, vfs) {
+                maybe_emit_wizard_ipc(&req.surface, entry)
+            } else {
+                false
+            };
+            if !launched {
+                // SAFETY: Host supplies valid `SpscRing<IpcMessage, 64>`.
+                let ring = unsafe { &*req.surface.tx_ring };
+                let mut msg = IpcMessage::empty();
+                msg.src_pid = req.surface.pid;
+                msg.dst_pid = 1;
+                msg.opcode = APP_IPC_OP_VFS_SYNC;
+                msg.arg0 = st.active_dir as u64;
+                let _ = ring.push(msg);
+            }
         }
     } else if req.op == AppAbiOp::DeviceHotPlug as u32 {
         let driver_id = req.theme_id;
@@ -332,6 +424,19 @@ pub extern "C" fn abanto_app_filemanager_entry(req_ptr: *mut AppAbiRequest) -> i
     render_filemanager(st, &req.surface, vfs);
     req.result = 0;
     0
+}
+
+#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+#[link_section = ".text.entry"]
+pub extern "sysv64" fn abanto_app_filemanager_entry(req_ptr: *mut AppAbiRequest) -> i32 {
+    abanto_app_filemanager_entry_impl(req_ptr)
+}
+#[cfg(not(target_arch = "x86_64"))]
+#[no_mangle]
+#[link_section = ".text.entry"]
+pub extern "C" fn abanto_app_filemanager_entry(req_ptr: *mut AppAbiRequest) -> i32 {
+    abanto_app_filemanager_entry_impl(req_ptr)
 }
 
 #[cfg(not(test))]

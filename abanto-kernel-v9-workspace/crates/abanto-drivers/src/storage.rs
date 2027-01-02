@@ -20,8 +20,10 @@ pub fn bind(token: &CapabilityToken) -> i32 {
         return -1;
     }
     if token.mmio_size >= 0x20 {
-        // SAFETY: MMIO BAR base & size verified from Ring-0 capability token.
-        let _cap_reg = unsafe { core::ptr::read_volatile(token.mmio_base as *const u32) };
+        let mmio = crate::KSVC
+            .map_mmio(token)
+            .unwrap_or_else(|| abanto_abi::driver_base::MmioRegion::from_token(token, 0));
+        let _cap_reg = mmio.read_u32(0x00).unwrap_or(0);
     }
     0
 }
@@ -58,10 +60,10 @@ pub fn write_atomic_extent(
     };
 
     if token.mmio_size >= 0x20 && extent_crc != 0 {
-        // Probe controller capability/status register relative to BAR0 without stalling
-        // if virtual controller media is detached in headless CI.
-        // SAFETY: Bounded strictly by `token.mmio_base` and `token.mmio_size >= 0x20`.
-        let _hw_cap = unsafe { core::ptr::read_volatile(token.mmio_base as *const u32) };
+        let mmio = crate::KSVC
+            .map_mmio(token)
+            .unwrap_or_else(|| abanto_abi::driver_base::MmioRegion::from_token(token, 0));
+        let _hw_cap = mmio.read_u32(0x00).unwrap_or(0);
     }
     let _ = cmd.dma_addr;
     0
@@ -94,13 +96,28 @@ pub fn read_atomic_extent(
         dma_addr: buf_ptr as u64,
     };
     if token.mmio_size >= 0x20 {
-        // SAFETY: Bounded strictly by `token.mmio_base` and `token.mmio_size >= 0x20`.
-        let _hw_cap = unsafe { core::ptr::read_volatile(token.mmio_base as *const u32) };
+        let mmio = crate::KSVC
+            .map_mmio(token)
+            .unwrap_or_else(|| abanto_abi::driver_base::MmioRegion::from_token(token, 0));
+        let _hw_cap = mmio.read_u32(0x00).unwrap_or(0);
     }
     let _ = cmd.dma_addr;
     0
 }
 
+#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+pub extern "sysv64" fn storage_on_power_state_change(
+    _ctx: *mut core::ffi::c_void,
+    _driver_id: u32,
+    _action: u32,
+    target_state: u32,
+) -> i32 {
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    let _ = target_state;
+    0
+}
+#[cfg(not(target_arch = "x86_64"))]
 #[no_mangle]
 pub extern "C" fn storage_on_power_state_change(
     _ctx: *mut core::ffi::c_void,

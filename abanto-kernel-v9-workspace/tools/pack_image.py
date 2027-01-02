@@ -152,11 +152,11 @@ def audit_workspace(root: Path) -> bool:
         if mdir.exists():
             for rs in sorted(mdir.rglob("*.rs")):
                 mtext = rs.read_text(encoding="utf-8")
-                for m in re.finditer(r'extern\s+"C"\s+fn\s+[A-Za-z0-9_]+\s*\(([^)]*)\)\s*(?:->\s*([^{;]+))?[{;]', mtext, re.DOTALL):
+                for m in re.finditer(r'extern\s+"(?:C|sysv64)"\s+fn\s+[A-Za-z0-9_]+\s*\(([^)]*)\)\s*(?:->\s*([^{;]+))?[{;]', mtext, re.DOTALL):
                     sig = m.group(0)
                     for utok in unstable_c_abi_tokens:
                         if utok in sig:
-                            print(f"[AUDIT FAIL] Rust-unstable type {utok!r} in extern \"C\" signature in {rs}")
+                            print(f"[AUDIT FAIL] Rust-unstable type {utok!r} in extern \"C\"/\"sysv64\" signature in {rs}")
                             ok = False
 
     gui_lib = root / "crates" / "asutra-gui" / "src" / "lib.rs"

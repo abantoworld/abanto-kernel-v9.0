@@ -12,18 +12,20 @@
 //! all MMIO bases, IO ports, slave addresses, and capability tokens are sourced strictly
 //! from `req.live_registry_ptr` (`LiveDeviceRegistry` "LDR2" v2).
 
+use abanto_abi::driver_base::MmioRegion;
 use abanto_abi::{
-    ak_driver_base, AbiStatus, Adm8Header, CapabilityToken, DeviceLifecycleState,
-    DiscoveryBusSource, DriverAbiOp, DriverAbiRequest, HidInputOps, IpcMessage,
-    KernelServiceVTable, KlogLevel, LiveDeviceRegistry, SavedHardwareProfile, SpscRing,
-    SubsystemKind, ABANTO_ABI_VERSION, ADM8_MAGIC, HID_OP_HEARTBEAT, HID_OP_HOTPLUG, HID_OP_KEY,
-    HID_OP_MOUSE, HID_OP_SCROLL, HID_OP_TOUCHPAD, KEY_EXT_BACKSPACE, KEY_EXT_DELETE, KEY_EXT_DOWN,
-    KEY_EXT_END, KEY_EXT_ENTER, KEY_EXT_ESC, KEY_EXT_HOME, KEY_EXT_INSERT, KEY_EXT_LEFT,
-    KEY_EXT_PGDN, KEY_EXT_PGUP, KEY_EXT_RALT, KEY_EXT_RCTRL, KEY_EXT_RIGHT, KEY_EXT_SUPER,
-    KEY_EXT_TAB, KEY_EXT_UP, KEY_MOD_ALT, KEY_MOD_CTRL, KEY_MOD_NUMLOCK, KEY_MOD_SHIFT,
-    KEY_MOD_SUPER, KEY_NUMPAD_0, KEY_NUMPAD_1, KEY_NUMPAD_2, KEY_NUMPAD_3, KEY_NUMPAD_4,
-    KEY_NUMPAD_5, KEY_NUMPAD_6, KEY_NUMPAD_7, KEY_NUMPAD_8, KEY_NUMPAD_9, KEY_NUMPAD_ADD,
-    KEY_NUMPAD_DIV, KEY_NUMPAD_DOT, KEY_NUMPAD_MUL, KEY_NUMPAD_SUB,
+    ak_driver_base, AbiStatus, Adm8Header, CapPerm, CapabilityToken, DeviceClass,
+    DeviceLifecycleState, DiscoveryBusSource, DriverAbiOp, DriverAbiRequest, HidInputOps,
+    IpcMessage, KernelServiceVTable, KlogLevel, LiveDeviceRegistry, PciClass, SavedHardwareProfile,
+    SpscRing, SubsystemKind, ABANTO_ABI_VERSION, ADM8_MAGIC, HID_OP_HEARTBEAT, HID_OP_HOTPLUG,
+    HID_OP_KEY, HID_OP_MOUSE, HID_OP_SCROLL, HID_OP_TOUCHPAD, KEY_EXT_BACKSPACE,
+    KEY_EXT_DELETE, KEY_EXT_DOWN, KEY_EXT_END, KEY_EXT_ENTER, KEY_EXT_ESC, KEY_EXT_HOME,
+    KEY_EXT_INSERT, KEY_EXT_LEFT, KEY_EXT_PGDN, KEY_EXT_PGUP, KEY_EXT_RALT, KEY_EXT_RCTRL,
+    KEY_EXT_RIGHT, KEY_EXT_SUPER, KEY_EXT_TAB, KEY_EXT_UP, KEY_MOD_ALT, KEY_MOD_CTRL,
+    KEY_MOD_NUMLOCK, KEY_MOD_SHIFT, KEY_MOD_SUPER, KEY_NUMPAD_0, KEY_NUMPAD_1, KEY_NUMPAD_2,
+    KEY_NUMPAD_3, KEY_NUMPAD_4, KEY_NUMPAD_5, KEY_NUMPAD_6, KEY_NUMPAD_7, KEY_NUMPAD_8,
+    KEY_NUMPAD_9, KEY_NUMPAD_ADD, KEY_NUMPAD_DIV, KEY_NUMPAD_DOT, KEY_NUMPAD_MUL, KEY_NUMPAD_SUB,
+    MAX_HARDWARE_NODES,
 };
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
@@ -296,6 +298,7 @@ struct HybridState {
     // xHCI
     xhci_bound: bool,
     xhci_initialized: bool,
+    xhci_phys_mmio: u64,
     xhci_mmio: u64,
     xhci_mmio_size: u64,
     xhci_cap_len: u64,
@@ -325,6 +328,10 @@ struct HybridState {
     // PS/2 i8042
     ps2_bound: bool,
     ps2_initialized: bool,
+    ps2_is_mmio: bool,
+    ps2_mmio_phys: u64,
+    ps2_mmio_virt: u64,
+    ps2_mmio_size: u64,
     ps2_data_port: u16,
     ps2_cmd_port: u16,
     ps2_cap_token: u64,
@@ -337,6 +344,7 @@ struct HybridState {
     // DesignWare I2C Touchpad
     i2c_bound: bool,
     i2c_initialized: bool,
+    i2c_phys_mmio: u64,
     i2c_mmio: u64,
     i2c_mmio_size: u64,
     i2c_slave_addr: u16,
@@ -359,7 +367,6 @@ struct HybridState {
     heartbeat_sent: bool,
     profile_sync_pending: bool,
     xhci_quarantined: bool,
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     ps2_quarantined: bool,
     i2c_quarantined: bool,
 }
@@ -369,6 +376,7 @@ impl HybridState {
         Self {
             xhci_bound: false,
             xhci_initialized: false,
+            xhci_phys_mmio: 0,
             xhci_mmio: 0,
             xhci_mmio_size: 0,
             xhci_cap_len: 0,
@@ -397,6 +405,10 @@ impl HybridState {
             xhci_hid_abs: false,
             ps2_bound: false,
             ps2_initialized: false,
+            ps2_is_mmio: false,
+            ps2_mmio_phys: 0,
+            ps2_mmio_virt: 0,
+            ps2_mmio_size: 0,
             ps2_data_port: 0,
             ps2_cmd_port: 0,
             ps2_cap_token: 0,
@@ -408,6 +420,7 @@ impl HybridState {
             ps2_mouse_pkt: [0; 4],
             i2c_bound: false,
             i2c_initialized: false,
+            i2c_phys_mmio: 0,
             i2c_mmio: 0,
             i2c_mmio_size: 0,
             i2c_slave_addr: 0,
@@ -647,6 +660,17 @@ fn push_scroll_event(
 // Discovery from HAL LiveDeviceRegistry ("LDR2" v2)
 // ---------------------------------------------------------------------------
 
+#[inline]
+fn resolve_universal_mmio(raw_tok: u64, slot_id: u32, class: u8, phys_base: u64, size: u64) -> u64 {
+    if phys_base == 0 || size == 0 {
+        return 0;
+    }
+    let tok = make_cap_token(raw_tok, slot_id, class, phys_base, size, 0);
+    KSVC.map_mmio(&tok)
+        .unwrap_or_else(|| MmioRegion::from_token(&tok, 0))
+        .virt_base()
+}
+
 fn bind_from_live_registry(reg: &LiveDeviceRegistry) -> u32 {
     if !reg.is_valid_header() {
         return 0;
@@ -681,26 +705,37 @@ fn bind_from_live_registry(reg: &LiveDeviceRegistry) -> u32 {
             && s.bars[0].size >= 0x100
         {
             st.xhci_bound = true;
-            st.xhci_mmio = s.bars[0].phys_addr;
+            st.xhci_phys_mmio = s.bars[0].phys_addr;
             st.xhci_mmio_size = s.bars[0].size;
             st.xhci_cap_token = s.capability_token;
             st.xhci_slot_id = i as u32;
+            st.xhci_mmio = resolve_universal_mmio(s.capability_token, i as u32, 0x0C, s.bars[0].phys_addr, s.bars[0].size);
             backends |= 1 << 0;
         }
-        // Backend 2: PS/2 i8042 (DirectPort or ACPI PNP0303/PNP0Fxx with IO port bars)
+        // Backend 2: PS/2 i8042 (DirectPort IO bars or MMIO i8042)
         if !st.ps2_bound
             && (s.bus_source == DiscoveryBusSource::DirectPort
                 || (s.class_code == 0x09 && (s.subclass == 0x00 || s.subclass == 0x02)))
-            && s.bar_count >= 2
-            && s.bars[0].is_io != 0
-            && s.bars[1].is_io != 0
+            && s.bar_count > 0
         {
-            st.ps2_bound = true;
-            st.ps2_data_port = s.bars[0].phys_addr as u16;
-            st.ps2_cmd_port = s.bars[1].phys_addr as u16;
-            st.ps2_cap_token = s.capability_token;
-            st.ps2_slot_id = i as u32;
-            backends |= 1 << 1;
+            if s.bar_count >= 2 && s.bars[0].is_io != 0 && s.bars[1].is_io != 0 {
+                st.ps2_bound = true;
+                st.ps2_is_mmio = false;
+                st.ps2_data_port = s.bars[0].phys_addr as u16;
+                st.ps2_cmd_port = s.bars[1].phys_addr as u16;
+                st.ps2_cap_token = s.capability_token;
+                st.ps2_slot_id = i as u32;
+                backends |= 1 << 1;
+            } else if s.bars[0].is_io == 0 && s.bars[0].phys_addr != 0 {
+                st.ps2_bound = true;
+                st.ps2_is_mmio = true;
+                st.ps2_mmio_phys = s.bars[0].phys_addr;
+                st.ps2_mmio_size = s.bars[0].size.max(8);
+                st.ps2_cap_token = s.capability_token;
+                st.ps2_slot_id = i as u32;
+                st.ps2_mmio_virt = resolve_universal_mmio(s.capability_token, i as u32, 0x09, st.ps2_mmio_phys, st.ps2_mmio_size);
+                backends |= 1 << 1;
+            }
         }
         // Backend 3a: DesignWare I2C Host Controller (0x0C/0x80)
         if i2c_ctrl_mmio == 0
@@ -716,37 +751,105 @@ fn bind_from_live_registry(reg: &LiveDeviceRegistry) -> u32 {
             i2c_ctrl_tok = s.capability_token;
             i2c_ctrl_slot = i as u32;
         }
-        // Backend 3b: HID-over-I2C Touchpad Child (0x09/0x04 or i2c_slave_addr != 0)
-        if !st.i2c_bound && s.i2c_slave_addr != 0 && s.class_code == 0x09 {
+        // Backend 3b: HID-over-I2C Touchpad / Digitizer Child (0x09/0x04, 0x09/0x05, or i2c_slave_addr != 0)
+        if !st.i2c_bound && s.class_code == 0x09 && (s.i2c_slave_addr != 0 || s.subclass == 0x04 || s.subclass == 0x05) {
             st.i2c_bound = true;
             st.i2c_slave_addr = s.i2c_slave_addr;
             if s.hid_descr_addr != 0 {
                 st.i2c_hid_descr_addr = s.hid_descr_addr;
             }
             if s.bar_count > 0 && s.bars[0].is_io == 0 && s.bars[0].phys_addr != 0 && s.bars[0].size >= 0x80 {
-                st.i2c_mmio = s.bars[0].phys_addr;
+                st.i2c_phys_mmio = s.bars[0].phys_addr;
                 st.i2c_mmio_size = s.bars[0].size;
                 st.i2c_cap_token = s.capability_token;
                 st.i2c_slot_id = i as u32;
+                st.i2c_mmio = resolve_universal_mmio(s.capability_token, i as u32, 0x09, s.bars[0].phys_addr, s.bars[0].size);
             }
             backends |= 1 << 2;
         }
         i += 1;
     }
 
-    if st.i2c_bound && st.i2c_mmio == 0 && i2c_ctrl_mmio != 0 {
-        st.i2c_mmio = i2c_ctrl_mmio;
+    if st.i2c_bound && st.i2c_phys_mmio == 0 && i2c_ctrl_mmio != 0 {
+        st.i2c_phys_mmio = i2c_ctrl_mmio;
         st.i2c_mmio_size = i2c_ctrl_sz;
         st.i2c_cap_token = i2c_ctrl_tok;
         st.i2c_slot_id = i2c_ctrl_slot;
+        st.i2c_mmio = resolve_universal_mmio(i2c_ctrl_tok, i2c_ctrl_slot, 0x09, i2c_ctrl_mmio, i2c_ctrl_sz);
     } else if !st.i2c_bound && i2c_ctrl_mmio != 0 {
-        // Record controller without fabricating a fake slave address; waits for ACPI/DTB child.
-        st.i2c_mmio = i2c_ctrl_mmio;
+        st.i2c_phys_mmio = i2c_ctrl_mmio;
         st.i2c_mmio_size = i2c_ctrl_sz;
         st.i2c_cap_token = i2c_ctrl_tok;
         st.i2c_slot_id = i2c_ctrl_slot;
+        st.i2c_mmio = resolve_universal_mmio(i2c_ctrl_tok, i2c_ctrl_slot, 0x09, i2c_ctrl_mmio, i2c_ctrl_sz);
     }
 
+    ACTIVE_BACKENDS.store(backends, Ordering::Release);
+    backends.count_ones()
+}
+
+fn bind_from_profile(prof: &SavedHardwareProfile) -> u32 {
+    if prof.verify_abi(core::mem::size_of::<SavedHardwareProfile>()) != AbiStatus::Ok as i32 {
+        return 0;
+    }
+    let st = unsafe { &mut *STATE.0.get() };
+    let mut backends = ACTIVE_BACKENDS.load(Ordering::Acquire);
+    let ncnt = (prof.node_count as usize).min(MAX_HARDWARE_NODES);
+    let mut i = 0usize;
+    while i < ncnt {
+        let node = &prof.nodes[i];
+        let tok = &node.cap;
+        if tok.active != 0 {
+            let raw_tok = ((tok.generation as u64) << 48) | (tok.nonce as u64).max(1);
+            if !st.xhci_bound
+                && node.class_code == PciClass::SERIAL_BUS
+                && node.subclass == PciClass::SERIAL_USB_SUB
+                && tok.mmio_base >= 0x1000
+                && tok.mmio_size >= 0x100
+            {
+                st.xhci_bound = true;
+                st.xhci_phys_mmio = tok.mmio_base;
+                st.xhci_mmio_size = tok.mmio_size;
+                st.xhci_cap_token = raw_tok;
+                st.xhci_slot_id = tok.slot_id;
+                st.xhci_mmio = resolve_universal_mmio(raw_tok, tok.slot_id, 0x0C, tok.mmio_base, tok.mmio_size);
+                backends |= 1 << 0;
+            } else if !st.ps2_bound && node.class_code == PciClass::INPUT && (node.subclass == 0x00 || node.subclass == 0x02) {
+                if node.bar_count >= 2 && node.bars[0]._pad != 0 && node.bars[1]._pad != 0 {
+                    st.ps2_bound = true;
+                    st.ps2_is_mmio = false;
+                    st.ps2_data_port = node.bars[0].phys_addr as u16;
+                    st.ps2_cmd_port = node.bars[1].phys_addr as u16;
+                    st.ps2_cap_token = raw_tok;
+                    st.ps2_slot_id = tok.slot_id;
+                    backends |= 1 << 1;
+                } else if tok.mmio_base >= 0x1000 {
+                    st.ps2_bound = true;
+                    st.ps2_is_mmio = true;
+                    st.ps2_mmio_phys = tok.mmio_base;
+                    st.ps2_mmio_size = tok.mmio_size.max(8);
+                    st.ps2_cap_token = raw_tok;
+                    st.ps2_slot_id = tok.slot_id;
+                    st.ps2_mmio_virt = resolve_universal_mmio(raw_tok, tok.slot_id, 0x09, tok.mmio_base, tok.mmio_size.max(8));
+                    backends |= 1 << 1;
+                }
+            } else if !st.i2c_bound
+                && ((node.class_code == PciClass::SERIAL_BUS && node.subclass == PciClass::SERIAL_I2C_SUB)
+                    || (node.class_code == PciClass::INPUT && (node.subclass == 0x04 || node.subclass == 0x05)))
+                && tok.mmio_base >= 0x1000
+                && tok.mmio_size >= 0x80
+            {
+                st.i2c_bound = true;
+                st.i2c_phys_mmio = tok.mmio_base;
+                st.i2c_mmio_size = tok.mmio_size;
+                st.i2c_cap_token = raw_tok;
+                st.i2c_slot_id = tok.slot_id;
+                st.i2c_mmio = resolve_universal_mmio(raw_tok, tok.slot_id, 0x09, tok.mmio_base, tok.mmio_size);
+                backends |= 1 << 2;
+            }
+        }
+        i += 1;
+    }
     ACTIVE_BACKENDS.store(backends, Ordering::Release);
     backends.count_ones()
 }
@@ -1222,7 +1325,11 @@ fn hid_usage_to_canon(usage: u8, mods: u8) -> (u8, u16) {
 }
 
 fn poll_xhci(st: &mut HybridState, ring: &SpscRing<IpcMessage, 64>, report_buf: Option<&[u8]>, gen: u32) -> u32 {
-    if !st.xhci_bound || st.xhci_quarantined || st.xhci_mmio == 0 {
+    if !st.xhci_bound || st.xhci_quarantined || st.xhci_phys_mmio == 0 {
+        return 0;
+    }
+    st.xhci_mmio = resolve_universal_mmio(st.xhci_cap_token, st.xhci_slot_id, 0x0C, st.xhci_phys_mmio, st.xhci_mmio_size);
+    if st.xhci_mmio == 0 {
         return 0;
     }
     if !st.xhci_initialized {
@@ -1231,7 +1338,7 @@ fn poll_xhci(st: &mut HybridState, ring: &SpscRing<IpcMessage, 64>, report_buf: 
             return 0;
         }
     }
-    let tok = make_cap_token(st.xhci_cap_token, st.xhci_slot_id, 0x0C, st.xhci_mmio, st.xhci_mmio_size, 0);
+    let tok = make_cap_token(st.xhci_cap_token, st.xhci_slot_id, 0x0C, st.xhci_phys_mmio, st.xhci_mmio_size, 0);
     let mut pushed = 0u32;
 
     // 1. Live PORTSC hot-plug monitoring
@@ -1371,32 +1478,38 @@ fn poll_xhci(st: &mut HybridState, ring: &SpscRing<IpcMessage, 64>, report_buf: 
 // Backend 2: PS/2 i8042 Controller (x86_64)
 // ---------------------------------------------------------------------------
 
-#[cfg(target_arch = "x86_64")]
 #[inline]
-unsafe fn io_inb(port: u16) -> u8 {
-    let val: u8;
-    // SAFETY: Caller supplies HAL-discovered i8042 port from `LiveDeviceRegistry`.
-    unsafe {
-        core::arch::asm!("in al, dx", in("dx") port, out("al") val, options(nomem, nostack, preserves_flags));
-    }
-    val
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline]
-unsafe fn io_outb(port: u16, val: u8) {
-    // SAFETY: Caller supplies HAL-discovered i8042 port from `LiveDeviceRegistry`.
-    unsafe {
-        core::arch::asm!("out dx, al", in("dx") port, in("al") val, options(nomem, nostack, preserves_flags));
+fn ps2_inb(st: &HybridState, is_cmd: bool) -> u8 {
+    if st.ps2_is_mmio {
+        let off = if is_cmd { 4 } else { 0 };
+        if st.ps2_mmio_virt == 0 || off + 1 > st.ps2_mmio_size {
+            return 0xFF;
+        }
+        unsafe { core::ptr::read_volatile((st.ps2_mmio_virt + off) as *const u8) }
+    } else {
+        let port = if is_cmd { st.ps2_cmd_port } else { st.ps2_data_port };
+        let rc = ak_port_in8(port);
+        if rc >= 0 { rc as u8 } else { 0xFF }
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-fn ps2_wait_write(cmd_port: u16) -> bool {
+#[inline]
+fn ps2_outb(st: &HybridState, is_cmd: bool, val: u8) {
+    if st.ps2_is_mmio {
+        let off = if is_cmd { 4 } else { 0 };
+        if st.ps2_mmio_virt != 0 && off + 1 <= st.ps2_mmio_size {
+            unsafe { write_volatile((st.ps2_mmio_virt + off) as *mut u8, val) };
+        }
+    } else {
+        let port = if is_cmd { st.ps2_cmd_port } else { st.ps2_data_port };
+        let _ = ak_port_out8(port, val);
+    }
+}
+
+fn ps2_wait_write(st: &HybridState) -> bool {
     let mut dl = PollDeadline::start_ms(10, 10_000);
     loop {
-        // SAFETY: Validated i8042 command/status port.
-        if (unsafe { io_inb(cmd_port) } & 0x02) == 0 {
+        if (ps2_inb(st, true) & 0x02) == 0 {
             return true;
         }
         if !dl.step() {
@@ -1405,12 +1518,10 @@ fn ps2_wait_write(cmd_port: u16) -> bool {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-fn ps2_wait_read(cmd_port: u16) -> bool {
+fn ps2_wait_read(st: &HybridState) -> bool {
     let mut dl = PollDeadline::start_ms(10, 10_000);
     loop {
-        // SAFETY: Validated i8042 command/status port.
-        if (unsafe { io_inb(cmd_port) } & 0x01) != 0 {
+        if (ps2_inb(st, true) & 0x01) != 0 {
             return true;
         }
         if !dl.step() {
@@ -1419,79 +1530,77 @@ fn ps2_wait_read(cmd_port: u16) -> bool {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-fn ps2_aux_cmd(data_port: u16, cmd_port: u16, byte: u8) -> u8 {
-    if !ps2_wait_write(cmd_port) {
+fn ps2_aux_cmd(st: &HybridState, byte: u8) -> u8 {
+    if !ps2_wait_write(st) {
         return 0;
     }
-    unsafe { io_outb(cmd_port, 0xD4) };
-    if !ps2_wait_write(cmd_port) {
+    ps2_outb(st, true, 0xD4);
+    if !ps2_wait_write(st) {
         return 0;
     }
-    unsafe { io_outb(data_port, byte) };
-    if ps2_wait_read(cmd_port) {
-        unsafe { io_inb(data_port) }
+    ps2_outb(st, false, byte);
+    if ps2_wait_read(st) {
+        ps2_inb(st, false)
     } else {
         0
     }
 }
 
-#[cfg(target_arch = "x86_64")]
 fn ps2_init_controller(st: &mut HybridState) {
-    if !st.ps2_bound || st.ps2_initialized || st.ps2_cmd_port == 0 || st.ps2_data_port == 0 {
+    if !st.ps2_bound || st.ps2_initialized {
         return;
     }
-    let data_p = st.ps2_data_port;
-    let cmd_p = st.ps2_cmd_port;
+    if !st.ps2_is_mmio && (st.ps2_cmd_port == 0 || st.ps2_data_port == 0) {
+        return;
+    }
     // Flush stale bytes
     let mut f = 0u32;
-    while f < 16 && (unsafe { io_inb(cmd_p) } & 0x01) != 0 {
-        let _ = unsafe { io_inb(data_p) };
+    while f < 16 && (ps2_inb(st, true) & 0x01) != 0 {
+        let _ = ps2_inb(st, false);
         f += 1;
     }
     // Enable auxiliary (mouse) port (0xA8)
-    if ps2_wait_write(cmd_p) {
-        unsafe { io_outb(cmd_p, 0xA8) };
+    if ps2_wait_write(st) {
+        ps2_outb(st, true, 0xA8);
     }
     // Read-modify-write controller configuration byte (0x20 / 0x60)
-    if ps2_wait_write(cmd_p) {
-        unsafe { io_outb(cmd_p, 0x20) };
-        if ps2_wait_read(cmd_p) {
-            let mut cfg = unsafe { io_inb(data_p) };
+    if ps2_wait_write(st) {
+        ps2_outb(st, true, 0x20);
+        if ps2_wait_read(st) {
+            let mut cfg = ps2_inb(st, false);
             cfg |= 0x03; // enable kbd + aux IRQs
             cfg &= !0x30; // clear kbd + aux clock disable bits
-            if ps2_wait_write(cmd_p) {
-                unsafe { io_outb(cmd_p, 0x60) };
-                if ps2_wait_write(cmd_p) {
-                    unsafe { io_outb(data_p, cfg) };
+            if ps2_wait_write(st) {
+                ps2_outb(st, true, 0x60);
+                if ps2_wait_write(st) {
+                    ps2_outb(st, false, cfg);
                 }
             }
         }
     }
     // IntelliMouse scroll wheel probe: set sample rate 200, 100, 80 -> Get Device ID (0xF2)
-    let _ = ps2_aux_cmd(data_p, cmd_p, 0xF3);
-    let _ = ps2_aux_cmd(data_p, cmd_p, 200);
-    let _ = ps2_aux_cmd(data_p, cmd_p, 0xF3);
-    let _ = ps2_aux_cmd(data_p, cmd_p, 100);
-    let _ = ps2_aux_cmd(data_p, cmd_p, 0xF3);
-    let _ = ps2_aux_cmd(data_p, cmd_p, 80);
-    if ps2_aux_cmd(data_p, cmd_p, 0xF2) == 0xFA && ps2_wait_read(cmd_p) {
-        let dev_id = unsafe { io_inb(data_p) };
+    let _ = ps2_aux_cmd(st, 0xF3);
+    let _ = ps2_aux_cmd(st, 200);
+    let _ = ps2_aux_cmd(st, 0xF3);
+    let _ = ps2_aux_cmd(st, 100);
+    let _ = ps2_aux_cmd(st, 0xF3);
+    let _ = ps2_aux_cmd(st, 80);
+    if ps2_aux_cmd(st, 0xF2) == 0xFA && ps2_wait_read(st) {
+        let dev_id = ps2_inb(st, false);
         st.ps2_wheel_enabled = dev_id == 0x03 || dev_id == 0x04;
     }
     // Enable mouse data reporting (0xD4 + 0xF4, verify 0xFA ACK)
-    let _ = ps2_aux_cmd(data_p, cmd_p, 0xF4) == 0xFA;
+    let _ = ps2_aux_cmd(st, 0xF4) == 0xFA;
     // Enable keyboard scanning (0xF4, verify 0xFA ACK)
-    if ps2_wait_write(cmd_p) {
-        unsafe { io_outb(data_p, 0xF4) };
-        if ps2_wait_read(cmd_p) {
-            let _ = unsafe { io_inb(data_p) };
+    if ps2_wait_write(st) {
+        ps2_outb(st, false, 0xF4);
+        if ps2_wait_read(st) {
+            let _ = ps2_inb(st, false);
         }
     }
     st.ps2_initialized = true;
 }
 
-#[cfg(target_arch = "x86_64")]
 fn ps2_set1_decode(sc: u8, extended: bool, mods: u8) -> (u8, u16) {
     let shift = (mods & KEY_MOD_SHIFT) != 0;
     let numlock = (mods & KEY_MOD_NUMLOCK) != 0;
@@ -1586,9 +1695,16 @@ fn ps2_set1_decode(sc: u8, extended: bool, mods: u8) -> (u8, u16) {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
 fn poll_ps2(st: &mut HybridState, ring: &SpscRing<IpcMessage, 64>, gen: u32) -> u32 {
-    if !st.ps2_bound || st.ps2_quarantined || st.ps2_cmd_port == 0 || st.ps2_data_port == 0 {
+    if !st.ps2_bound || st.ps2_quarantined {
+        return 0;
+    }
+    if st.ps2_is_mmio {
+        st.ps2_mmio_virt = resolve_universal_mmio(st.ps2_cap_token, st.ps2_slot_id, 0x09, st.ps2_mmio_phys, st.ps2_mmio_size);
+        if st.ps2_mmio_virt == 0 {
+            return 0;
+        }
+    } else if st.ps2_cmd_port == 0 || st.ps2_data_port == 0 {
         return 0;
     }
     if !st.ps2_initialized {
@@ -1598,16 +1714,16 @@ fn poll_ps2(st: &mut HybridState, ring: &SpscRing<IpcMessage, 64>, gen: u32) -> 
             return 0;
         }
     }
-    let tok = make_cap_token(st.ps2_cap_token, st.ps2_slot_id, 0x09, 0, 0, 1);
+    let tok = make_cap_token(st.ps2_cap_token, st.ps2_slot_id, 0x09, st.ps2_mmio_phys, st.ps2_mmio_size, 1);
     let mut pushed = 0u32;
     let pkt_len = if st.ps2_wheel_enabled { 4 } else { 3 };
     let mut budget = 0usize;
     while budget < 24 {
-        let status = unsafe { io_inb(st.ps2_cmd_port) };
+        let status = ps2_inb(st, true);
         if status == 0xFF || (status & 0x01) == 0 {
             break;
         }
-        let data = unsafe { io_inb(st.ps2_data_port) };
+        let data = ps2_inb(st, false);
         budget += 1;
 
         if (status & 0x20) != 0 {
@@ -1672,11 +1788,6 @@ fn poll_ps2(st: &mut HybridState, ring: &SpscRing<IpcMessage, 64>, gen: u32) -> 
         }
     }
     pushed
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-fn poll_ps2(_st: &mut HybridState, _ring: &SpscRing<IpcMessage, 64>, _gen: u32) -> u32 {
-    0
 }
 
 // ---------------------------------------------------------------------------
@@ -1815,7 +1926,11 @@ fn dw_i2c_init_touchpad(st: &mut HybridState) {
 }
 
 fn poll_i2c_touchpad(st: &mut HybridState, ring: &SpscRing<IpcMessage, 64>, gen: u32) -> u32 {
-    if !st.i2c_bound || st.i2c_quarantined || st.i2c_mmio == 0 || st.i2c_slave_addr == 0 {
+    if !st.i2c_bound || st.i2c_quarantined || st.i2c_phys_mmio == 0 || st.i2c_slave_addr == 0 {
+        return 0;
+    }
+    st.i2c_mmio = resolve_universal_mmio(st.i2c_cap_token, st.i2c_slot_id, 0x09, st.i2c_phys_mmio, st.i2c_mmio_size);
+    if st.i2c_mmio == 0 {
         return 0;
     }
     if !st.i2c_initialized {
@@ -1909,11 +2024,35 @@ fn poll_i2c_touchpad(st: &mut HybridState, ring: &SpscRing<IpcMessage, 64>, gen:
 // Subsystem Ops & Module Exports
 // ---------------------------------------------------------------------------
 
+#[cfg(target_arch = "x86_64")]
+extern "sysv64" fn hybrid_bind_device(_ctx: *mut c_void, _token: *const CapabilityToken) -> i32 {
+    AbiStatus::Ok as i32
+}
+#[cfg(not(target_arch = "x86_64"))]
 extern "C" fn hybrid_bind_device(_ctx: *mut c_void, _token: *const CapabilityToken) -> i32 {
     AbiStatus::Ok as i32
 }
 
+#[cfg(target_arch = "x86_64")]
+extern "sysv64" fn hybrid_poll_events(
+    ctx: *mut c_void,
+    token_ptr: *const CapabilityToken,
+    ring_ptr: *const SpscRing<IpcMessage, 64>,
+    generation: u32,
+) -> i32 {
+    hybrid_poll_events_impl(ctx, token_ptr, ring_ptr, generation)
+}
+#[cfg(not(target_arch = "x86_64"))]
 extern "C" fn hybrid_poll_events(
+    ctx: *mut c_void,
+    token_ptr: *const CapabilityToken,
+    ring_ptr: *const SpscRing<IpcMessage, 64>,
+    generation: u32,
+) -> i32 {
+    hybrid_poll_events_impl(ctx, token_ptr, ring_ptr, generation)
+}
+
+fn hybrid_poll_events_impl(
     _ctx: *mut c_void,
     _token_ptr: *const CapabilityToken,
     ring_ptr: *const SpscRing<IpcMessage, 64>,
@@ -1946,8 +2085,18 @@ static HYBRID_HID_OPS: SyncHidOps = SyncHidOps(UnsafeCell::new(HidInputOps {
     _reserved: [0; 4],
 }));
 
+#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+pub extern "sysv64" fn adm_device_detach(driver_id: u32) -> i32 {
+    adm_device_detach_impl(driver_id)
+}
+#[cfg(not(target_arch = "x86_64"))]
 #[no_mangle]
 pub extern "C" fn adm_device_detach(driver_id: u32) -> i32 {
+    adm_device_detach_impl(driver_id)
+}
+
+fn adm_device_detach_impl(driver_id: u32) -> i32 {
     let st = unsafe { &mut *STATE.0.get() };
     if st.xhci_bound && st.xhci_slot_id == driver_id {
         st.xhci_bound = false;
@@ -1973,8 +2122,24 @@ pub extern "C" fn adm_device_detach(driver_id: u32) -> i32 {
     AbiStatus::NotFound as i32
 }
 
+#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+pub extern "sysv64" fn adm_module_init(
+    prof_ptr: *const SavedHardwareProfile,
+    svc_ptr: *const KernelServiceVTable,
+) -> i32 {
+    adm_module_init_impl(prof_ptr, svc_ptr)
+}
+#[cfg(not(target_arch = "x86_64"))]
 #[no_mangle]
 pub extern "C" fn adm_module_init(
+    prof_ptr: *const SavedHardwareProfile,
+    svc_ptr: *const KernelServiceVTable,
+) -> i32 {
+    adm_module_init_impl(prof_ptr, svc_ptr)
+}
+
+fn adm_module_init_impl(
     prof_ptr: *const SavedHardwareProfile,
     svc_ptr: *const KernelServiceVTable,
 ) -> i32 {
@@ -1992,6 +2157,9 @@ pub extern "C" fn adm_module_init(
     if prof_rc != AbiStatus::Ok as i32 {
         return prof_rc;
     }
+    if ACTIVE_BACKENDS.load(Ordering::Acquire) == 0 {
+        let _ = bind_from_profile(prof);
+    }
     if !HID_REGISTERED.swap(true, Ordering::AcqRel) {
         let ops_ref: &'static HidInputOps = unsafe { &*HYBRID_HID_OPS.0.get() };
         let _ = KSVC.register_subsystem(SubsystemKind::HidInput, ops_ref);
@@ -2003,9 +2171,20 @@ pub extern "C" fn adm_module_init(
     ACTIVE_BACKENDS.load(Ordering::Acquire).count_ones() as i32
 }
 
+#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+#[link_section = ".text.entry"]
+pub extern "sysv64" fn abanto_drv_hybrid_input_entry(req_ptr: *mut DriverAbiRequest) -> i32 {
+    hybrid_entry_impl(req_ptr)
+}
+#[cfg(not(target_arch = "x86_64"))]
 #[no_mangle]
 #[link_section = ".text.entry"]
 pub extern "C" fn abanto_drv_hybrid_input_entry(req_ptr: *mut DriverAbiRequest) -> i32 {
+    hybrid_entry_impl(req_ptr)
+}
+
+fn hybrid_entry_impl(req_ptr: *mut DriverAbiRequest) -> i32 {
     if req_ptr.is_null() {
         return AbiStatus::NullPointer as i32;
     }
@@ -2018,6 +2197,11 @@ pub extern "C" fn abanto_drv_hybrid_input_entry(req_ptr: *mut DriverAbiRequest) 
     }
 
     if req.op == DriverAbiOp::InitWithServices as u32 {
+        if !req.buf_ptr.is_null()
+            && (req.buf_len as usize) >= core::mem::size_of::<KernelServiceVTable>()
+        {
+            let _ = KSVC.bind_vtable(req.buf_ptr.cast::<KernelServiceVTable>());
+        }
         if !req.live_registry_ptr.is_null() {
             // SAFETY: Caller passes valid HAL `LiveDeviceRegistry` pointer.
             let reg = unsafe { &*req.live_registry_ptr };
@@ -2028,25 +2212,35 @@ pub extern "C" fn abanto_drv_hybrid_input_entry(req_ptr: *mut DriverAbiRequest) 
             && (req.buf_len as usize) >= core::mem::size_of::<KernelServiceVTable>()
             && !req.profile_ptr.is_null()
         {
-            let _ = adm_module_init(req.profile_ptr, req.buf_ptr.cast::<KernelServiceVTable>());
+            let rc = adm_module_init_impl(req.profile_ptr, req.buf_ptr.cast::<KernelServiceVTable>());
+            if rc > 0 && req.bound_count == 0 {
+                req.bound_count = rc as u32;
+            }
         }
         req.result = AbiStatus::Ok as i32;
         return AbiStatus::Ok as i32;
     }
 
     if req.op == DriverAbiOp::BindAll as u32 {
-        if req.live_registry_ptr.is_null() {
+        let mut bound = 0u32;
+        if !req.live_registry_ptr.is_null() {
+            let reg = unsafe { &*req.live_registry_ptr };
+            bound = bind_from_live_registry(reg);
+        }
+        if bound == 0 && !req.profile_ptr.is_null() {
+            bound = bind_from_profile(unsafe { &*req.profile_ptr });
+        }
+        if req.live_registry_ptr.is_null() && req.profile_ptr.is_null() {
             req.result = AbiStatus::MissingProfileOrCap as i32;
             return req.result;
         }
-        let reg = unsafe { &*req.live_registry_ptr };
-        req.bound_count = bind_from_live_registry(reg);
+        req.bound_count = bound;
         req.result = AbiStatus::Ok as i32;
         return AbiStatus::Ok as i32;
     }
 
     if req.op == DriverAbiOp::Detach as u32 {
-        let rc = adm_device_detach(req.bound_count);
+        let rc = adm_device_detach_impl(req.bound_count);
         req.result = rc;
         return rc;
     }

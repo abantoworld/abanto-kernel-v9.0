@@ -8,10 +8,11 @@
 mod canvas;
 
 use abanto_abi::{
-    AbiStatus, Aep8Header, AppAbiOp, AppAbiRequest, AppSurfaceGrant, CapPerm, DriverHandle,
-    IpcMessage, IsaKind, KernelTelemetryView, ABANTO_ABI_VERSION, AEP8_MAGIC, APP_IPC_OP_NAV_URL,
-    INVALID_DRIVER_ID, KEY_EXT_LEFT, KEY_EXT_RIGHT, KEY_NUMPAD_1, KEY_NUMPAD_2, KEY_NUMPAD_3,
-    MAX_DRIVER_SLOTS,
+    apm_pack_name24, AbiStatus, Aep8Header, AppAbiOp, AppAbiRequest, AppSurfaceGrant, CapPerm,
+    DriverHandle, IpcMessage, IsaKind, KernelTelemetryView, ABANTO_ABI_VERSION, AEP8_MAGIC,
+    APM_FLAG_APP, APM_FLAG_CREATE_SHORTCUT, APM_FLAG_DRIVER, APP_IPC_OP_LAUNCH_WIZARD,
+    APP_IPC_OP_NAV_URL, INVALID_DRIVER_ID, KEY_EXT_ENTER, KEY_EXT_LEFT, KEY_EXT_RIGHT,
+    KEY_NUMPAD_1, KEY_NUMPAD_2, KEY_NUMPAD_3, MAX_DRIVER_SLOTS,
 };
 use canvas::{draw_text, fill_rect, stroke_rect, valid_surface, FmtLine};
 use core::cell::UnsafeCell;
@@ -201,9 +202,7 @@ fn render_firefox(
     }
 }
 
-#[no_mangle]
-#[link_section = ".text.entry"]
-pub extern "C" fn abanto_app_firefox_entry(req_ptr: *mut AppAbiRequest) -> i32 {
+fn abanto_app_firefox_entry_impl(req_ptr: *mut AppAbiRequest) -> i32 {
     if req_ptr.is_null() {
         return AbiStatus::NullPointer as i32;
     }
@@ -254,6 +253,28 @@ pub extern "C" fn abanto_app_firefox_entry(req_ptr: *mut AppAbiRequest) -> i32 {
                 msg.arg0 = new_tab as u64;
                 let _ = ring.push(msg);
             }
+        } else if (req.pointer_buttons & 1) != 0 && st.active_tab == 1 && req.pointer_y >= 86 && req.pointer_y < 142 {
+            let pkg_row = ((req.pointer_y - 86) / 14) as usize;
+            let pkg_name: &[u8] = match pkg_row {
+                0 => b"usb_xhci_hid.adm",
+                1 => b"ps2_i8042.adm",
+                2 => b"i2c_touchpad.adm",
+                _ => b"terminal.aep",
+            };
+            let is_app = pkg_row >= 3;
+            if !req.surface.tx_ring.is_null() {
+                let flags = if is_app { APM_FLAG_APP | APM_FLAG_CREATE_SHORTCUT } else { APM_FLAG_DRIVER };
+                let ring = unsafe { &*req.surface.tx_ring };
+                let mut msg = IpcMessage::empty();
+                msg.src_pid = req.surface.pid;
+                msg.dst_pid = 3;
+                msg.opcode = APP_IPC_OP_LAUNCH_WIZARD;
+                msg.arg0 = (flags as u64) | (24576u64 << 32);
+                msg.arg1 = if is_app { 0x0Fu64 } else { 0x07u64 };
+                msg.payload = apm_pack_name24(pkg_name);
+                msg.token = req.surface.cap;
+                let _ = ring.push(msg);
+            }
         } else if req.scroll_dy != 0 {
             st.nav_count = st.nav_count.saturating_add(1);
         }
@@ -281,6 +302,17 @@ pub extern "C" fn abanto_app_firefox_entry(req_ptr: *mut AppAbiRequest) -> i32 {
                 1 => set_url(st, b"abanto://driver/hid-modules"),
                 _ => set_url(st, b"abanto://app/sandbox-audit"),
             }
+        } else if req.ext_keycode == KEY_EXT_ENTER && st.active_tab == 1 && !req.surface.tx_ring.is_null() {
+            let ring = unsafe { &*req.surface.tx_ring };
+            let mut msg = IpcMessage::empty();
+            msg.src_pid = req.surface.pid;
+            msg.dst_pid = 3;
+            msg.opcode = APP_IPC_OP_LAUNCH_WIZARD;
+            msg.arg0 = (APM_FLAG_DRIVER as u64) | (20480u64 << 32);
+            msg.arg1 = 0x07u64;
+            msg.payload = apm_pack_name24(b"usb_xhci_hid.adm");
+            msg.token = req.surface.cap;
+            let _ = ring.push(msg);
         }
     } else if req.op == AppAbiOp::DeviceHotPlug as u32 {
         let driver_id = req.theme_id;
@@ -337,6 +369,19 @@ pub extern "C" fn abanto_app_firefox_entry(req_ptr: *mut AppAbiRequest) -> i32 {
     render_firefox(st, &req.surface, tel);
     req.result = 0;
     0
+}
+
+#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+#[link_section = ".text.entry"]
+pub extern "sysv64" fn abanto_app_firefox_entry(req_ptr: *mut AppAbiRequest) -> i32 {
+    abanto_app_firefox_entry_impl(req_ptr)
+}
+#[cfg(not(target_arch = "x86_64"))]
+#[no_mangle]
+#[link_section = ".text.entry"]
+pub extern "C" fn abanto_app_firefox_entry(req_ptr: *mut AppAbiRequest) -> i32 {
+    abanto_app_firefox_entry_impl(req_ptr)
 }
 
 #[cfg(not(test))]

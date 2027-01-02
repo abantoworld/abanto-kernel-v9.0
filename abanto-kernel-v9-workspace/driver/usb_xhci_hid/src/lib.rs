@@ -10,11 +10,11 @@
 use abanto_abi::driver_base::MmioRegion;
 use abanto_abi::{
     ak_driver_base, node_matches_class, AbiStatus, Adm8Header, CapPerm, CapabilityToken,
-    DeviceClass, DriverAbiOp, DriverAbiRequest, DriverHandle, HidInputOps, HotPlugEvent,
-    IpcMessage, KernelServiceVTable, KlogLevel, PciClass, PowerState, SavedHardwareProfile,
-    SpscRing, SubsystemKind, UsbHostOps, ABANTO_ABI_VERSION, ADM8_MAGIC, HID_OP_HEARTBEAT,
-    HID_OP_HOTPLUG, HID_OP_KEY, HID_OP_MOUSE, INVALID_DRIVER_ID, MAX_DRIVER_SLOTS,
-    MAX_HARDWARE_NODES,
+    DeviceClass, DeviceLifecycleState, DriverAbiOp, DriverAbiRequest, DriverHandle, HidInputOps,
+    HotPlugEvent, IpcMessage, KernelServiceVTable, KlogLevel, LiveDeviceRegistry, PciClass,
+    PowerState, SavedHardwareProfile, SpscRing, SubsystemKind, UsbHostOps, ABANTO_ABI_VERSION,
+    ADM8_MAGIC, HID_OP_HEARTBEAT, HID_OP_HOTPLUG, HID_OP_KEY, HID_OP_MOUSE, INVALID_DRIVER_ID,
+    MAX_DRIVER_SLOTS, MAX_HARDWARE_NODES,
 };
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
@@ -138,8 +138,7 @@ fn active_ctrl_slot_idx() -> usize {
     primary
 }
 
-#[no_mangle]
-pub extern "C" fn adm_device_detach(driver_id: u32) -> i32 {
+fn adm_device_detach_impl(driver_id: u32) -> i32 {
     let Some(handle) = DriverHandle::from_raw(driver_id) else {
         return AbiStatus::NotFound as i32;
     };
@@ -241,7 +240,18 @@ pub extern "C" fn adm_device_detach(driver_id: u32) -> i32 {
     AbiStatus::NotFound as i32
 }
 
-extern "C" fn xhci_irq_handler(_irq_vector: u32, ctx: *mut c_void) -> i32 {
+#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+pub extern "sysv64" fn adm_device_detach(driver_id: u32) -> i32 {
+    adm_device_detach_impl(driver_id)
+}
+#[cfg(not(target_arch = "x86_64"))]
+#[no_mangle]
+pub extern "C" fn adm_device_detach(driver_id: u32) -> i32 {
+    adm_device_detach_impl(driver_id)
+}
+
+fn xhci_irq_handler_impl(_irq_vector: u32, ctx: *mut c_void) -> i32 {
     if !ctx.is_null() {
         // SAFETY: `ctx` points to this slot's `XhciCtrlState`.
         let ctrl = unsafe { &*ctx.cast::<XhciCtrlState>() };
@@ -252,7 +262,37 @@ extern "C" fn xhci_irq_handler(_irq_vector: u32, ctx: *mut c_void) -> i32 {
     AbiStatus::Ok as i32
 }
 
-extern "C" fn usb_ops_init_controller(ctx: *mut c_void, token: *const CapabilityToken) -> i32 {
+#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+pub extern "sysv64" fn usb_on_power_state_change(
+    ctx: *mut c_void,
+    driver_id: u32,
+    action: u32,
+    target_state: u32,
+) -> i32 {
+    usb_on_power_state_change_impl(ctx, driver_id, action, target_state)
+}
+#[cfg(not(target_arch = "x86_64"))]
+#[no_mangle]
+pub extern "C" fn usb_on_power_state_change(
+    ctx: *mut c_void,
+    driver_id: u32,
+    action: u32,
+    target_state: u32,
+) -> i32 {
+    usb_on_power_state_change_impl(ctx, driver_id, action, target_state)
+}
+
+#[cfg(target_arch = "x86_64")]
+extern "sysv64" fn xhci_irq_handler(irq_vector: u32, ctx: *mut c_void) -> i32 {
+    xhci_irq_handler_impl(irq_vector, ctx)
+}
+#[cfg(not(target_arch = "x86_64"))]
+extern "C" fn xhci_irq_handler(irq_vector: u32, ctx: *mut c_void) -> i32 {
+    xhci_irq_handler_impl(irq_vector, ctx)
+}
+
+fn usb_ops_init_controller_impl(ctx: *mut c_void, token: *const CapabilityToken) -> i32 {
     if ctx.is_null() || token.is_null() {
         return AbiStatus::NullPointer as i32;
     }
@@ -260,7 +300,16 @@ extern "C" fn usb_ops_init_controller(ctx: *mut c_void, token: *const Capability
     bind(unsafe { &*token })
 }
 
-extern "C" fn usb_ops_enumerate_ports(_ctx: *mut c_void, out_bitmap: *mut u32) -> i32 {
+#[cfg(target_arch = "x86_64")]
+extern "sysv64" fn usb_ops_init_controller(ctx: *mut c_void, token: *const CapabilityToken) -> i32 {
+    usb_ops_init_controller_impl(ctx, token)
+}
+#[cfg(not(target_arch = "x86_64"))]
+extern "C" fn usb_ops_init_controller(ctx: *mut c_void, token: *const CapabilityToken) -> i32 {
+    usb_ops_init_controller_impl(ctx, token)
+}
+
+fn usb_ops_enumerate_ports_impl(_ctx: *mut c_void, out_bitmap: *mut u32) -> i32 {
     if out_bitmap.is_null() {
         return AbiStatus::NullPointer as i32;
     }
@@ -271,7 +320,16 @@ extern "C" fn usb_ops_enumerate_ports(_ctx: *mut c_void, out_bitmap: *mut u32) -
     AbiStatus::Ok as i32
 }
 
-extern "C" fn usb_ops_submit_transfer(
+#[cfg(target_arch = "x86_64")]
+extern "sysv64" fn usb_ops_enumerate_ports(ctx: *mut c_void, out_bitmap: *mut u32) -> i32 {
+    usb_ops_enumerate_ports_impl(ctx, out_bitmap)
+}
+#[cfg(not(target_arch = "x86_64"))]
+extern "C" fn usb_ops_enumerate_ports(ctx: *mut c_void, out_bitmap: *mut u32) -> i32 {
+    usb_ops_enumerate_ports_impl(ctx, out_bitmap)
+}
+
+fn usb_ops_submit_transfer_impl(
     ctx: *mut c_void,
     _slot_id: u8,
     _ep_id: u8,
@@ -287,7 +345,28 @@ extern "C" fn usb_ops_submit_transfer(
     AbiStatus::Ok as i32
 }
 
-extern "C" fn hid_ops_bind_device(_ctx: *mut c_void, token: *const CapabilityToken) -> i32 {
+#[cfg(target_arch = "x86_64")]
+extern "sysv64" fn usb_ops_submit_transfer(
+    ctx: *mut c_void,
+    slot_id: u8,
+    ep_id: u8,
+    buf_ptr: *mut u8,
+    buf_len: usize,
+) -> i32 {
+    usb_ops_submit_transfer_impl(ctx, slot_id, ep_id, buf_ptr, buf_len)
+}
+#[cfg(not(target_arch = "x86_64"))]
+extern "C" fn usb_ops_submit_transfer(
+    ctx: *mut c_void,
+    slot_id: u8,
+    ep_id: u8,
+    buf_ptr: *mut u8,
+    buf_len: usize,
+) -> i32 {
+    usb_ops_submit_transfer_impl(ctx, slot_id, ep_id, buf_ptr, buf_len)
+}
+
+fn hid_ops_bind_device_impl(_ctx: *mut c_void, token: *const CapabilityToken) -> i32 {
     if token.is_null() {
         return AbiStatus::NullPointer as i32;
     }
@@ -295,7 +374,16 @@ extern "C" fn hid_ops_bind_device(_ctx: *mut c_void, token: *const CapabilityTok
     bind(unsafe { &*token })
 }
 
-extern "C" fn hid_ops_poll_events(
+#[cfg(target_arch = "x86_64")]
+extern "sysv64" fn hid_ops_bind_device(ctx: *mut c_void, token: *const CapabilityToken) -> i32 {
+    hid_ops_bind_device_impl(ctx, token)
+}
+#[cfg(not(target_arch = "x86_64"))]
+extern "C" fn hid_ops_bind_device(ctx: *mut c_void, token: *const CapabilityToken) -> i32 {
+    hid_ops_bind_device_impl(ctx, token)
+}
+
+fn hid_ops_poll_events_impl(
     _ctx: *mut c_void,
     token_ptr: *const CapabilityToken,
     ring_ptr: *const SpscRing<IpcMessage, 64>,
@@ -313,8 +401,26 @@ extern "C" fn hid_ops_poll_events(
     pushed as i32
 }
 
-#[no_mangle]
-pub extern "C" fn usb_on_power_state_change(
+#[cfg(target_arch = "x86_64")]
+extern "sysv64" fn hid_ops_poll_events(
+    ctx: *mut c_void,
+    token_ptr: *const CapabilityToken,
+    ring_ptr: *const SpscRing<IpcMessage, 64>,
+    generation: u32,
+) -> i32 {
+    hid_ops_poll_events_impl(ctx, token_ptr, ring_ptr, generation)
+}
+#[cfg(not(target_arch = "x86_64"))]
+extern "C" fn hid_ops_poll_events(
+    ctx: *mut c_void,
+    token_ptr: *const CapabilityToken,
+    ring_ptr: *const SpscRing<IpcMessage, 64>,
+    generation: u32,
+) -> i32 {
+    hid_ops_poll_events_impl(ctx, token_ptr, ring_ptr, generation)
+}
+
+fn usb_on_power_state_change_impl(
     ctx: *mut c_void,
     driver_id: u32,
     _action: u32,
@@ -424,7 +530,7 @@ fn bind_slot(slot_idx: usize, token: &CapabilityToken) -> i32 {
     }
     let mmio = KSVC
         .map_mmio(token)
-        .unwrap_or_else(|| MmioRegion::from_token(token, token.mmio_base));
+        .unwrap_or_else(|| MmioRegion::from_token(token, 0));
     // SAFETY: Single initialization path updating controller slot `slot_idx`.
     let slots = unsafe { &mut *XHCI_SLOTS.0.get() };
     let ctrl = &mut slots[slot_idx];
@@ -465,8 +571,45 @@ fn allocate_driver_handle_for_slot() -> Option<DriverHandle> {
     None
 }
 
-#[no_mangle]
-pub extern "C" fn adm_module_init(
+fn bind_from_live_registry(reg: &LiveDeviceRegistry, bound: &mut i32) {
+    if !reg.is_valid_header() {
+        return;
+    }
+    let gen = (reg.generation_seq.load(Ordering::Acquire) as u32).max(1);
+    for (idx, slot) in reg.slots_slice().iter().enumerate() {
+        if slot.lifecycle == DeviceLifecycleState::Empty
+            || slot.lifecycle == DeviceLifecycleState::Detached
+            || slot.lifecycle == DeviceLifecycleState::Quarantined
+        {
+            continue;
+        }
+        if slot.class_code == PciClass::SERIAL_BUS
+            && slot.subclass == PciClass::SERIAL_USB_SUB
+            && slot.bars[0].active != 0
+            && slot.bars[0].is_io == 0
+            && slot.bars[0].phys_addr != 0
+        {
+            let tok = CapabilityToken {
+                slot_id: (idx as u32) + 1,
+                generation: slot.slot_generation.max(gen),
+                perms: CapPerm::MMIO_READ | CapPerm::MMIO_WRITE | CapPerm::IRQ_WAIT | CapPerm::DMA_SUBMIT,
+                node_index: idx as u16,
+                class: DeviceClass::UsbXhci as u8,
+                active: 1,
+                mmio_base: slot.bars[0].phys_addr,
+                mmio_size: slot.bars[0].size.max(0x1000),
+                irq_vector: if slot.irq_line != 0 { slot.irq_line } else { slot.gsi },
+                nonce: slot.nonce,
+            };
+            let slot_idx = (*bound as usize).min(MAX_DRIVER_SLOTS - 1);
+            if bind_slot(slot_idx, &tok) == 0 {
+                *bound = bound.saturating_add(1);
+            }
+        }
+    }
+}
+
+fn adm_module_init_impl(
     prof_ptr: *const SavedHardwareProfile,
     svc_ptr: *const KernelServiceVTable,
 ) -> i32 {
@@ -524,6 +667,23 @@ pub extern "C" fn adm_module_init(
         );
     }
     bound
+}
+
+#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+pub extern "sysv64" fn adm_module_init(
+    prof_ptr: *const SavedHardwareProfile,
+    svc_ptr: *const KernelServiceVTable,
+) -> i32 {
+    adm_module_init_impl(prof_ptr, svc_ptr)
+}
+#[cfg(not(target_arch = "x86_64"))]
+#[no_mangle]
+pub extern "C" fn adm_module_init(
+    prof_ptr: *const SavedHardwareProfile,
+    svc_ptr: *const KernelServiceVTable,
+) -> i32 {
+    adm_module_init_impl(prof_ptr, svc_ptr)
 }
 
 /// Decodes USB HID Boot Keyboard Usage ID (0x04..=0x38) + Shift modifier bit into ASCII.
@@ -667,26 +827,29 @@ fn poll_xhci_ports_and_rings(
         return (0, 0);
     }
 
-    // SAFETY: xHCI Capability register offset 0x00 verified inside `token.mmio_size >= 0x20`.
-    let cap_ver = unsafe { core::ptr::read_volatile(token.mmio_base as *const u32) };
+    let mmio = KSVC
+        .map_mmio(token)
+        .unwrap_or_else(|| MmioRegion::from_token(token, 0));
+    if !mmio.is_valid() {
+        return (0, 0);
+    }
+
+    let cap_ver = mmio.read_u32(0x00).unwrap_or(0);
     let cap_len = (cap_ver & 0xFF) as u64;
     if cap_len < 0x20 || cap_len > 0x100 {
         return (0, 0);
     }
-    // SAFETY: `HCSPARAMS1` at BAR0 + 0x04 inside `token.mmio_size >= 0x20`.
-    let hcsparams1 = unsafe { core::ptr::read_volatile((token.mmio_base + 0x04) as *const u32) };
-    // SAFETY: `RTSOFF` at BAR0 + 0x18 inside `token.mmio_size >= 0x20`.
-    let rtsoff = unsafe { core::ptr::read_volatile((token.mmio_base + 0x18) as *const u32) } & !0x1F;
+    let hcsparams1 = mmio.read_u32(0x04).unwrap_or(0);
+    let rtsoff = mmio.read_u32(0x18).unwrap_or(0) & !0x1F;
     let max_ports = ((hcsparams1 >> 24) & 0xFF).min(32);
 
     // Acknowledge Interrupter 0 IMAN if pending & mapped within `mmio_size`.
     let rt_iman_off = (rtsoff as u64).saturating_add(0x20);
     if rt_iman_off.saturating_add(0x20) <= token.mmio_size {
-        // SAFETY: `IMAN` bounds-checked against `token.mmio_size`.
-        let iman = unsafe { core::ptr::read_volatile((token.mmio_base + rt_iman_off) as *const u32) };
-        if (iman & 0x01) != 0 && token.has_perm(CapPerm::MMIO_WRITE) {
-            // SAFETY: Clear RW1C interrupt pending flag.
-            unsafe { core::ptr::write_volatile((token.mmio_base + rt_iman_off) as *mut u32, iman | 0x01) };
+        if let Some(iman) = mmio.read_u32(rt_iman_off) {
+            if (iman & 0x01) != 0 && token.has_perm(CapPerm::MMIO_WRITE) {
+                let _ = mmio.write_u32(rt_iman_off, iman | 0x01);
+            }
         }
     }
 
@@ -698,8 +861,7 @@ fn poll_xhci_ports_and_rings(
         if portsc_off.saturating_add(4) > token.mmio_size {
             break;
         }
-        // SAFETY: `PORTSC` offset bounds-checked against `token.mmio_size`.
-        let portsc = unsafe { core::ptr::read_volatile((token.mmio_base + portsc_off) as *const u32) };
+        let portsc = mmio.read_u32(portsc_off).unwrap_or(0xFFFF_FFFF);
         if portsc != 0xFFFF_FFFF {
             if (portsc & 0x01) != 0 {
                 conn_bitmap |= 1u32 << p;
@@ -735,9 +897,7 @@ fn poll_xhci_ports_and_rings(
     (max_ports, pushed)
 }
 
-#[no_mangle]
-#[link_section = ".text.entry"]
-pub extern "C" fn abanto_drv_usb_xhci_hid_entry(req_ptr: *mut DriverAbiRequest) -> i32 {
+fn abanto_drv_usb_xhci_hid_entry_impl(req_ptr: *mut DriverAbiRequest) -> i32 {
     if req_ptr.is_null() {
         return AbiStatus::NullPointer as i32;
     }
@@ -757,7 +917,24 @@ pub extern "C" fn abanto_drv_usb_xhci_hid_entry(req_ptr: *mut DriverAbiRequest) 
             return req.result;
         }
         let svc_ptr = req.buf_ptr.cast::<KernelServiceVTable>();
-        let rc = adm_module_init(req.profile_ptr, svc_ptr);
+        let mut rc = adm_module_init_impl(req.profile_ptr, svc_ptr);
+        if rc == 0 && !req.live_registry_ptr.is_null() {
+            // SAFETY: Kernel passed valid `LiveDeviceRegistry` pointer.
+            let reg = unsafe { &*req.live_registry_ptr };
+            let mut extra = 0i32;
+            bind_from_live_registry(reg, &mut extra);
+            if extra > 0 && !USB_REGISTERED.swap(true, Ordering::AcqRel) {
+                unsafe {
+                    (*USB_HOST_OPS.0.get()).set_power_hook(usb_on_power_state_change);
+                    (*HID_OPS.0.get()).set_power_hook(usb_on_power_state_change);
+                }
+                let usb_ops_ref: &'static UsbHostOps = unsafe { &*USB_HOST_OPS.0.get() };
+                let hid_ops_ref: &'static HidInputOps = unsafe { &*HID_OPS.0.get() };
+                let _ = KSVC.register_subsystem(SubsystemKind::UsbHost, usb_ops_ref);
+                let _ = KSVC.register_subsystem(SubsystemKind::HidInput, hid_ops_ref);
+            }
+            rc = extra;
+        }
         if rc >= 0 {
             req.bound_count = rc as u32;
             req.result = AbiStatus::Ok as i32;
@@ -768,34 +945,41 @@ pub extern "C" fn abanto_drv_usb_xhci_hid_entry(req_ptr: *mut DriverAbiRequest) 
     }
 
     if req.op == DriverAbiOp::BindAll as u32 {
-        if req.profile_ptr.is_null() {
-            req.result = AbiStatus::MissingProfileOrCap as i32;
-            return req.result;
+        let mut bound = 0i32;
+        if !req.live_registry_ptr.is_null() {
+            // SAFETY: Kernel passed valid `LiveDeviceRegistry` pointer.
+            let reg = unsafe { &*req.live_registry_ptr };
+            bind_from_live_registry(reg, &mut bound);
         }
-        // SAFETY: Caller supplies a valid sealed `SavedHardwareProfile`.
-        let prof = unsafe { &*req.profile_ptr };
-        let prof_rc = prof.verify_abi(core::mem::size_of::<SavedHardwareProfile>());
-        if prof_rc != AbiStatus::Ok as i32 {
-            req.result = prof_rc;
-            return prof_rc;
-        }
-        let ncnt = (prof.node_count as usize).min(MAX_HARDWARE_NODES);
-        let mut bound = 0u32;
-        let mut i = 0usize;
-        while i < ncnt {
-            let node = &prof.nodes[i];
-            let tok = &node.cap;
-            let cls = tok.class;
-            let pci_usb = node_matches_class(node, 0x0C, 0x03, 0xFF);
-            if pci_usb || cls == DeviceClass::UsbXhci as u8 || cls == DeviceClass::UsbHid as u8 {
-                let slot_idx = (bound as usize).min(MAX_DRIVER_SLOTS - 1);
-                if bind_slot(slot_idx, tok) == 0 {
-                    bound = bound.saturating_add(1);
-                }
+        if bound == 0 {
+            if req.profile_ptr.is_null() {
+                req.result = AbiStatus::MissingProfileOrCap as i32;
+                return req.result;
             }
-            i += 1;
+            // SAFETY: Caller supplies a valid sealed `SavedHardwareProfile`.
+            let prof = unsafe { &*req.profile_ptr };
+            let prof_rc = prof.verify_abi(core::mem::size_of::<SavedHardwareProfile>());
+            if prof_rc != AbiStatus::Ok as i32 {
+                req.result = prof_rc;
+                return prof_rc;
+            }
+            let ncnt = (prof.node_count as usize).min(MAX_HARDWARE_NODES);
+            let mut i = 0usize;
+            while i < ncnt {
+                let node = &prof.nodes[i];
+                let tok = &node.cap;
+                let cls = tok.class;
+                let pci_usb = node_matches_class(node, 0x0C, 0x03, 0xFF);
+                if pci_usb || cls == DeviceClass::UsbXhci as u8 || cls == DeviceClass::UsbHid as u8 {
+                    let slot_idx = (bound as usize).min(MAX_DRIVER_SLOTS - 1);
+                    if bind_slot(slot_idx, tok) == 0 {
+                        bound = bound.saturating_add(1);
+                    }
+                }
+                i += 1;
+            }
         }
-        req.bound_count = bound;
+        req.bound_count = bound.max(0) as u32;
         req.result = AbiStatus::Ok as i32;
         return AbiStatus::Ok as i32;
     }
@@ -933,4 +1117,17 @@ pub extern "C" fn abanto_drv_usb_xhci_hid_entry(req_ptr: *mut DriverAbiRequest) 
 
     req.result = AbiStatus::UnsupportedOp as i32;
     AbiStatus::UnsupportedOp as i32
+}
+
+#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+#[link_section = ".text.entry"]
+pub extern "sysv64" fn abanto_drv_usb_xhci_hid_entry(req_ptr: *mut DriverAbiRequest) -> i32 {
+    abanto_drv_usb_xhci_hid_entry_impl(req_ptr)
+}
+#[cfg(not(target_arch = "x86_64"))]
+#[no_mangle]
+#[link_section = ".text.entry"]
+pub extern "C" fn abanto_drv_usb_xhci_hid_entry(req_ptr: *mut DriverAbiRequest) -> i32 {
+    abanto_drv_usb_xhci_hid_entry_impl(req_ptr)
 }

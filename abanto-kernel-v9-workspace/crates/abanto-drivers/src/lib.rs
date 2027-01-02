@@ -142,8 +142,7 @@ fn find_module_for_class(class_code: u8, subclass: u8) -> (u64, u64) {
     (0, 0)
 }
 
-#[no_mangle]
-pub extern "C" fn abanto_drivers_register_module(
+fn abanto_drivers_register_module_impl(
     class_code: u8,
     subclass: u8,
     entry_addr: u64,
@@ -184,8 +183,28 @@ pub extern "C" fn abanto_drivers_register_module(
     AbiStatus::InvalidRingOrStorage as i32
 }
 
+#[cfg(target_arch = "x86_64")]
 #[no_mangle]
-pub extern "C" fn abanto_drivers_register_power_hook(
+pub extern "sysv64" fn abanto_drivers_register_module(
+    class_code: u8,
+    subclass: u8,
+    entry_addr: u64,
+    detach_addr: u64,
+) -> i32 {
+    abanto_drivers_register_module_impl(class_code, subclass, entry_addr, detach_addr)
+}
+#[cfg(not(target_arch = "x86_64"))]
+#[no_mangle]
+pub extern "C" fn abanto_drivers_register_module(
+    class_code: u8,
+    subclass: u8,
+    entry_addr: u64,
+    detach_addr: u64,
+) -> i32 {
+    abanto_drivers_register_module_impl(class_code, subclass, entry_addr, detach_addr)
+}
+
+fn abanto_drivers_register_power_hook_impl(
     driver_id: u32,
     hook_addr: u64,
     ctx_addr: u64,
@@ -200,6 +219,25 @@ pub extern "C" fn abanto_drivers_register_power_hook(
     SLOT_POWER_HOOKS[idx].store(hook_addr, Ordering::Release);
     SLOT_POWER_CTXS[idx].store(ctx_addr, Ordering::Release);
     AbiStatus::Ok as i32
+}
+
+#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+pub extern "sysv64" fn abanto_drivers_register_power_hook(
+    driver_id: u32,
+    hook_addr: u64,
+    ctx_addr: u64,
+) -> i32 {
+    abanto_drivers_register_power_hook_impl(driver_id, hook_addr, ctx_addr)
+}
+#[cfg(not(target_arch = "x86_64"))]
+#[no_mangle]
+pub extern "C" fn abanto_drivers_register_power_hook(
+    driver_id: u32,
+    hook_addr: u64,
+    ctx_addr: u64,
+) -> i32 {
+    abanto_drivers_register_power_hook_impl(driver_id, hook_addr, ctx_addr)
 }
 
 fn dispatch_all_drivers_power_state_change(action: u32, target_state: u32) -> u32 {
@@ -284,12 +322,21 @@ fn dispatch_all_drivers_power_state_change(action: u32, target_state: u32) -> u3
     notified.saturating_add(5)
 }
 
-extern "C" fn power_ops_notify_drivers(_ctx: *mut c_void, action: u32, target_state: u32) -> i32 {
+fn power_ops_notify_drivers_impl(_ctx: *mut c_void, action: u32, target_state: u32) -> i32 {
     let _ = dispatch_all_drivers_power_state_change(action, target_state);
     AbiStatus::Ok as i32
 }
 
-extern "C" fn power_ops_trigger(
+#[cfg(target_arch = "x86_64")]
+extern "sysv64" fn power_ops_notify_drivers(ctx: *mut c_void, action: u32, target_state: u32) -> i32 {
+    power_ops_notify_drivers_impl(ctx, action, target_state)
+}
+#[cfg(not(target_arch = "x86_64"))]
+extern "C" fn power_ops_notify_drivers(ctx: *mut c_void, action: u32, target_state: u32) -> i32 {
+    power_ops_notify_drivers_impl(ctx, action, target_state)
+}
+
+fn power_ops_trigger_impl(
     _ctx: *mut c_void,
     action: u32,
     acpi_rsdp_or_dtb: u64,
@@ -309,15 +356,54 @@ extern "C" fn power_ops_trigger(
     )
 }
 
-#[no_mangle]
-pub extern "C" fn abanto_drivers_register_uefi_reset(fn_addr: u64) -> i32 {
+#[cfg(target_arch = "x86_64")]
+extern "sysv64" fn power_ops_trigger(
+    ctx: *mut c_void,
+    action: u32,
+    acpi_rsdp_or_dtb: u64,
+    flags: u32,
+) -> i32 {
+    power_ops_trigger_impl(ctx, action, acpi_rsdp_or_dtb, flags)
+}
+#[cfg(not(target_arch = "x86_64"))]
+extern "C" fn power_ops_trigger(
+    ctx: *mut c_void,
+    action: u32,
+    acpi_rsdp_or_dtb: u64,
+    flags: u32,
+) -> i32 {
+    power_ops_trigger_impl(ctx, action, acpi_rsdp_or_dtb, flags)
+}
+
+fn abanto_drivers_register_uefi_reset_impl(fn_addr: u64) -> i32 {
     platform_conduit::register_uefi_reset_system(fn_addr);
     AbiStatus::Ok as i32
 }
 
+#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+pub extern "sysv64" fn abanto_drivers_register_uefi_reset(fn_addr: u64) -> i32 {
+    abanto_drivers_register_uefi_reset_impl(fn_addr)
+}
+#[cfg(not(target_arch = "x86_64"))]
+#[no_mangle]
+pub extern "C" fn abanto_drivers_register_uefi_reset(fn_addr: u64) -> i32 {
+    abanto_drivers_register_uefi_reset_impl(fn_addr)
+}
+
+fn adm_power_transition_impl(action: u32, acpi_rsdp_or_dtb: u64) -> i32 {
+    power_ops_trigger_impl(core::ptr::null_mut(), action, acpi_rsdp_or_dtb, 0)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+pub extern "sysv64" fn adm_power_transition(action: u32, acpi_rsdp_or_dtb: u64) -> i32 {
+    adm_power_transition_impl(action, acpi_rsdp_or_dtb)
+}
+#[cfg(not(target_arch = "x86_64"))]
 #[no_mangle]
 pub extern "C" fn adm_power_transition(action: u32, acpi_rsdp_or_dtb: u64) -> i32 {
-    power_ops_trigger(core::ptr::null_mut(), action, acpi_rsdp_or_dtb, 0)
+    adm_power_transition_impl(action, acpi_rsdp_or_dtb)
 }
 
 fn push_device_event(
@@ -435,6 +521,12 @@ fn detach_slot_internal(
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+pub extern "sysv64" fn adm_device_detach(driver_id: u32) -> i32 {
+    detach_slot_internal(driver_id, core::ptr::null(), &CapabilityToken::empty())
+}
+#[cfg(not(target_arch = "x86_64"))]
 #[no_mangle]
 pub extern "C" fn adm_device_detach(driver_id: u32) -> i32 {
     detach_slot_internal(driver_id, core::ptr::null(), &CapabilityToken::empty())
@@ -568,7 +660,7 @@ fn attach_hotplug_internal(req: &mut DriverAbiRequest) -> i32 {
         let rc = entry_fn(&mut sub);
         if rc < 0 { rc } else { sub.result }
     } else {
-        abanto_driver_dispatch_hotplug(&req.hotplug as *const HotPlugEvent)
+        abanto_driver_dispatch_hotplug_impl(&req.hotplug as *const HotPlugEvent)
     };
 
     if bind_rc != AbiStatus::Ok as i32 {
@@ -598,8 +690,7 @@ fn attach_hotplug_internal(req: &mut DriverAbiRequest) -> i32 {
 /// Active ring-draining coordinator inside `abanto-drivers`: drains `DRIVER_HOTPLUG_RING`,
 /// allocates/detaches `DriverHandle` slots via `DRIVER_SLOTS`, invokes matching `.adm` modules,
 /// broadcasts `DeviceEvent` to `GUI_EVENT_RING`, and signals `abanto-os.aos` (`HotPlugNotify`).
-#[no_mangle]
-pub extern "C" fn abanto_drivers_drain_hotplug_ring(
+fn abanto_drivers_drain_hotplug_ring_impl(
     hotplug_ring_ptr: *const SpscRing<HotPlugEvent, 64>,
     gui_ring_ptr: *const SpscRing<IpcMessage, 64>,
     os_entry_addr: u64,
@@ -673,8 +764,28 @@ pub extern "C" fn abanto_drivers_drain_hotplug_ring(
     processed
 }
 
+#[cfg(target_arch = "x86_64")]
 #[no_mangle]
-pub extern "C" fn adm_module_init(
+pub extern "sysv64" fn abanto_drivers_drain_hotplug_ring(
+    hotplug_ring_ptr: *const SpscRing<HotPlugEvent, 64>,
+    gui_ring_ptr: *const SpscRing<IpcMessage, 64>,
+    os_entry_addr: u64,
+    profile_ptr: *const SavedHardwareProfile,
+) -> u32 {
+    abanto_drivers_drain_hotplug_ring_impl(hotplug_ring_ptr, gui_ring_ptr, os_entry_addr, profile_ptr)
+}
+#[cfg(not(target_arch = "x86_64"))]
+#[no_mangle]
+pub extern "C" fn abanto_drivers_drain_hotplug_ring(
+    hotplug_ring_ptr: *const SpscRing<HotPlugEvent, 64>,
+    gui_ring_ptr: *const SpscRing<IpcMessage, 64>,
+    os_entry_addr: u64,
+    profile_ptr: *const SavedHardwareProfile,
+) -> u32 {
+    abanto_drivers_drain_hotplug_ring_impl(hotplug_ring_ptr, gui_ring_ptr, os_entry_addr, profile_ptr)
+}
+
+fn adm_module_init_impl(
     prof_ptr: *const SavedHardwareProfile,
     svc_ptr: *const KernelServiceVTable,
 ) -> i32 {
@@ -729,10 +840,25 @@ pub extern "C" fn adm_module_init(
     bound
 }
 
-/// Standalone `ET_DYN` ELF64 PIE entry point invoked via Kernel->Driver ABI.
+#[cfg(target_arch = "x86_64")]
 #[no_mangle]
-#[link_section = ".text.entry"]
-pub extern "C" fn abanto_drivers_abi_entry(req_ptr: *mut DriverAbiRequest) -> i32 {
+pub extern "sysv64" fn adm_module_init(
+    prof_ptr: *const SavedHardwareProfile,
+    svc_ptr: *const KernelServiceVTable,
+) -> i32 {
+    adm_module_init_impl(prof_ptr, svc_ptr)
+}
+#[cfg(not(target_arch = "x86_64"))]
+#[no_mangle]
+pub extern "C" fn adm_module_init(
+    prof_ptr: *const SavedHardwareProfile,
+    svc_ptr: *const KernelServiceVTable,
+) -> i32 {
+    adm_module_init_impl(prof_ptr, svc_ptr)
+}
+
+/// Standalone `ET_DYN` ELF64 PIE entry point invoked via Kernel->Driver ABI.
+fn abanto_drivers_abi_entry_impl(req_ptr: *mut DriverAbiRequest) -> i32 {
     if req_ptr.is_null() {
         return AbiStatus::NullPointer as i32;
     }
@@ -752,7 +878,7 @@ pub extern "C" fn abanto_drivers_abi_entry(req_ptr: *mut DriverAbiRequest) -> i3
             return req.result;
         }
         let svc_ptr = req.buf_ptr.cast::<KernelServiceVTable>();
-        let rc = adm_module_init(req.profile_ptr, svc_ptr);
+        let rc = adm_module_init_impl(req.profile_ptr, svc_ptr);
         if rc >= 0 {
             req.bound_count = rc as u32;
             req.result = AbiStatus::Ok as i32;
@@ -869,7 +995,7 @@ pub extern "C" fn abanto_drivers_abi_entry(req_ptr: *mut DriverAbiRequest) -> i3
             req.bound_count
         };
         let flags = ((req.buf_len >> 32) & 0xFFFF_FFFF) as u32;
-        let rc = power_ops_trigger(core::ptr::null_mut(), action, req.lba, flags);
+        let rc = power_ops_trigger_impl(core::ptr::null_mut(), action, req.lba, flags);
         req.result = rc;
         return rc;
     }
@@ -885,14 +1011,37 @@ pub extern "C" fn abanto_drivers_abi_entry(req_ptr: *mut DriverAbiRequest) -> i3
     AbiStatus::UnsupportedOp as i32
 }
 
-/// Dispatches a live hot-plug event received from Ring-0 SPSC ring to the matching driver.
+#[cfg(target_arch = "x86_64")]
 #[no_mangle]
-pub extern "C" fn abanto_driver_dispatch_hotplug(ev_ptr: *const HotPlugEvent) -> i32 {
+#[link_section = ".text.entry"]
+pub extern "sysv64" fn abanto_drivers_abi_entry(req_ptr: *mut DriverAbiRequest) -> i32 {
+    abanto_drivers_abi_entry_impl(req_ptr)
+}
+#[cfg(not(target_arch = "x86_64"))]
+#[no_mangle]
+#[link_section = ".text.entry"]
+pub extern "C" fn abanto_drivers_abi_entry(req_ptr: *mut DriverAbiRequest) -> i32 {
+    abanto_drivers_abi_entry_impl(req_ptr)
+}
+
+/// Dispatches a live hot-plug event received from Ring-0 SPSC ring to the matching driver.
+fn abanto_driver_dispatch_hotplug_impl(ev_ptr: *const HotPlugEvent) -> i32 {
     if ev_ptr.is_null() {
         return AbiStatus::NullPointer as i32;
     }
-    // SAFETY: Caller supplies a valid `HotPlugEvent` across the C ABI boundary.
+    // SAFETY: Caller supplies a valid `HotPlugEvent` across the C/SysV ABI boundary.
     let ev = unsafe { &*ev_ptr };
     let (pci_class, pci_subclass) = class_info_from_token(&ev.token);
     bind_node_generic(&ev.token, pci_class, pci_subclass, 0xFF)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+pub extern "sysv64" fn abanto_driver_dispatch_hotplug(ev_ptr: *const HotPlugEvent) -> i32 {
+    abanto_driver_dispatch_hotplug_impl(ev_ptr)
+}
+#[cfg(not(target_arch = "x86_64"))]
+#[no_mangle]
+pub extern "C" fn abanto_driver_dispatch_hotplug(ev_ptr: *const HotPlugEvent) -> i32 {
+    abanto_driver_dispatch_hotplug_impl(ev_ptr)
 }

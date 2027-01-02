@@ -2,6 +2,7 @@
 //! PS/2 i8042 input handling has been consolidated into the unified `driver/hybrid_input.adm`
 //! module so zero duplicate input polling exists in `abanto-drivers`.
 
+use abanto_abi::driver_base::MmioRegion;
 use abanto_abi::{
     CapPerm, CapabilityToken, IpcMessage, SpscRing, HID_OP_HEARTBEAT, HID_OP_HOTPLUG,
 };
@@ -57,26 +58,28 @@ fn poll_xhci_ports_and_rings(
     if token.active == 0 || token.mmio_base == 0 || token.mmio_size < 0x20 {
         return (0, 0);
     }
-    // SAFETY: xHCI Capability registers sit at BAR0 + 0x00..0x1C verified by `mmio_size >= 0x20`.
-    let cap_ver = unsafe { core::ptr::read_volatile(token.mmio_base as *const u32) };
+    let mmio = crate::KSVC
+        .map_mmio(token)
+        .unwrap_or_else(|| MmioRegion::from_token(token, 0));
+    if !mmio.is_valid() {
+        return (0, 0);
+    }
+    let cap_ver = mmio.read_u32(0x00).unwrap_or(0);
     let cap_len = (cap_ver & 0xFF) as u64;
     if cap_len < 0x20 || cap_len > 0x100 {
         return (0, 0);
     }
-    // SAFETY: HCSPARAMS1 sits at BAR0 + 0x04 inside valid `mmio_size`.
-    let hcsparams1 = unsafe { core::ptr::read_volatile((token.mmio_base + 0x04) as *const u32) };
-    // SAFETY: RTSOFF sits at BAR0 + 0x18 inside valid `mmio_size`.
-    let rtsoff = unsafe { core::ptr::read_volatile((token.mmio_base + 0x18) as *const u32) } & !0x1F;
+    let hcsparams1 = mmio.read_u32(0x04).unwrap_or(0);
+    let rtsoff = mmio.read_u32(0x18).unwrap_or(0) & !0x1F;
     let max_ports = ((hcsparams1 >> 24) & 0xFF).min(32);
 
     // Probe Runtime Interrupter 0 IMAN/ERDP readiness if mapped within `mmio_size`.
     let rt_iman_off = (rtsoff as u64).saturating_add(0x20);
     if rt_iman_off.saturating_add(0x20) <= token.mmio_size {
-        // SAFETY: Runtime Interrupter 0 `IMAN` is strictly within `token.mmio_size`.
-        let iman = unsafe { core::ptr::read_volatile((token.mmio_base + rt_iman_off) as *const u32) };
-        if (iman & 0x01) != 0 && token.has_perm(CapPerm::MMIO_WRITE) {
-            // SAFETY: Acknowledge pending xHCI Event Ring interrupt bit cleanly.
-            unsafe { core::ptr::write_volatile((token.mmio_base + rt_iman_off) as *mut u32, iman | 0x01) };
+        if let Some(iman) = mmio.read_u32(rt_iman_off) {
+            if (iman & 0x01) != 0 && token.has_perm(CapPerm::MMIO_WRITE) {
+                let _ = mmio.write_u32(rt_iman_off, iman | 0x01);
+            }
         }
     }
 
@@ -88,8 +91,7 @@ fn poll_xhci_ports_and_rings(
         if portsc_off.saturating_add(4) > token.mmio_size {
             break;
         }
-        // SAFETY: `PORTSC` offset bounds-checked against `token.mmio_size`.
-        let portsc = unsafe { core::ptr::read_volatile((token.mmio_base + portsc_off) as *const u32) };
+        let portsc = mmio.read_u32(portsc_off).unwrap_or(0xFFFF_FFFF);
         if portsc != 0xFFFF_FFFF {
             if (portsc & 0x01) != 0 {
                 conn_bitmap |= 1u32 << p;
@@ -158,8 +160,7 @@ pub fn poll_into_ring(
     pushed
 }
 
-#[no_mangle]
-pub extern "C" fn usb_hid_on_power_state_change(
+fn usb_hid_on_power_state_change_impl(
     _ctx: *mut core::ffi::c_void,
     _driver_id: u32,
     _action: u32,
@@ -170,5 +171,26 @@ pub extern "C" fn usb_hid_on_power_state_change(
     }
     core::sync::atomic::fence(Ordering::SeqCst);
     0
+}
+
+#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+pub extern "sysv64" fn usb_hid_on_power_state_change(
+    ctx: *mut core::ffi::c_void,
+    driver_id: u32,
+    action: u32,
+    target_state: u32,
+) -> i32 {
+    usb_hid_on_power_state_change_impl(ctx, driver_id, action, target_state)
+}
+#[cfg(not(target_arch = "x86_64"))]
+#[no_mangle]
+pub extern "C" fn usb_hid_on_power_state_change(
+    ctx: *mut core::ffi::c_void,
+    driver_id: u32,
+    action: u32,
+    target_state: u32,
+) -> i32 {
+    usb_hid_on_power_state_change_impl(ctx, driver_id, action, target_state)
 }
 

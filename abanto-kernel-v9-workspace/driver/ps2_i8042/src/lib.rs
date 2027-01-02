@@ -7,12 +7,14 @@
 //! key events (`HID_OP_KEY`), mouse deltas (`HID_OP_MOUSE`), and IntelliMouse wheel events
 //! (`HID_OP_SCROLL`) exclusively over `abanto-abi::SpscRing<IpcMessage, 64>`.
 
+use abanto_abi::driver_base::MmioRegion;
 use abanto_abi::{
     ak_driver_base, node_matches_class, AbiStatus, Adm8Header, CapPerm, CapabilityToken,
-    DeviceClass, DriverAbiOp, DriverAbiRequest, DriverHandle, HidInputOps, IpcMessage, IsaKind,
-    KernelServiceVTable, KlogLevel, PciClass, PowerState, SavedHardwareProfile, SpscRing,
-    SubsystemKind, ABANTO_ABI_VERSION, ADM8_MAGIC, HID_OP_KEY, HID_OP_MOUSE, HID_OP_SCROLL,
-    INVALID_DRIVER_ID, MAX_DRIVER_SLOTS, MAX_HARDWARE_NODES,
+    DeviceClass, DeviceLifecycleState, DiscoveryBusSource, DriverAbiOp, DriverAbiRequest,
+    DriverHandle, HidInputOps, IpcMessage, KernelServiceVTable, KlogLevel, LiveDeviceRegistry,
+    PciClass, PowerState, SavedHardwareProfile, SpscRing, SubsystemKind, ABANTO_ABI_VERSION,
+    ADM8_MAGIC, HID_OP_KEY, HID_OP_MOUSE, HID_OP_SCROLL, INVALID_DRIVER_ID, MAX_DRIVER_SLOTS,
+    MAX_HARDWARE_NODES,
 };
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
@@ -47,6 +49,10 @@ struct Ps2State {
     mouse_idx: usize,
     mouse_pkt: [u8; 4],
     intellimouse_4byte: bool,
+    is_mmio: bool,
+    data_addr: u64,
+    stat_addr: u64,
+    token: CapabilityToken,
     active: bool,
 }
 
@@ -61,6 +67,10 @@ impl Ps2State {
             mouse_idx: 0,
             mouse_pkt: [0; 4],
             intellimouse_4byte: false,
+            is_mmio: false,
+            data_addr: 0,
+            stat_addr: 0,
+            token: CapabilityToken::empty(),
             active: false,
         }
     }
@@ -108,20 +118,16 @@ fn active_ps2_slot_idx() -> usize {
     primary
 }
 
-#[cfg(target_arch = "x86_64")]
 #[inline]
-unsafe fn io_inb(port: u16) -> u8 {
-    let val: u8;
-    // SAFETY: Caller verified x86_64 I/O port access granted by `CapabilityToken`.
-    unsafe {
-        core::arch::asm!(
-            "in al, dx",
-            in("dx") port,
-            out("al") val,
-            options(nomem, nostack, preserves_flags),
-        );
+fn ps2_read_reg_u8(mmio: Option<&MmioRegion>, is_mmio: bool, port_or_off: u64) -> u8 {
+    if is_mmio {
+        mmio.and_then(|m| m.read_u8(port_or_off)).unwrap_or(0xFF)
+    } else if port_or_off != 0 {
+        let rc = ak_port_in8(port_or_off as u16);
+        if rc >= 0 { rc as u8 } else { 0xFF }
+    } else {
+        0xFF
     }
-    val
 }
 
 fn scancode_set1_to_ascii(sc: u8, shift: bool, caps: bool) -> u8 {
@@ -184,40 +190,64 @@ fn scancode_set1_to_ascii(sc: u8, shift: bool, caps: bool) -> u8 {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
 fn poll_ps2_hw_slot(
     slot_idx: usize,
     token: &CapabilityToken,
     ring: &SpscRing<IpcMessage, 64>,
     generation: u32,
 ) -> u32 {
-    if token.active == 0
-        || !token.has_perm(CapPerm::MMIO_READ | CapPerm::IPC_SEND)
-        || slot_idx >= MAX_DRIVER_SLOTS
-    {
+    if slot_idx >= MAX_DRIVER_SLOTS {
         return 0;
     }
-    let data_port: u16 = if token.mmio_base != 0 { token.mmio_base as u16 } else { 0x60 };
-    let stat_port: u16 = if token.mmio_base != 0 {
-        token.mmio_base.saturating_add(4) as u16
-    } else {
-        0x64
-    };
-
-    let mut pushed = 0u32;
     // SAFETY: Single PS/2 driver poll consumer mutating driver-private slot state.
     let slots = unsafe { &mut *PS2_SLOTS.0.get() };
     let st = &mut slots[slot_idx];
+    let eff_tok = if token.active != 0 { token } else { &st.token };
+    if eff_tok.active == 0 || !eff_tok.has_perm(CapPerm::MMIO_READ | CapPerm::IPC_SEND) {
+        return 0;
+    }
 
+    let is_mmio = if st.active {
+        st.is_mmio
+    } else {
+        eff_tok.mmio_base >= 0x1000
+    };
+    let mmio_opt = if is_mmio && eff_tok.mmio_base != 0 {
+        Some(
+            KSVC.map_mmio(eff_tok)
+                .unwrap_or_else(|| MmioRegion::from_token(eff_tok, 0)),
+        )
+    } else {
+        None
+    };
+    let data_addr = if is_mmio {
+        0u64
+    } else if st.data_addr != 0 {
+        st.data_addr
+    } else {
+        eff_tok.mmio_base
+    };
+    let stat_addr = if is_mmio {
+        4u64
+    } else if st.stat_addr != 0 {
+        st.stat_addr
+    } else if data_addr != 0 {
+        data_addr.saturating_add(4)
+    } else {
+        0
+    };
+    if !is_mmio && (data_addr == 0 || stat_addr == 0) {
+        return 0;
+    }
+
+    let mut pushed = 0u32;
     let mut budget = 0usize;
     while budget < 24 {
-        // SAFETY: Read i8042 status port.
-        let status = unsafe { io_inb(stat_port) };
+        let status = ps2_read_reg_u8(mmio_opt.as_ref(), is_mmio, stat_addr);
         if status == 0xFF || (status & 0x01) == 0 {
             break;
         }
-        // SAFETY: Bit 0 set -> read pending byte from i8042 data port.
-        let data = unsafe { io_inb(data_port) };
+        let data = ps2_read_reg_u8(mmio_opt.as_ref(), is_mmio, data_addr);
         budget += 1;
 
         if (status & 0x20) != 0 {
@@ -247,8 +277,8 @@ fn poll_ps2_hw_slot(
                 msg.src_pid = 2;
                 msg.dst_pid = 3;
                 msg.opcode = HID_OP_MOUSE;
-                msg.cap_slot = token.slot_id;
-                msg.token = *token;
+                msg.cap_slot = eff_tok.slot_id;
+                msg.token = *eff_tok;
                 msg.payload_crc = generation;
                 msg.payload[0] = ((raw_dx as u16) as u64)
                     | (((dy_screen as u16) as u64) << 16)
@@ -264,10 +294,10 @@ fn poll_ps2_hw_slot(
                         smsg.src_pid = 2;
                         smsg.dst_pid = 3;
                         smsg.opcode = HID_OP_SCROLL;
-                        smsg.cap_slot = token.slot_id;
+                        smsg.cap_slot = eff_tok.slot_id;
                         smsg.arg0 = 0;
                         smsg.arg1 = (wheel as i32) as u64;
-                        smsg.token = *token;
+                        smsg.token = *eff_tok;
                         if ring.push(smsg).is_ok() {
                             pushed = pushed.saturating_add(1);
                         }
@@ -336,11 +366,11 @@ fn poll_ps2_hw_slot(
                 msg.src_pid = 2;
                 msg.dst_pid = 3;
                 msg.opcode = HID_OP_KEY;
-                msg.cap_slot = token.slot_id;
+                msg.cap_slot = eff_tok.slot_id;
                 msg.arg0 = ch as u64;
                 msg.arg1 = mods;
                 msg.payload_crc = generation;
-                msg.token = *token;
+                msg.token = *eff_tok;
                 msg.payload[0] = data as u64;
                 if ring.push(msg).is_ok() {
                     pushed = pushed.saturating_add(1);
@@ -351,19 +381,18 @@ fn poll_ps2_hw_slot(
     pushed
 }
 
-#[cfg(not(target_arch = "x86_64"))]
-fn poll_ps2_hw_slot(
-    _slot_idx: usize,
-    _token: &CapabilityToken,
-    _ring: &SpscRing<IpcMessage, 64>,
-    _generation: u32,
-) -> u32 {
-    let _ = scancode_set1_to_ascii(0, false, false);
-    0
+#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+pub extern "sysv64" fn adm_device_detach(driver_id: u32) -> i32 {
+    adm_device_detach_impl(driver_id)
 }
-
+#[cfg(not(target_arch = "x86_64"))]
 #[no_mangle]
 pub extern "C" fn adm_device_detach(driver_id: u32) -> i32 {
+    adm_device_detach_impl(driver_id)
+}
+
+fn adm_device_detach_impl(driver_id: u32) -> i32 {
     let Some(handle) = DriverHandle::from_raw(driver_id) else {
         return AbiStatus::NotFound as i32;
     };
@@ -415,7 +444,16 @@ pub extern "C" fn adm_device_detach(driver_id: u32) -> i32 {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+extern "sysv64" fn ps2_hid_bind(_ctx: *mut c_void, token: *const CapabilityToken) -> i32 {
+    ps2_hid_bind_impl(token)
+}
+#[cfg(not(target_arch = "x86_64"))]
 extern "C" fn ps2_hid_bind(_ctx: *mut c_void, token: *const CapabilityToken) -> i32 {
+    ps2_hid_bind_impl(token)
+}
+
+fn ps2_hid_bind_impl(token: *const CapabilityToken) -> i32 {
     if token.is_null() {
         return AbiStatus::NullPointer as i32;
     }
@@ -428,8 +466,26 @@ extern "C" fn ps2_hid_bind(_ctx: *mut c_void, token: *const CapabilityToken) -> 
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+extern "sysv64" fn ps2_hid_poll(
+    _ctx: *mut c_void,
+    token_ptr: *const CapabilityToken,
+    ring_ptr: *const SpscRing<IpcMessage, 64>,
+    generation: u32,
+) -> i32 {
+    ps2_hid_poll_impl(token_ptr, ring_ptr, generation)
+}
+#[cfg(not(target_arch = "x86_64"))]
 extern "C" fn ps2_hid_poll(
     _ctx: *mut c_void,
+    token_ptr: *const CapabilityToken,
+    ring_ptr: *const SpscRing<IpcMessage, 64>,
+    generation: u32,
+) -> i32 {
+    ps2_hid_poll_impl(token_ptr, ring_ptr, generation)
+}
+
+fn ps2_hid_poll_impl(
     token_ptr: *const CapabilityToken,
     ring_ptr: *const SpscRing<IpcMessage, 64>,
     generation: u32,
@@ -442,8 +498,28 @@ extern "C" fn ps2_hid_poll(
     poll_ps2_hw_slot(idx, unsafe { &*token_ptr }, unsafe { &*ring_ptr }, generation) as i32
 }
 
+#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+pub extern "sysv64" fn ps2_on_power_state_change(
+    ctx: *mut c_void,
+    driver_id: u32,
+    action: u32,
+    target_state: u32,
+) -> i32 {
+    ps2_on_power_state_change_impl(ctx, driver_id, action, target_state)
+}
+#[cfg(not(target_arch = "x86_64"))]
 #[no_mangle]
 pub extern "C" fn ps2_on_power_state_change(
+    ctx: *mut c_void,
+    driver_id: u32,
+    action: u32,
+    target_state: u32,
+) -> i32 {
+    ps2_on_power_state_change_impl(ctx, driver_id, action, target_state)
+}
+
+fn ps2_on_power_state_change_impl(
     ctx: *mut c_void,
     driver_id: u32,
     _action: u32,
@@ -524,8 +600,126 @@ fn allocate_driver_handle_for_slot() -> Option<DriverHandle> {
     None
 }
 
+fn bind_ps2_slot_hw(
+    slot_idx: usize,
+    tok: &CapabilityToken,
+    is_mmio: bool,
+    data_addr: u64,
+    stat_addr: u64,
+) {
+    if slot_idx >= MAX_DRIVER_SLOTS {
+        return;
+    }
+    // SAFETY: Sequential slot initialization path updating slot `slot_idx`.
+    let slots = unsafe { &mut *PS2_SLOTS.0.get() };
+    slots[slot_idx].is_mmio = is_mmio;
+    slots[slot_idx].data_addr = data_addr;
+    slots[slot_idx].stat_addr = stat_addr;
+    slots[slot_idx].token = *tok;
+    slots[slot_idx].active = true;
+}
+
+fn bind_from_live_registry_ps2(reg: &LiveDeviceRegistry) -> u32 {
+    if !reg.is_valid_header() {
+        return 0;
+    }
+    let slots = reg.slots_slice();
+    let mut bound = 0u32;
+    let mut i = 0usize;
+    while i < slots.len() {
+        let s = &slots[i];
+        if s.lifecycle != DeviceLifecycleState::Empty
+            && s.lifecycle != DeviceLifecycleState::Quarantined
+            && s.capability_token != 0
+            && (s.bus_source == DiscoveryBusSource::DirectPort
+                || (s.class_code == PciClass::INPUT && (s.subclass == 0x00 || s.subclass == 0x02)))
+        {
+            let is_mmio = s.bar_count > 0 && s.bars[0].is_io == 0 && s.bars[0].phys_addr != 0;
+            let data_addr = if s.bar_count > 0 { s.bars[0].phys_addr } else { 0 };
+            let stat_addr = if s.bar_count >= 2 && s.bars[1].phys_addr != 0 {
+                s.bars[1].phys_addr
+            } else if data_addr != 0 {
+                data_addr.saturating_add(4)
+            } else {
+                0
+            };
+            let tok = CapabilityToken {
+                slot_id: i as u32,
+                generation: s.slot_generation.max(1),
+                perms: CapPerm::MMIO_READ | CapPerm::MMIO_WRITE | CapPerm::IRQ_WAIT | CapPerm::IPC_SEND,
+                node_index: i as u16,
+                class: DeviceClass::UsbHid as u8,
+                active: 1,
+                mmio_base: data_addr,
+                mmio_size: if s.bar_count > 0 { s.bars[0].size.max(8) } else { 8 },
+                irq_vector: s.irq_lines[0],
+                nonce: s.nonce,
+            };
+            let slot_idx = (bound as usize).min(MAX_DRIVER_SLOTS - 1);
+            bind_ps2_slot_hw(slot_idx, &tok, is_mmio, data_addr, stat_addr);
+            bound = bound.saturating_add(1);
+        }
+        i += 1;
+    }
+    bound
+}
+
+fn bind_from_profile_ps2(prof: &SavedHardwareProfile) -> u32 {
+    let ncnt = (prof.node_count as usize).min(MAX_HARDWARE_NODES);
+    let mut bound = 0u32;
+    let mut i = 0usize;
+    while i < ncnt {
+        let node = &prof.nodes[i];
+        if (node_matches_class(node, PciClass::INPUT, PciClass::INPUT_KBD_SUB, PciClass::WILDCARD)
+            || node_matches_class(
+                node,
+                PciClass::INPUT,
+                PciClass::INPUT_MOUSE_SUB,
+                PciClass::WILDCARD,
+            )
+            || node.logical_class == DeviceClass::UsbHid)
+            && node.cap.has_perm(CapPerm::MMIO_READ | CapPerm::IPC_SEND)
+        {
+            let is_mmio = node.bar_count > 0 && node.bars[0]._pad == 0 && node.bars[0].phys_addr != 0;
+            let data_addr = if node.bar_count > 0 && node.bars[0].phys_addr != 0 {
+                node.bars[0].phys_addr
+            } else {
+                node.cap.mmio_base
+            };
+            let stat_addr = if node.bar_count >= 2 && node.bars[1].phys_addr != 0 {
+                node.bars[1].phys_addr
+            } else if data_addr != 0 {
+                data_addr.saturating_add(4)
+            } else {
+                0
+            };
+            let slot_idx = (bound as usize).min(MAX_DRIVER_SLOTS - 1);
+            bind_ps2_slot_hw(slot_idx, &node.cap, is_mmio, data_addr, stat_addr);
+            bound = bound.saturating_add(1);
+        }
+        i += 1;
+    }
+    bound
+}
+
+#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+pub extern "sysv64" fn adm_module_init(
+    prof_ptr: *const SavedHardwareProfile,
+    svc_ptr: *const KernelServiceVTable,
+) -> i32 {
+    adm_module_init_impl(prof_ptr, svc_ptr)
+}
+#[cfg(not(target_arch = "x86_64"))]
 #[no_mangle]
 pub extern "C" fn adm_module_init(
+    prof_ptr: *const SavedHardwareProfile,
+    svc_ptr: *const KernelServiceVTable,
+) -> i32 {
+    adm_module_init_impl(prof_ptr, svc_ptr)
+}
+
+fn adm_module_init_impl(
     prof_ptr: *const SavedHardwareProfile,
     svc_ptr: *const KernelServiceVTable,
 ) -> i32 {
@@ -545,33 +739,7 @@ pub extern "C" fn adm_module_init(
         return prof_rc;
     }
 
-    let ncnt = (prof.node_count as usize).min(MAX_HARDWARE_NODES);
-    let mut bound = 0i32;
-    let mut i = 0usize;
-    while i < ncnt {
-        let node = &prof.nodes[i];
-        if (node_matches_class(node, PciClass::INPUT, PciClass::INPUT_KBD_SUB, PciClass::WILDCARD)
-            || node_matches_class(
-                node,
-                PciClass::INPUT,
-                PciClass::INPUT_MOUSE_SUB,
-                PciClass::WILDCARD,
-            )
-            || node.logical_class == DeviceClass::UsbHid)
-            && node.cap.has_perm(CapPerm::MMIO_READ | CapPerm::IPC_SEND)
-        {
-            let slot_idx = (bound as usize).min(MAX_DRIVER_SLOTS - 1);
-            // SAFETY: Single initialization path setting slot active flag.
-            unsafe { (*PS2_SLOTS.0.get())[slot_idx].active = true };
-            bound = bound.saturating_add(1);
-        }
-        i += 1;
-    }
-    if bound == 0 && prof.isa == IsaKind::X86_64 {
-        // SAFETY: Single initialization path marking legacy x86_64 slot active.
-        unsafe { (*PS2_SLOTS.0.get())[0].active = true };
-        bound = 1;
-    }
+    let bound = bind_from_profile_ps2(prof) as i32;
     if bound > 0 && !PS2_REGISTERED.swap(true, Ordering::AcqRel) {
         // SAFETY: Setting `on_power_state_change` hook prior to subsystem registration.
         unsafe { (*PS2_HID_OPS.0.get()).set_power_hook(ps2_on_power_state_change) };
@@ -585,13 +753,24 @@ pub extern "C" fn adm_module_init(
     bound
 }
 
+#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+#[link_section = ".text.entry"]
+pub extern "sysv64" fn abanto_drv_ps2_i8042_entry(req_ptr: *mut DriverAbiRequest) -> i32 {
+    ps2_entry_impl(req_ptr)
+}
+#[cfg(not(target_arch = "x86_64"))]
 #[no_mangle]
 #[link_section = ".text.entry"]
 pub extern "C" fn abanto_drv_ps2_i8042_entry(req_ptr: *mut DriverAbiRequest) -> i32 {
+    ps2_entry_impl(req_ptr)
+}
+
+fn ps2_entry_impl(req_ptr: *mut DriverAbiRequest) -> i32 {
     if req_ptr.is_null() {
         return AbiStatus::NullPointer as i32;
     }
-    // SAFETY: Caller provides a valid `DriverAbiRequest` struct across C ABI.
+    // SAFETY: Caller provides a valid `DriverAbiRequest` struct across C/SysV ABI.
     let req = unsafe { &mut *req_ptr };
     let abi_rc = req.validate_abi();
     if abi_rc != AbiStatus::Ok as i32 {
@@ -607,9 +786,24 @@ pub extern "C" fn abanto_drv_ps2_i8042_entry(req_ptr: *mut DriverAbiRequest) -> 
             return req.result;
         }
         let svc_ptr = req.buf_ptr.cast::<KernelServiceVTable>();
-        let rc = adm_module_init(req.profile_ptr, svc_ptr);
-        if rc >= 0 {
-            req.bound_count = rc as u32;
+        let _ = KSVC.bind_vtable(svc_ptr);
+        let mut bound = 0i32;
+        if !req.live_registry_ptr.is_null() {
+            bound = bind_from_live_registry_ps2(unsafe { &*req.live_registry_ptr }) as i32;
+        }
+        let rc = if !req.profile_ptr.is_null() {
+            adm_module_init_impl(req.profile_ptr, svc_ptr)
+        } else {
+            bound
+        };
+        let final_bound = if rc > bound { rc } else { bound };
+        if final_bound >= 0 {
+            if final_bound > 0 && !PS2_REGISTERED.swap(true, Ordering::AcqRel) {
+                unsafe { (*PS2_HID_OPS.0.get()).set_power_hook(ps2_on_power_state_change) };
+                let ops_ref: &'static HidInputOps = unsafe { &*PS2_HID_OPS.0.get() };
+                let _ = KSVC.register_subsystem(SubsystemKind::HidInput, ops_ref);
+            }
+            req.bound_count = final_bound as u32;
             req.result = AbiStatus::Ok as i32;
             return AbiStatus::Ok as i32;
         }
@@ -618,39 +812,23 @@ pub extern "C" fn abanto_drv_ps2_i8042_entry(req_ptr: *mut DriverAbiRequest) -> 
     }
 
     if req.op == DriverAbiOp::BindAll as u32 {
-        if req.profile_ptr.is_null() {
+        let mut bound = 0u32;
+        if !req.live_registry_ptr.is_null() {
+            bound = bind_from_live_registry_ps2(unsafe { &*req.live_registry_ptr });
+        }
+        if bound == 0 && !req.profile_ptr.is_null() {
+            // SAFETY: Caller supplies a valid sealed `SavedHardwareProfile`.
+            let prof = unsafe { &*req.profile_ptr };
+            let prof_rc = prof.verify_abi(core::mem::size_of::<SavedHardwareProfile>());
+            if prof_rc != AbiStatus::Ok as i32 {
+                req.result = prof_rc;
+                return prof_rc;
+            }
+            bound = bind_from_profile_ps2(prof);
+        }
+        if req.live_registry_ptr.is_null() && req.profile_ptr.is_null() {
             req.result = AbiStatus::MissingProfileOrCap as i32;
             return req.result;
-        }
-        // SAFETY: Caller supplies a valid sealed `SavedHardwareProfile`.
-        let prof = unsafe { &*req.profile_ptr };
-        let prof_rc = prof.verify_abi(core::mem::size_of::<SavedHardwareProfile>());
-        if prof_rc != AbiStatus::Ok as i32 {
-            req.result = prof_rc;
-            return prof_rc;
-        }
-        let ncnt = (prof.node_count as usize).min(MAX_HARDWARE_NODES);
-        let mut bound = 0u32;
-        let mut i = 0usize;
-        while i < ncnt {
-            let node = &prof.nodes[i];
-            if (node_matches_class(node, 0x09, 0x00, 0xFF)
-                || node_matches_class(node, 0x09, 0x02, 0xFF)
-                || node.logical_class == DeviceClass::UsbHid)
-                && node.cap.has_perm(CapPerm::MMIO_READ | CapPerm::IPC_SEND)
-            {
-                let slot_idx = (bound as usize).min(MAX_DRIVER_SLOTS - 1);
-                // SAFETY: Single bind path setting slot active flag.
-                unsafe { (*PS2_SLOTS.0.get())[slot_idx].active = true };
-                bound = bound.saturating_add(1);
-            }
-            i += 1;
-        }
-        // On x86_64 systems where firmware DSDT omits an explicit i8042 node, report legacy ISA controller binding.
-        if bound == 0 && prof.isa == IsaKind::X86_64 {
-            // SAFETY: Single bind path marking slot 0 active.
-            unsafe { (*PS2_SLOTS.0.get())[0].active = true };
-            bound = 1;
         }
         req.bound_count = bound;
         req.result = AbiStatus::Ok as i32;
@@ -659,7 +837,7 @@ pub extern "C" fn abanto_drv_ps2_i8042_entry(req_ptr: *mut DriverAbiRequest) -> 
 
     if req.op == DriverAbiOp::HotPlug as u32 {
         if req.hotplug.attached == 0 {
-            let rc = adm_device_detach(req.bound_count);
+            let rc = adm_device_detach_impl(req.bound_count);
             req.result = rc;
             return rc;
         }
@@ -694,10 +872,13 @@ pub extern "C" fn abanto_drv_ps2_i8042_entry(req_ptr: *mut DriverAbiRequest) -> 
             req.result = AbiStatus::MissingProfileOrCap as i32;
             return req.result;
         }
+        let is_mmio = req.hotplug.token.mmio_base >= 0x1000;
+        let data_addr = req.hotplug.token.mmio_base;
+        let stat_addr = if data_addr != 0 { data_addr.saturating_add(4) } else { 0 };
         // SAFETY: Sequential hot-plug handler initializing this slot.
         let slots = unsafe { &mut *PS2_SLOTS.0.get() };
         slots[slot_idx] = Ps2State::empty();
-        slots[slot_idx].active = true;
+        bind_ps2_slot_hw(slot_idx, &req.hotplug.token, is_mmio, data_addr, stat_addr);
         SLOT_DRIVER_IDS[slot_idx].store(handle.raw(), Ordering::Release);
         if handle.generation() > SLOT_NEXT_GEN[slot_idx].load(Ordering::Acquire) {
             SLOT_NEXT_GEN[slot_idx].store(handle.generation(), Ordering::Release);
@@ -714,13 +895,13 @@ pub extern "C" fn abanto_drv_ps2_i8042_entry(req_ptr: *mut DriverAbiRequest) -> 
     }
 
     if req.op == DriverAbiOp::Detach as u32 {
-        let rc = adm_device_detach(req.bound_count);
+        let rc = adm_device_detach_impl(req.bound_count);
         req.result = rc;
         return rc;
     }
 
     if req.op == DriverAbiOp::OnPowerStateChange as u32 {
-        let rc = ps2_on_power_state_change(
+        let rc = ps2_on_power_state_change_impl(
             PS2_SLOTS.0.get().cast::<c_void>(),
             req.bound_count,
             (req.lba & 0xFFFF_FFFF) as u32,

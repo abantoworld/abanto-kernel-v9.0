@@ -12,35 +12,55 @@ pub mod net;
 pub mod proc_mgr;
 
 use abanto_abi::{
-    AbiStatus, BlockWriteFn, CapabilityToken, DevIoctlRequest, DeviceEvent, OsAbiOp, OsAbiRequest,
-    OsAppEndpointDesc, OsHotPlugBridge, SavedHardwareProfile, VfsDirSnapshot, DEV_IOCTL_POWER,
+    AbiStatus, ApmControlRequest, ApmOp, BlockWriteFn, CapabilityToken, DevIoctlRequest,
+    DeviceEvent, OsAbiOp, OsAbiRequest, OsAppEndpointDesc, OsHotPlugBridge, SavedHardwareProfile,
+    VfsDirSnapshot, DEV_IOCTL_POWER,
 };
 use core::panic::PanicInfo;
 
-#[no_mangle]
-pub extern "C" fn abanto_os_bind_hotplug_bridge(bridge_ptr: *const OsHotPlugBridge) -> i32 {
+fn abanto_os_bind_hotplug_bridge_impl(bridge_ptr: *const OsHotPlugBridge) -> i32 {
     if bridge_ptr.is_null() {
         return AbiStatus::NullPointer as i32;
     }
-    // SAFETY: Caller supplies a valid `OsHotPlugBridge` across C ABI.
+    // SAFETY: Caller supplies a valid `OsHotPlugBridge` across C/SysV ABI.
     proc_mgr::bind_hotplug_bridge(unsafe { &*bridge_ptr })
 }
 
+#[cfg(target_arch = "x86_64")]
 #[no_mangle]
-pub extern "C" fn abanto_os_register_app_endpoint(desc_ptr: *const OsAppEndpointDesc) -> i32 {
+pub extern "sysv64" fn abanto_os_bind_hotplug_bridge(bridge_ptr: *const OsHotPlugBridge) -> i32 {
+    abanto_os_bind_hotplug_bridge_impl(bridge_ptr)
+}
+#[cfg(not(target_arch = "x86_64"))]
+#[no_mangle]
+pub extern "C" fn abanto_os_bind_hotplug_bridge(bridge_ptr: *const OsHotPlugBridge) -> i32 {
+    abanto_os_bind_hotplug_bridge_impl(bridge_ptr)
+}
+
+fn abanto_os_register_app_endpoint_impl(desc_ptr: *const OsAppEndpointDesc) -> i32 {
     if desc_ptr.is_null() {
         return AbiStatus::NullPointer as i32;
     }
-    // SAFETY: Caller supplies a valid `OsAppEndpointDesc` across C ABI.
+    // SAFETY: Caller supplies a valid `OsAppEndpointDesc` across C/SysV ABI.
     proc_mgr::register_app_endpoint(unsafe { &*desc_ptr })
 }
 
+#[cfg(target_arch = "x86_64")]
 #[no_mangle]
-pub extern "C" fn abanto_os_hotplug_poll_once(bridge_ptr: *mut OsHotPlugBridge) -> i32 {
+pub extern "sysv64" fn abanto_os_register_app_endpoint(desc_ptr: *const OsAppEndpointDesc) -> i32 {
+    abanto_os_register_app_endpoint_impl(desc_ptr)
+}
+#[cfg(not(target_arch = "x86_64"))]
+#[no_mangle]
+pub extern "C" fn abanto_os_register_app_endpoint(desc_ptr: *const OsAppEndpointDesc) -> i32 {
+    abanto_os_register_app_endpoint_impl(desc_ptr)
+}
+
+fn abanto_os_hotplug_poll_once_impl(bridge_ptr: *mut OsHotPlugBridge) -> i32 {
     if bridge_ptr.is_null() {
         return proc_mgr::drain_bound_bridge_once() as i32;
     }
-    // SAFETY: Caller supplies a valid mutable `OsHotPlugBridge` across C ABI.
+    // SAFETY: Caller supplies a valid mutable `OsHotPlugBridge` across C/SysV ABI.
     let bridge = unsafe { &mut *bridge_ptr };
     let rc = bridge.validate_abi();
     if rc != AbiStatus::Ok as i32 {
@@ -51,24 +71,44 @@ pub extern "C" fn abanto_os_hotplug_poll_once(bridge_ptr: *mut OsHotPlugBridge) 
     proc_mgr::drain_hotplug_and_persist_rings(bridge) as i32
 }
 
+#[cfg(target_arch = "x86_64")]
 #[no_mangle]
-pub extern "C" fn abanto_os_sys_dev_ioctl(req_ptr: *mut DevIoctlRequest) -> i32 {
+pub extern "sysv64" fn abanto_os_hotplug_poll_once(bridge_ptr: *mut OsHotPlugBridge) -> i32 {
+    abanto_os_hotplug_poll_once_impl(bridge_ptr)
+}
+#[cfg(not(target_arch = "x86_64"))]
+#[no_mangle]
+pub extern "C" fn abanto_os_hotplug_poll_once(bridge_ptr: *mut OsHotPlugBridge) -> i32 {
+    abanto_os_hotplug_poll_once_impl(bridge_ptr)
+}
+
+fn abanto_os_sys_dev_ioctl_impl(req_ptr: *mut DevIoctlRequest) -> i32 {
     if req_ptr.is_null() {
         return AbiStatus::NullPointer as i32;
     }
-    // SAFETY: Caller passes a valid mutable `DevIoctlRequest` across C ABI.
+    // SAFETY: Caller passes a valid mutable `DevIoctlRequest` across C/SysV ABI.
     proc_mgr::sys_dev_ioctl(unsafe { &mut *req_ptr })
 }
 
+#[cfg(target_arch = "x86_64")]
 #[no_mangle]
-pub extern "C" fn abanto_os_hotplug_service_loop(
+pub extern "sysv64" fn abanto_os_sys_dev_ioctl(req_ptr: *mut DevIoctlRequest) -> i32 {
+    abanto_os_sys_dev_ioctl_impl(req_ptr)
+}
+#[cfg(not(target_arch = "x86_64"))]
+#[no_mangle]
+pub extern "C" fn abanto_os_sys_dev_ioctl(req_ptr: *mut DevIoctlRequest) -> i32 {
+    abanto_os_sys_dev_ioctl_impl(req_ptr)
+}
+
+fn abanto_os_hotplug_service_loop_impl(
     bridge_ptr: *mut OsHotPlugBridge,
     max_iters: u32,
 ) -> i32 {
     if bridge_ptr.is_null() {
         return AbiStatus::NullPointer as i32;
     }
-    // SAFETY: Caller supplies a valid mutable `OsHotPlugBridge` across C ABI.
+    // SAFETY: Caller supplies a valid mutable `OsHotPlugBridge` across C/SysV ABI.
     let bridge = unsafe { &mut *bridge_ptr };
     let rc = bridge.validate_abi();
     if rc != AbiStatus::Ok as i32 {
@@ -79,9 +119,24 @@ pub extern "C" fn abanto_os_hotplug_service_loop(
     proc_mgr::drain_hotplug_and_persist_rings(bridge) as i32
 }
 
+#[cfg(target_arch = "x86_64")]
 #[no_mangle]
-#[link_section = ".text.entry"]
-pub extern "C" fn abanto_os_abi_entry(req_ptr: *mut OsAbiRequest) -> i32 {
+pub extern "sysv64" fn abanto_os_hotplug_service_loop(
+    bridge_ptr: *mut OsHotPlugBridge,
+    max_iters: u32,
+) -> i32 {
+    abanto_os_hotplug_service_loop_impl(bridge_ptr, max_iters)
+}
+#[cfg(not(target_arch = "x86_64"))]
+#[no_mangle]
+pub extern "C" fn abanto_os_hotplug_service_loop(
+    bridge_ptr: *mut OsHotPlugBridge,
+    max_iters: u32,
+) -> i32 {
+    abanto_os_hotplug_service_loop_impl(bridge_ptr, max_iters)
+}
+
+fn abanto_os_abi_entry_impl(req_ptr: *mut OsAbiRequest) -> i32 {
     if req_ptr.is_null() {
         return AbiStatus::NullPointer as i32;
     }
@@ -174,7 +229,7 @@ pub extern "C" fn abanto_os_abi_entry(req_ptr: *mut OsAbiRequest) -> i32 {
     }
     if req.op == OsAbiOp::HotPlugNotify as u32 {
         if req.active_procs == u32::MAX && req.block_write_addr != 0 {
-            let rc = abanto_os_register_app_endpoint(req.block_write_addr as usize as *const OsAppEndpointDesc);
+            let rc = abanto_os_register_app_endpoint_impl(req.block_write_addr as usize as *const OsAppEndpointDesc);
             req.result = rc;
             return rc;
         }
@@ -210,9 +265,9 @@ pub extern "C" fn abanto_os_abi_entry(req_ptr: *mut OsAbiRequest) -> i32 {
             let bridge = unsafe { &mut *bridge_ptr };
             let iters = bridge.max_iterations.max(req.afs24_generation).max(1);
             let rc = if iters > 1 {
-                abanto_os_hotplug_service_loop(bridge_ptr, iters)
+                abanto_os_hotplug_service_loop_impl(bridge_ptr, iters)
             } else {
-                abanto_os_hotplug_poll_once(bridge_ptr)
+                abanto_os_hotplug_poll_once_impl(bridge_ptr)
             };
             if rc < 0 {
                 req.result = rc;
@@ -220,7 +275,7 @@ pub extern "C" fn abanto_os_abi_entry(req_ptr: *mut OsAbiRequest) -> i32 {
             }
             req.afs24_generation = rc as u32;
         } else {
-            let rc = abanto_os_hotplug_poll_once(core::ptr::null_mut());
+            let rc = abanto_os_hotplug_poll_once_impl(core::ptr::null_mut());
             req.afs24_generation = rc.max(0) as u32;
         }
         req.active_procs = proc_mgr::active_driver_count();
@@ -233,7 +288,7 @@ pub extern "C" fn abanto_os_abi_entry(req_ptr: *mut OsAbiRequest) -> i32 {
             return req.result;
         }
         let ioctl_ptr = req.block_write_addr as usize as *mut DevIoctlRequest;
-        let rc = abanto_os_sys_dev_ioctl(ioctl_ptr);
+        let rc = abanto_os_sys_dev_ioctl_impl(ioctl_ptr);
         // SAFETY: Validated non-null `DevIoctlRequest` pointer supplied in `block_write_addr`.
         let ioctl = unsafe { &*ioctl_ptr };
         req.afs24_generation = ioctl.target_state;
@@ -252,18 +307,96 @@ pub extern "C" fn abanto_os_abi_entry(req_ptr: *mut OsAbiRequest) -> i32 {
         req.result = rc;
         return rc;
     }
+    if req.op == OsAbiOp::ApmControl as u32 {
+        if req.block_write_addr == 0 {
+            req.result = AbiStatus::NullPointer as i32;
+            return req.result;
+        }
+        // SAFETY: Caller supplies a valid mutable `ApmControlRequest` pointer in `block_write_addr`.
+        let apm = unsafe { &mut *(req.block_write_addr as usize as *mut ApmControlRequest) };
+        let bw: Option<BlockWriteFn> = if req._reserved != 0 {
+            // SAFETY: Optional OS->Driver block write-back trampoline passed in `_reserved`.
+            Some(unsafe { core::mem::transmute::<usize, BlockWriteFn>(req._reserved as usize) })
+        } else {
+            None
+        };
+        let nlen = (apm.name_len as usize).min(24);
+        let name = &apm.name[..nlen];
+        let ok = if apm.op == ApmOp::Install as u32 {
+            afs24::apm_install(
+                name,
+                apm.flags,
+                apm.size_bytes,
+                apm.required_caps,
+                apm.crc32,
+                apm.class_code,
+                &req.storage_cap,
+                bw,
+            )
+        } else if apm.op == ApmOp::Remove as u32 {
+            afs24::apm_remove(name, &req.storage_cap, bw)
+        } else if apm.op == ApmOp::List as u32 {
+            apm.result_count = afs24::apm_list(&mut apm.packages);
+            true
+        } else if apm.op == ApmOp::Info as u32 {
+            if let Some(info) = afs24::apm_info(name) {
+                apm.packages[0] = info;
+                apm.result_count = 1;
+                true
+            } else {
+                apm.result_count = 0;
+                false
+            }
+        } else if apm.op == ApmOp::ShortcutSet as u32 {
+            afs24::shortcut_set(name, apm.class_code, 0, 0, apm.flags, &req.storage_cap, bw)
+        } else if apm.op == ApmOp::ShortcutRemove as u32 {
+            afs24::shortcut_remove(name, &req.storage_cap, bw)
+        } else if apm.op == ApmOp::ShortcutList as u32 {
+            apm.result_count = afs24::shortcut_list(&mut apm.shortcuts);
+            true
+        } else {
+            req.result = AbiStatus::UnsupportedOp as i32;
+            return req.result;
+        };
+        req.afs24_generation = afs24::current_generation();
+        req.active_procs = apm.result_count as u32;
+        req.result = if ok { AbiStatus::Ok as i32 } else { -7 };
+        return req.result;
+    }
     req.result = AbiStatus::UnsupportedOp as i32;
     AbiStatus::UnsupportedOp as i32
 }
 
+#[cfg(target_arch = "x86_64")]
 #[no_mangle]
-pub extern "C" fn abanto_os_service_init() {
+#[link_section = ".text.entry"]
+pub extern "sysv64" fn abanto_os_abi_entry(req_ptr: *mut OsAbiRequest) -> i32 {
+    abanto_os_abi_entry_impl(req_ptr)
+}
+#[cfg(not(target_arch = "x86_64"))]
+#[no_mangle]
+#[link_section = ".text.entry"]
+pub extern "C" fn abanto_os_abi_entry(req_ptr: *mut OsAbiRequest) -> i32 {
+    abanto_os_abi_entry_impl(req_ptr)
+}
+
+fn abanto_os_service_init_impl() {
     proc_mgr::init_with_cores(1);
     net::init();
 }
 
+#[cfg(target_arch = "x86_64")]
 #[no_mangle]
-pub extern "C" fn abanto_os_persist_profile(profile: *const SavedHardwareProfile) -> i32 {
+pub extern "sysv64" fn abanto_os_service_init() {
+    abanto_os_service_init_impl();
+}
+#[cfg(not(target_arch = "x86_64"))]
+#[no_mangle]
+pub extern "C" fn abanto_os_service_init() {
+    abanto_os_service_init_impl();
+}
+
+fn abanto_os_persist_profile_impl(profile: *const SavedHardwareProfile) -> i32 {
     if profile.is_null() {
         return AbiStatus::NullPointer as i32;
     }
@@ -277,6 +410,17 @@ pub extern "C" fn abanto_os_persist_profile(profile: *const SavedHardwareProfile
     } else {
         AbiStatus::AbiVersionMismatch as i32
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+pub extern "sysv64" fn abanto_os_persist_profile(profile: *const SavedHardwareProfile) -> i32 {
+    abanto_os_persist_profile_impl(profile)
+}
+#[cfg(not(target_arch = "x86_64"))]
+#[no_mangle]
+pub extern "C" fn abanto_os_persist_profile(profile: *const SavedHardwareProfile) -> i32 {
+    abanto_os_persist_profile_impl(profile)
 }
 
 #[cfg(not(test))]

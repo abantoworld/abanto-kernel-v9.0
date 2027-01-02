@@ -10,10 +10,10 @@
 use abanto_abi::driver_base::MmioRegion;
 use abanto_abi::{
     ak_driver_base, node_matches_class, AbiStatus, Adm8Header, CapPerm, CapabilityToken,
-    DeviceClass, DriverAbiOp, DriverAbiRequest, DriverHandle, HidInputOps, IpcMessage,
-    KernelServiceVTable, KlogLevel, PciClass, PowerState, SavedHardwareProfile, SpscRing,
-    SubsystemKind, ABANTO_ABI_VERSION, ADM8_MAGIC, HID_OP_MOUSE, HID_OP_SCROLL, HID_OP_TOUCHPAD,
-    INVALID_DRIVER_ID, MAX_DRIVER_SLOTS, MAX_HARDWARE_NODES,
+    DeviceClass, DeviceLifecycleState, DriverAbiOp, DriverAbiRequest, DriverHandle, HidInputOps,
+    IpcMessage, KernelServiceVTable, KlogLevel, LiveDeviceRegistry, PciClass, PowerState,
+    SavedHardwareProfile, SpscRing, SubsystemKind, ABANTO_ABI_VERSION, ADM8_MAGIC, HID_OP_MOUSE,
+    HID_OP_SCROLL, HID_OP_TOUCHPAD, INVALID_DRIVER_ID, MAX_DRIVER_SLOTS, MAX_HARDWARE_NODES,
 };
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
@@ -250,8 +250,7 @@ pub fn decode_touchpad_report(
     decode_touchpad_report_slot(active_tp_slot_idx(), token, ring, pkt, generation)
 }
 
-#[no_mangle]
-pub extern "C" fn adm_device_detach(driver_id: u32) -> i32 {
+fn adm_device_detach_impl(driver_id: u32) -> i32 {
     let Some(handle) = DriverHandle::from_raw(driver_id) else {
         return AbiStatus::NotFound as i32;
     };
@@ -303,7 +302,18 @@ pub extern "C" fn adm_device_detach(driver_id: u32) -> i32 {
     }
 }
 
-extern "C" fn i2c_hid_bind(_ctx: *mut c_void, token: *const CapabilityToken) -> i32 {
+#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+pub extern "sysv64" fn adm_device_detach(driver_id: u32) -> i32 {
+    adm_device_detach_impl(driver_id)
+}
+#[cfg(not(target_arch = "x86_64"))]
+#[no_mangle]
+pub extern "C" fn adm_device_detach(driver_id: u32) -> i32 {
+    adm_device_detach_impl(driver_id)
+}
+
+fn i2c_hid_bind_impl(_ctx: *mut c_void, token: *const CapabilityToken) -> i32 {
     if token.is_null() {
         return AbiStatus::NullPointer as i32;
     }
@@ -311,7 +321,16 @@ extern "C" fn i2c_hid_bind(_ctx: *mut c_void, token: *const CapabilityToken) -> 
     bind(unsafe { &*token })
 }
 
-extern "C" fn i2c_hid_poll(
+#[cfg(target_arch = "x86_64")]
+extern "sysv64" fn i2c_hid_bind(ctx: *mut c_void, token: *const CapabilityToken) -> i32 {
+    i2c_hid_bind_impl(ctx, token)
+}
+#[cfg(not(target_arch = "x86_64"))]
+extern "C" fn i2c_hid_bind(ctx: *mut c_void, token: *const CapabilityToken) -> i32 {
+    i2c_hid_bind_impl(ctx, token)
+}
+
+fn i2c_hid_poll_impl(
     _ctx: *mut c_void,
     token_ptr: *const CapabilityToken,
     ring_ptr: *const SpscRing<IpcMessage, 64>,
@@ -325,8 +344,26 @@ extern "C" fn i2c_hid_poll(
     poll_i2c_mmio_slot(idx, unsafe { &*token_ptr }, unsafe { &*ring_ptr }, generation) as i32
 }
 
-#[no_mangle]
-pub extern "C" fn i2c_on_power_state_change(
+#[cfg(target_arch = "x86_64")]
+extern "sysv64" fn i2c_hid_poll(
+    ctx: *mut c_void,
+    token_ptr: *const CapabilityToken,
+    ring_ptr: *const SpscRing<IpcMessage, 64>,
+    generation: u32,
+) -> i32 {
+    i2c_hid_poll_impl(ctx, token_ptr, ring_ptr, generation)
+}
+#[cfg(not(target_arch = "x86_64"))]
+extern "C" fn i2c_hid_poll(
+    ctx: *mut c_void,
+    token_ptr: *const CapabilityToken,
+    ring_ptr: *const SpscRing<IpcMessage, 64>,
+    generation: u32,
+) -> i32 {
+    i2c_hid_poll_impl(ctx, token_ptr, ring_ptr, generation)
+}
+
+fn i2c_on_power_state_change_impl(
     ctx: *mut c_void,
     driver_id: u32,
     _action: u32,
@@ -379,6 +416,27 @@ pub extern "C" fn i2c_on_power_state_change(
     AbiStatus::Ok as i32
 }
 
+#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+pub extern "sysv64" fn i2c_on_power_state_change(
+    ctx: *mut c_void,
+    driver_id: u32,
+    action: u32,
+    target_state: u32,
+) -> i32 {
+    i2c_on_power_state_change_impl(ctx, driver_id, action, target_state)
+}
+#[cfg(not(target_arch = "x86_64"))]
+#[no_mangle]
+pub extern "C" fn i2c_on_power_state_change(
+    ctx: *mut c_void,
+    driver_id: u32,
+    action: u32,
+    target_state: u32,
+) -> i32 {
+    i2c_on_power_state_change_impl(ctx, driver_id, action, target_state)
+}
+
 struct SyncI2cHidOps(UnsafeCell<HidInputOps>);
 // SAFETY: Initialized prior to `register_subsystem` and read-only afterwards.
 unsafe impl Sync for SyncI2cHidOps {}
@@ -410,7 +468,7 @@ fn poll_i2c_mmio_slot(
     }
     let mmio = KSVC
         .map_mmio(token)
-        .unwrap_or_else(|| MmioRegion::from_token(token, token.mmio_base));
+        .unwrap_or_else(|| MmioRegion::from_token(token, 0));
     let Some(status) = mmio.read_u32(DW_IC_STATUS) else {
         return 0;
     };
@@ -465,8 +523,51 @@ fn allocate_driver_handle_for_slot() -> Option<DriverHandle> {
     None
 }
 
-#[no_mangle]
-pub extern "C" fn adm_module_init(
+fn is_i2c_or_touch_slot(class_code: u8, subclass: u8) -> bool {
+    (class_code == PciClass::SERIAL_BUS
+        && (subclass == PciClass::SERIAL_I2C_SUB || subclass == PciClass::SERIAL_SMBUS_SUB))
+        || (class_code == PciClass::INPUT
+            && (subclass == 0x04 || subclass == PciClass::INPUT_DIGITIZER_SUB))
+}
+
+fn bind_from_live_registry(reg: &LiveDeviceRegistry, bound: &mut i32) {
+    if !reg.is_valid_header() {
+        return;
+    }
+    let gen = (reg.generation_seq.load(Ordering::Acquire) as u32).max(1);
+    for (idx, slot) in reg.slots_slice().iter().enumerate() {
+        if slot.lifecycle == DeviceLifecycleState::Empty
+            || slot.lifecycle == DeviceLifecycleState::Detached
+            || slot.lifecycle == DeviceLifecycleState::Quarantined
+        {
+            continue;
+        }
+        if is_i2c_or_touch_slot(slot.class_code, slot.subclass)
+            && slot.bars[0].active != 0
+            && slot.bars[0].is_io == 0
+            && slot.bars[0].phys_addr != 0
+        {
+            let tok = CapabilityToken {
+                slot_id: (idx as u32) + 1,
+                generation: slot.slot_generation.max(gen),
+                perms: CapPerm::MMIO_READ | CapPerm::MMIO_WRITE | CapPerm::IRQ_WAIT,
+                node_index: idx as u16,
+                class: DeviceClass::I2cBus as u8,
+                active: 1,
+                mmio_base: slot.bars[0].phys_addr,
+                mmio_size: slot.bars[0].size.max(0x1000),
+                irq_vector: if slot.irq_line != 0 { slot.irq_line } else { slot.gsi },
+                nonce: slot.nonce,
+            };
+            let slot_idx = (*bound as usize).min(MAX_DRIVER_SLOTS - 1);
+            if bind_tp_slot(slot_idx, &tok) {
+                *bound = bound.saturating_add(1);
+            }
+        }
+    }
+}
+
+fn adm_module_init_impl(
     prof_ptr: *const SavedHardwareProfile,
     svc_ptr: *const KernelServiceVTable,
 ) -> i32 {
@@ -492,22 +593,8 @@ pub extern "C" fn adm_module_init(
     while i < ncnt {
         let node = &prof.nodes[i];
         let tok = &node.cap;
-        let pci_i2c = node_matches_class(
-            node,
-            PciClass::SERIAL_BUS,
-            PciClass::SERIAL_I2C_SUB,
-            PciClass::WILDCARD,
-        ) || node_matches_class(
-            node,
-            PciClass::SERIAL_BUS,
-            PciClass::SERIAL_SMBUS_SUB,
-            PciClass::WILDCARD,
-        ) || node_matches_class(
-            node,
-            PciClass::INPUT,
-            PciClass::INPUT_DIGITIZER_SUB,
-            PciClass::WILDCARD,
-        );
+        let pci_i2c = is_i2c_or_touch_slot(node.class_code, node.subclass)
+            || node_matches_class(node, 0x09, 0x04, 0xFF);
         if pci_i2c || tok.class == DeviceClass::I2cBus as u8 {
             let slot_idx = (bound as usize).min(MAX_DRIVER_SLOTS - 1);
             if bind_tp_slot(slot_idx, tok) {
@@ -530,9 +617,24 @@ pub extern "C" fn adm_module_init(
     bound
 }
 
+#[cfg(target_arch = "x86_64")]
 #[no_mangle]
-#[link_section = ".text.entry"]
-pub extern "C" fn abanto_drv_i2c_touchpad_entry(req_ptr: *mut DriverAbiRequest) -> i32 {
+pub extern "sysv64" fn adm_module_init(
+    prof_ptr: *const SavedHardwareProfile,
+    svc_ptr: *const KernelServiceVTable,
+) -> i32 {
+    adm_module_init_impl(prof_ptr, svc_ptr)
+}
+#[cfg(not(target_arch = "x86_64"))]
+#[no_mangle]
+pub extern "C" fn adm_module_init(
+    prof_ptr: *const SavedHardwareProfile,
+    svc_ptr: *const KernelServiceVTable,
+) -> i32 {
+    adm_module_init_impl(prof_ptr, svc_ptr)
+}
+
+fn abanto_drv_i2c_touchpad_entry_impl(req_ptr: *mut DriverAbiRequest) -> i32 {
     if req_ptr.is_null() {
         return AbiStatus::NullPointer as i32;
     }
@@ -552,7 +654,19 @@ pub extern "C" fn abanto_drv_i2c_touchpad_entry(req_ptr: *mut DriverAbiRequest) 
             return req.result;
         }
         let svc_ptr = req.buf_ptr.cast::<KernelServiceVTable>();
-        let rc = adm_module_init(req.profile_ptr, svc_ptr);
+        let mut rc = adm_module_init_impl(req.profile_ptr, svc_ptr);
+        if rc == 0 && !req.live_registry_ptr.is_null() {
+            // SAFETY: Kernel passed valid `LiveDeviceRegistry` pointer.
+            let reg = unsafe { &*req.live_registry_ptr };
+            let mut extra = 0i32;
+            bind_from_live_registry(reg, &mut extra);
+            if extra > 0 && !I2C_REGISTERED.swap(true, Ordering::AcqRel) {
+                unsafe { (*I2C_HID_OPS.0.get()).set_power_hook(i2c_on_power_state_change) };
+                let ops_ref: &'static HidInputOps = unsafe { &*I2C_HID_OPS.0.get() };
+                let _ = KSVC.register_subsystem(SubsystemKind::HidInput, ops_ref);
+            }
+            rc = extra;
+        }
         if rc >= 0 {
             req.bound_count = rc as u32;
             req.result = AbiStatus::Ok as i32;
@@ -563,35 +677,41 @@ pub extern "C" fn abanto_drv_i2c_touchpad_entry(req_ptr: *mut DriverAbiRequest) 
     }
 
     if req.op == DriverAbiOp::BindAll as u32 {
-        if req.profile_ptr.is_null() {
-            req.result = AbiStatus::MissingProfileOrCap as i32;
-            return req.result;
+        let mut bound = 0i32;
+        if !req.live_registry_ptr.is_null() {
+            // SAFETY: Kernel passed valid `LiveDeviceRegistry` pointer.
+            let reg = unsafe { &*req.live_registry_ptr };
+            bind_from_live_registry(reg, &mut bound);
         }
-        // SAFETY: Caller provides a valid sealed `SavedHardwareProfile`.
-        let prof = unsafe { &*req.profile_ptr };
-        let prof_rc = prof.verify_abi(core::mem::size_of::<SavedHardwareProfile>());
-        if prof_rc != AbiStatus::Ok as i32 {
-            req.result = prof_rc;
-            return prof_rc;
-        }
-        let ncnt = (prof.node_count as usize).min(MAX_HARDWARE_NODES);
-        let mut bound = 0u32;
-        let mut i = 0usize;
-        while i < ncnt {
-            let node = &prof.nodes[i];
-            let tok = &node.cap;
-            let pci_i2c = node_matches_class(node, 0x0C, 0x80, 0xFF)
-                || node_matches_class(node, 0x0C, 0x05, 0xFF)
-                || node_matches_class(node, 0x09, 0x05, 0xFF);
-            if pci_i2c || tok.class == DeviceClass::I2cBus as u8 {
-                let slot_idx = (bound as usize).min(MAX_DRIVER_SLOTS - 1);
-                if bind_tp_slot(slot_idx, tok) {
-                    bound = bound.saturating_add(1);
-                }
+        if bound == 0 {
+            if req.profile_ptr.is_null() {
+                req.result = AbiStatus::MissingProfileOrCap as i32;
+                return req.result;
             }
-            i += 1;
+            // SAFETY: Caller provides a valid sealed `SavedHardwareProfile`.
+            let prof = unsafe { &*req.profile_ptr };
+            let prof_rc = prof.verify_abi(core::mem::size_of::<SavedHardwareProfile>());
+            if prof_rc != AbiStatus::Ok as i32 {
+                req.result = prof_rc;
+                return prof_rc;
+            }
+            let ncnt = (prof.node_count as usize).min(MAX_HARDWARE_NODES);
+            let mut i = 0usize;
+            while i < ncnt {
+                let node = &prof.nodes[i];
+                let tok = &node.cap;
+                let pci_i2c = is_i2c_or_touch_slot(node.class_code, node.subclass)
+                    || node_matches_class(node, 0x09, 0x04, 0xFF);
+                if pci_i2c || tok.class == DeviceClass::I2cBus as u8 {
+                    let slot_idx = (bound as usize).min(MAX_DRIVER_SLOTS - 1);
+                    if bind_tp_slot(slot_idx, tok) {
+                        bound = bound.saturating_add(1);
+                    }
+                }
+                i += 1;
+            }
         }
-        req.bound_count = bound;
+        req.bound_count = bound.max(0) as u32;
         req.result = AbiStatus::Ok as i32;
         return AbiStatus::Ok as i32;
     }
@@ -690,4 +810,17 @@ pub extern "C" fn abanto_drv_i2c_touchpad_entry(req_ptr: *mut DriverAbiRequest) 
 
     req.result = AbiStatus::UnsupportedOp as i32;
     AbiStatus::UnsupportedOp as i32
+}
+
+#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+#[link_section = ".text.entry"]
+pub extern "sysv64" fn abanto_drv_i2c_touchpad_entry(req_ptr: *mut DriverAbiRequest) -> i32 {
+    abanto_drv_i2c_touchpad_entry_impl(req_ptr)
+}
+#[cfg(not(target_arch = "x86_64"))]
+#[no_mangle]
+#[link_section = ".text.entry"]
+pub extern "C" fn abanto_drv_i2c_touchpad_entry(req_ptr: *mut DriverAbiRequest) -> i32 {
+    abanto_drv_i2c_touchpad_entry_impl(req_ptr)
 }

@@ -64,6 +64,80 @@ pub const MAX_MEM_REGIONS: usize = 128;
 pub const MAX_PCIE_SEGMENTS: usize = 8;
 pub const PROFILE_URI: &str = "abanto://system/hardware.profile";
 
+/// Unified virtual MMIO base address mapped into every user-space `.adm` driver's
+/// page table (`PAGE_USER` / `TTBR0_EL1` / `PTE_U` + Uncached) by the kernel.
+pub const UNIVERSAL_MMIO_BASE: usize = 0x0000_1000_0000;
+
+/// Unified user->kernel syscall IDs across x86_64 (`syscall`), AArch64 (`svc #0`),
+/// and RISC-V 64 (`ecall`).
+pub const SYS_MAP_MMIO: usize = 1;
+pub const SYS_DMA_ALLOC: usize = 2;
+pub const SYS_IRQ_ACK: usize = 3;
+pub const SYS_KLOG: usize = 4;
+pub const SYS_YIELD: usize = 5;
+pub const SYS_PORT_IO: usize = 11;
+
+/// Unified user->kernel syscall gate across x86_64 (`syscall`), AArch64 (`svc #0`),
+/// and RISC-V 64 (`ecall`). Shared by both `KernelServiceClient` and `ak_driver_base!()`.
+#[inline(always)]
+pub fn arch_syscall(id: usize, arg0: u64, arg1: u64, arg2: u64) -> isize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let raw_ret: usize;
+        // SAFETY: Unified SysV-style user syscall gate (`rax`=id, `rdi`/`rsi`/`rdx`=args -> `rax`).
+        unsafe {
+            core::arch::asm!(
+                "syscall",
+                inout("rax") id => raw_ret,
+                in("rdi") arg0,
+                in("rsi") arg1,
+                in("rdx") arg2,
+                lateout("rcx") _,
+                lateout("r11") _,
+                options(nostack),
+            );
+        }
+        return raw_ret as isize;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let raw_ret: u64;
+        // SAFETY: Unified user syscall gate (`x8`=id, `x0`/`x1`/`x2`=args -> `x0`).
+        unsafe {
+            core::arch::asm!(
+                "svc #0",
+                in("x8") id,
+                inout("x0") arg0 => raw_ret,
+                in("x1") arg1,
+                in("x2") arg2,
+                options(nostack),
+            );
+        }
+        return raw_ret as isize;
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        let raw_ret: u64;
+        // SAFETY: Unified user syscall gate (`a7`=id, `a0`/`a1`/`a2`=args -> `a0`).
+        unsafe {
+            core::arch::asm!(
+                "ecall",
+                in("a7") id,
+                inout("a0") arg0 => raw_ret,
+                in("a1") arg1,
+                in("a2") arg2,
+                options(nostack),
+            );
+        }
+        return raw_ret as isize;
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")))]
+    {
+        let _ = (id, arg0, arg1, arg2);
+        AbiStatus::UnsupportedOp as isize
+    }
+}
+
 /// Detected CPU ISA at boot.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1644,8 +1718,186 @@ pub const ABI_OP_ATTACH_APP_SURFACE: u32 = 0x4145_5001;
 pub const APP_IPC_OP_THEME_CYCLE: u32 = 0x4150_0001;
 pub const APP_IPC_OP_VFS_SYNC: u32 = 0x4150_0002;
 pub const APP_IPC_OP_NAV_URL: u32 = 0x4150_0003;
+pub const APP_IPC_OP_LAUNCH_WIZARD: u32 = 0x4150_0004;
+pub const APP_IPC_OP_LAUNCH_APP: u32 = 0x4150_0005;
+pub const APM_IPC_OP_INSTALL: u32 = 0x4150_4D01;
+pub const APM_IPC_OP_REMOVE: u32 = 0x4150_4D02;
+pub const APM_IPC_OP_LIST: u32 = 0x4150_4D03;
+pub const APM_IPC_OP_INFO: u32 = 0x4150_4D04;
+pub const APM_IPC_OP_SHORTCUT_UPDATE: u32 = 0x4150_4D05;
+pub const APM_IPC_OP_STATUS: u32 = 0x4150_4D06;
 pub const ABI_OP_DEVICE_ADDED: u32 = 0x4445_0001;
 pub const ABI_OP_DEVICE_REMOVED: u32 = 0x4445_0002;
+
+/// Unified Package Manager (`apm`) & Setup Wizard flags.
+pub const APM_FLAG_CREATE_SHORTCUT: u32 = 1 << 0;
+pub const APM_FLAG_DRIVER: u32 = 1 << 1;
+pub const APM_FLAG_APP: u32 = 1 << 2;
+pub const APM_FLAG_INSTALLED: u32 = 1 << 3;
+pub const APM_FLAG_SHORTCUT_REMOVE: u32 = 1 << 4;
+pub const APM_FLAG_DYNAMIC_LOAD: u32 = 1 << 5;
+pub const APM_MAX_PACKAGES: usize = 32;
+pub const APM_MAX_SHORTCUTS: usize = 16;
+
+/// Packs up to 24 ASCII bytes of a package/app name into 3 `u64` IPC payload slots.
+#[inline]
+pub const fn apm_pack_name24(name: &[u8]) -> [u64; 3] {
+    let mut b = [0u8; 24];
+    let mut i = 0usize;
+    let lim = if name.len() < 24 { name.len() } else { 24 };
+    while i < lim {
+        b[i] = name[i];
+        i += 1;
+    }
+    [
+        u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+        u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]),
+        u64::from_le_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]),
+    ]
+}
+
+/// Unpacks a 24-byte ASCII name from 3 `u64` IPC payload slots, returning `(bytes, len)`.
+#[inline]
+pub const fn apm_unpack_name24(payload: [u64; 3]) -> ([u8; 24], usize) {
+    let p0 = payload[0].to_le_bytes();
+    let p1 = payload[1].to_le_bytes();
+    let p2 = payload[2].to_le_bytes();
+    let b = [
+        p0[0], p0[1], p0[2], p0[3], p0[4], p0[5], p0[6], p0[7],
+        p1[0], p1[1], p1[2], p1[3], p1[4], p1[5], p1[6], p1[7],
+        p2[0], p2[1], p2[2], p2[3], p2[4], p2[5], p2[6], p2[7],
+    ];
+    let mut len = 0usize;
+    while len < 24 && b[len] != 0 {
+        len += 1;
+    }
+    (b, len)
+}
+
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApmOp {
+    Install = 1,
+    Remove = 2,
+    List = 3,
+    Info = 4,
+    ShortcutSet = 5,
+    ShortcutRemove = 6,
+    ShortcutList = 7,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ApmPackageEntry {
+    pub magic: [u8; 4],
+    pub flags: u32,
+    pub size_bytes: u32,
+    pub required_caps: u32,
+    pub crc32: u32,
+    pub version: u32,
+    pub name_len: u8,
+    pub class_code: u8,
+    pub active: u8,
+    pub _pad: u8,
+    pub name: [u8; 24],
+}
+
+impl ApmPackageEntry {
+    pub const fn empty() -> Self {
+        Self {
+            magic: [0; 4],
+            flags: 0,
+            size_bytes: 0,
+            required_caps: 0,
+            crc32: 0,
+            version: 9,
+            name_len: 0,
+            class_code: 0,
+            active: 0,
+            _pad: 0,
+            name: [0; 24],
+        }
+    }
+
+    pub fn name_bytes(&self) -> &[u8] {
+        &self.name[..(self.name_len as usize).min(24)]
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DesktopShortcutEntry {
+    pub active: u8,
+    pub icon_kind: u8, // 0=App(.aep), 1=Driver(.adm), 2=System
+    pub name_len: u8,
+    pub _pad: u8,
+    pub x: i32,
+    pub y: i32,
+    pub flags: u32,
+    pub name: [u8; 24],
+}
+
+impl DesktopShortcutEntry {
+    pub const fn empty() -> Self {
+        Self {
+            active: 0,
+            icon_kind: 0,
+            name_len: 0,
+            _pad: 0,
+            x: 0,
+            y: 0,
+            flags: 0,
+            name: [0; 24],
+        }
+    }
+
+    pub fn name_bytes(&self) -> &[u8] {
+        &self.name[..(self.name_len as usize).min(24)]
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ApmControlRequest {
+    pub abi_version: u32,
+    pub op: u32,
+    pub flags: u32,
+    pub size_bytes: u32,
+    pub required_caps: u32,
+    pub crc32: u32,
+    pub class_code: u8,
+    pub name_len: u8,
+    pub result_count: u16,
+    pub name: [u8; 24],
+    pub packages: [ApmPackageEntry; APM_MAX_PACKAGES],
+    pub shortcuts: [DesktopShortcutEntry; APM_MAX_SHORTCUTS],
+}
+
+impl ApmControlRequest {
+    pub const fn empty() -> Self {
+        Self {
+            abi_version: ABANTO_ABI_VERSION,
+            op: 0,
+            flags: 0,
+            size_bytes: 0,
+            required_caps: 0,
+            crc32: 0,
+            class_code: 0,
+            name_len: 0,
+            result_count: 0,
+            name: [0; 24],
+            packages: [ApmPackageEntry::empty(); APM_MAX_PACKAGES],
+            shortcuts: [DesktopShortcutEntry::empty(); APM_MAX_SHORTCUTS],
+        }
+    }
+
+    pub fn set_name(&mut self, s: &[u8]) {
+        let n = s.len().min(24);
+        self.name = [0; 24];
+        self.name[..n].copy_from_slice(&s[..n]);
+        self.name_len = n as u8;
+    }
+}
 
 /// Unified Power Management syscall, IOCTL, and GUI IPC opcodes.
 pub const SYS_DEV_IOCTL: u32 = 0x5359_4449;
@@ -1777,18 +2029,33 @@ impl DeviceEvent {
 }
 
 /// Block-device atomic write-back function exported across `OS <-> Driver` boundary.
+#[cfg(target_arch = "x86_64")]
+pub type BlockWriteFn = extern "sysv64" fn(*const CapabilityToken, u64, *const u8, usize) -> i32;
+#[cfg(not(target_arch = "x86_64"))]
 pub type BlockWriteFn = extern "C" fn(*const CapabilityToken, u64, *const u8, usize) -> i32;
 
-/// Canonical C-ABI entry function pointer for standalone `.adm` drivers.
+/// Canonical ABI entry function pointer for standalone `.adm` drivers.
+#[cfg(target_arch = "x86_64")]
+pub type DriverAbiEntryFn = extern "sysv64" fn(*mut DriverAbiRequest) -> i32;
+#[cfg(not(target_arch = "x86_64"))]
 pub type DriverAbiEntryFn = extern "C" fn(*mut DriverAbiRequest) -> i32;
 
-/// Canonical C-ABI hot-plug callback pointer for `.adm` drivers.
+/// Canonical ABI hot-plug callback pointer for `.adm` drivers.
+#[cfg(target_arch = "x86_64")]
+pub type DriverHotplugFn = extern "sysv64" fn(*const HotPlugEvent) -> i32;
+#[cfg(not(target_arch = "x86_64"))]
 pub type DriverHotplugFn = extern "C" fn(*const HotPlugEvent) -> i32;
 
-/// Canonical C-ABI clean device detach/cleanup callback pointer for `.adm` drivers.
+/// Canonical ABI clean device detach/cleanup callback pointer for `.adm` drivers.
+#[cfg(target_arch = "x86_64")]
+pub type DriverDetachFn = extern "sysv64" fn(driver_id: u32) -> i32;
+#[cfg(not(target_arch = "x86_64"))]
 pub type DriverDetachFn = extern "C" fn(driver_id: u32) -> i32;
 
-/// Canonical C-ABI entry function pointer for standalone `abanto-os.aos`.
+/// Canonical ABI entry function pointer for standalone `abanto-os.aos`.
+#[cfg(target_arch = "x86_64")]
+pub type OsAbiEntryFn = extern "sysv64" fn(*mut OsAbiRequest) -> i32;
+#[cfg(not(target_arch = "x86_64"))]
 pub type OsAbiEntryFn = extern "C" fn(*mut OsAbiRequest) -> i32;
 
 /// Driver module (`abanto-drivers.adm` / `/driver/*.adm`) ABI operations.
@@ -1872,6 +2139,7 @@ pub enum OsAbiOp {
     PollHotPlug = 6,
     DevIoctl = 7,
     PowerControl = 8,
+    ApmControl = 9,
 }
 
 /// C-ABI descriptor of an active Ring-3 `.aep` application endpoint registered with `abanto-os.aos`.
@@ -2079,6 +2347,9 @@ impl GuiAbiHandshake {
 }
 
 /// Function pointer signature for the independent `asutra-gui.aui` module entry point.
+#[cfg(target_arch = "x86_64")]
+pub type GuiAbiEntryFn = extern "sysv64" fn(*const GuiAbiHandshake) -> i32;
+#[cfg(not(target_arch = "x86_64"))]
 pub type GuiAbiEntryFn = extern "C" fn(*const GuiAbiHandshake) -> i32;
 
 // ---------------------------------------------------------------------------
@@ -2261,6 +2532,9 @@ impl AppAbiRequest {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+pub type AppAbiEntryFn = extern "sysv64" fn(*mut AppAbiRequest) -> i32;
+#[cfg(not(target_arch = "x86_64"))]
 pub type AppAbiEntryFn = extern "C" fn(*mut AppAbiRequest) -> i32;
 
 /// Frozen C-ABI VTable binding all `extern "C"` module entry points and storage callbacks.
@@ -2351,14 +2625,70 @@ pub mod KlogLevel {
     pub const ERROR: u32 = 3;
 }
 
-/// Canonical C-ABI IRQ handler callback registered via `KernelServiceVTable::register_irq`.
+/// Canonical ABI IRQ handler callback registered via `KernelServiceVTable::register_irq`.
+#[cfg(target_arch = "x86_64")]
+pub type IrqHandlerFn = extern "sysv64" fn(irq_vector: u32, ctx: *mut core::ffi::c_void) -> i32;
+#[cfg(not(target_arch = "x86_64"))]
 pub type IrqHandlerFn = extern "C" fn(irq_vector: u32, ctx: *mut core::ffi::c_void) -> i32;
 
-/// Canonical C-ABI `.adm` universal module init entry point.
+/// Canonical ABI `.adm` universal module init entry point.
+#[cfg(target_arch = "x86_64")]
+pub type DriverModuleInitFn = extern "sysv64" fn(
+    prof: *const SavedHardwareProfile,
+    svc: *const KernelServiceVTable,
+) -> i32;
+#[cfg(not(target_arch = "x86_64"))]
 pub type DriverModuleInitFn = extern "C" fn(
     prof: *const SavedHardwareProfile,
     svc: *const KernelServiceVTable,
 ) -> i32;
+
+#[cfg(target_arch = "x86_64")]
+pub type KsvcAllocDmaFn = extern "sysv64" fn(size: usize, align: usize, out_phys: *mut u64) -> *mut u8;
+#[cfg(not(target_arch = "x86_64"))]
+pub type KsvcAllocDmaFn = extern "C" fn(size: usize, align: usize, out_phys: *mut u64) -> *mut u8;
+
+#[cfg(target_arch = "x86_64")]
+pub type KsvcFreeDmaFn = extern "sysv64" fn(virt_ptr: *mut u8, size: usize) -> i32;
+#[cfg(not(target_arch = "x86_64"))]
+pub type KsvcFreeDmaFn = extern "C" fn(virt_ptr: *mut u8, size: usize) -> i32;
+
+#[cfg(target_arch = "x86_64")]
+pub type KsvcMapMmioFn = extern "sysv64" fn(token: *const CapabilityToken, out_virt: *mut u64) -> i32;
+#[cfg(not(target_arch = "x86_64"))]
+pub type KsvcMapMmioFn = extern "C" fn(token: *const CapabilityToken, out_virt: *mut u64) -> i32;
+
+#[cfg(target_arch = "x86_64")]
+pub type KsvcRegisterIrqFn = extern "sysv64" fn(
+    token: *const CapabilityToken,
+    irq_vector: u32,
+    handler: IrqHandlerFn,
+    ctx: *mut core::ffi::c_void,
+) -> i32;
+#[cfg(not(target_arch = "x86_64"))]
+pub type KsvcRegisterIrqFn = extern "C" fn(
+    token: *const CapabilityToken,
+    irq_vector: u32,
+    handler: IrqHandlerFn,
+    ctx: *mut core::ffi::c_void,
+) -> i32;
+
+#[cfg(target_arch = "x86_64")]
+pub type KsvcSleepNsFn = extern "sysv64" fn(nanoseconds: u64) -> i32;
+#[cfg(not(target_arch = "x86_64"))]
+pub type KsvcSleepNsFn = extern "C" fn(nanoseconds: u64) -> i32;
+
+#[cfg(target_arch = "x86_64")]
+pub type KsvcKlogFn = extern "sysv64" fn(level: u32, msg_ptr: *const u8, msg_len: usize) -> i32;
+#[cfg(not(target_arch = "x86_64"))]
+pub type KsvcKlogFn = extern "C" fn(level: u32, msg_ptr: *const u8, msg_len: usize) -> i32;
+
+#[cfg(target_arch = "x86_64")]
+pub type KsvcRegisterSubsystemFn =
+    extern "sysv64" fn(kind: SubsystemKind, ops_ptr: *const core::ffi::c_void, ops_size: u32) -> i32;
+#[cfg(not(target_arch = "x86_64"))]
+pub type KsvcRegisterSubsystemFn =
+    extern "C" fn(kind: SubsystemKind, ops_ptr: *const core::ffi::c_void, ops_size: u32) -> i32;
 
 /// Kernel-provided runtime hardware I/O & DMA service VTable passed to standalone `.adm` drivers.
 /// Existing slots are permanently frozen; extensions only append into `_reserved` and grow `struct_size`.
@@ -2367,19 +2697,13 @@ pub type DriverModuleInitFn = extern "C" fn(
 pub struct KernelServiceVTable {
     pub abi_version: u32,
     pub struct_size: u32,
-    pub alloc_dma: extern "C" fn(size: usize, align: usize, out_phys: *mut u64) -> *mut u8,
-    pub free_dma: extern "C" fn(virt_ptr: *mut u8, size: usize) -> i32,
-    pub map_mmio: extern "C" fn(token: *const CapabilityToken, out_virt: *mut u64) -> i32,
-    pub register_irq: extern "C" fn(
-        token: *const CapabilityToken,
-        irq_vector: u32,
-        handler: IrqHandlerFn,
-        ctx: *mut core::ffi::c_void,
-    ) -> i32,
-    pub sleep_ns: extern "C" fn(nanoseconds: u64) -> i32,
-    pub klog: extern "C" fn(level: u32, msg_ptr: *const u8, msg_len: usize) -> i32,
-    pub register_subsystem:
-        extern "C" fn(kind: SubsystemKind, ops_ptr: *const core::ffi::c_void, ops_size: u32) -> i32,
+    pub alloc_dma: KsvcAllocDmaFn,
+    pub free_dma: KsvcFreeDmaFn,
+    pub map_mmio: KsvcMapMmioFn,
+    pub register_irq: KsvcRegisterIrqFn,
+    pub sleep_ns: KsvcSleepNsFn,
+    pub klog: KsvcKlogFn,
+    pub register_subsystem: KsvcRegisterSubsystemFn,
     pub _reserved: [u64; 4],
 }
 
@@ -2390,6 +2714,45 @@ impl KernelServiceVTable {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+pub type BlockReadSectorsFn = extern "sysv64" fn(
+    ctx: *mut core::ffi::c_void,
+    lba: u64,
+    count: u32,
+    buf_ptr: *mut u8,
+    buf_len: usize,
+) -> i32;
+#[cfg(not(target_arch = "x86_64"))]
+pub type BlockReadSectorsFn = extern "C" fn(
+    ctx: *mut core::ffi::c_void,
+    lba: u64,
+    count: u32,
+    buf_ptr: *mut u8,
+    buf_len: usize,
+) -> i32;
+
+#[cfg(target_arch = "x86_64")]
+pub type BlockWriteSectorsFn = extern "sysv64" fn(
+    ctx: *mut core::ffi::c_void,
+    lba: u64,
+    count: u32,
+    buf_ptr: *const u8,
+    buf_len: usize,
+) -> i32;
+#[cfg(not(target_arch = "x86_64"))]
+pub type BlockWriteSectorsFn = extern "C" fn(
+    ctx: *mut core::ffi::c_void,
+    lba: u64,
+    count: u32,
+    buf_ptr: *const u8,
+    buf_len: usize,
+) -> i32;
+
+#[cfg(target_arch = "x86_64")]
+pub type BlockFlushFn = extern "sysv64" fn(ctx: *mut core::ffi::c_void) -> i32;
+#[cfg(not(target_arch = "x86_64"))]
+pub type BlockFlushFn = extern "C" fn(ctx: *mut core::ffi::c_void) -> i32;
+
 /// Standardized Storage Driver VTable (`BlockDeviceOps`: NVMe, AHCI/SATA, UFS, VirtIO-Blk).
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -2399,21 +2762,9 @@ pub struct BlockDeviceOps {
     pub sector_size: u32,
     pub flags: u32,
     pub capacity_sectors: u64,
-    pub read_sectors: extern "C" fn(
-        ctx: *mut core::ffi::c_void,
-        lba: u64,
-        count: u32,
-        buf_ptr: *mut u8,
-        buf_len: usize,
-    ) -> i32,
-    pub write_sectors: extern "C" fn(
-        ctx: *mut core::ffi::c_void,
-        lba: u64,
-        count: u32,
-        buf_ptr: *const u8,
-        buf_len: usize,
-    ) -> i32,
-    pub flush: extern "C" fn(ctx: *mut core::ffi::c_void) -> i32,
+    pub read_sectors: BlockReadSectorsFn,
+    pub write_sectors: BlockWriteSectorsFn,
+    pub flush: BlockFlushFn,
     pub ctx: *mut core::ffi::c_void,
     pub _reserved: [u64; 4],
 }
@@ -2435,6 +2786,35 @@ impl BlockDeviceOps {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+pub type UsbInitControllerFn =
+    extern "sysv64" fn(ctx: *mut core::ffi::c_void, token: *const CapabilityToken) -> i32;
+#[cfg(not(target_arch = "x86_64"))]
+pub type UsbInitControllerFn =
+    extern "C" fn(ctx: *mut core::ffi::c_void, token: *const CapabilityToken) -> i32;
+
+#[cfg(target_arch = "x86_64")]
+pub type UsbEnumeratePortsFn = extern "sysv64" fn(ctx: *mut core::ffi::c_void, out_bitmap: *mut u32) -> i32;
+#[cfg(not(target_arch = "x86_64"))]
+pub type UsbEnumeratePortsFn = extern "C" fn(ctx: *mut core::ffi::c_void, out_bitmap: *mut u32) -> i32;
+
+#[cfg(target_arch = "x86_64")]
+pub type UsbSubmitTransferFn = extern "sysv64" fn(
+    ctx: *mut core::ffi::c_void,
+    slot_id: u8,
+    ep_id: u8,
+    buf_ptr: *mut u8,
+    buf_len: usize,
+) -> i32;
+#[cfg(not(target_arch = "x86_64"))]
+pub type UsbSubmitTransferFn = extern "C" fn(
+    ctx: *mut core::ffi::c_void,
+    slot_id: u8,
+    ep_id: u8,
+    buf_ptr: *mut u8,
+    buf_len: usize,
+) -> i32;
+
 /// Standardized USB Host Controller VTable (`UsbHostOps`: xHCI, EHCI, OHCI/UHCI).
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -2443,16 +2823,9 @@ pub struct UsbHostOps {
     pub struct_size: u32,
     pub port_count: u32,
     pub flags: u32,
-    pub init_controller:
-        extern "C" fn(ctx: *mut core::ffi::c_void, token: *const CapabilityToken) -> i32,
-    pub enumerate_ports: extern "C" fn(ctx: *mut core::ffi::c_void, out_bitmap: *mut u32) -> i32,
-    pub submit_transfer: extern "C" fn(
-        ctx: *mut core::ffi::c_void,
-        slot_id: u8,
-        ep_id: u8,
-        buf_ptr: *mut u8,
-        buf_len: usize,
-    ) -> i32,
+    pub init_controller: UsbInitControllerFn,
+    pub enumerate_ports: UsbEnumeratePortsFn,
+    pub submit_transfer: UsbSubmitTransferFn,
     pub ctx: *mut core::ffi::c_void,
     pub _reserved: [u64; 4],
 }
@@ -2474,6 +2847,28 @@ impl UsbHostOps {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+pub type HidBindDeviceFn =
+    extern "sysv64" fn(ctx: *mut core::ffi::c_void, token: *const CapabilityToken) -> i32;
+#[cfg(not(target_arch = "x86_64"))]
+pub type HidBindDeviceFn =
+    extern "C" fn(ctx: *mut core::ffi::c_void, token: *const CapabilityToken) -> i32;
+
+#[cfg(target_arch = "x86_64")]
+pub type HidPollEventsFn = extern "sysv64" fn(
+    ctx: *mut core::ffi::c_void,
+    token: *const CapabilityToken,
+    ring: *const SpscRing<IpcMessage, 64>,
+    generation: u32,
+) -> i32;
+#[cfg(not(target_arch = "x86_64"))]
+pub type HidPollEventsFn = extern "C" fn(
+    ctx: *mut core::ffi::c_void,
+    token: *const CapabilityToken,
+    ring: *const SpscRing<IpcMessage, 64>,
+    generation: u32,
+) -> i32;
+
 /// Standardized HID Input VTable (`HidInputOps`: USB HID, PS/2 i8042, I2C Precision Touchpad).
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -2482,14 +2877,8 @@ pub struct HidInputOps {
     pub struct_size: u32,
     pub hid_kind_mask: u32,
     pub flags: u32,
-    pub bind_device:
-        extern "C" fn(ctx: *mut core::ffi::c_void, token: *const CapabilityToken) -> i32,
-    pub poll_events: extern "C" fn(
-        ctx: *mut core::ffi::c_void,
-        token: *const CapabilityToken,
-        ring: *const SpscRing<IpcMessage, 64>,
-        generation: u32,
-    ) -> i32,
+    pub bind_device: HidBindDeviceFn,
+    pub poll_events: HidPollEventsFn,
     pub ctx: *mut core::ffi::c_void,
     pub _reserved: [u64; 4],
 }
@@ -2511,6 +2900,33 @@ impl HidInputOps {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+pub type NetGetLinkStatusFn = extern "sysv64" fn(ctx: *mut core::ffi::c_void, out_up: *mut u32) -> i32;
+#[cfg(not(target_arch = "x86_64"))]
+pub type NetGetLinkStatusFn = extern "C" fn(ctx: *mut core::ffi::c_void, out_up: *mut u32) -> i32;
+
+#[cfg(target_arch = "x86_64")]
+pub type NetTxPacketFn =
+    extern "sysv64" fn(ctx: *mut core::ffi::c_void, pkt_ptr: *const u8, pkt_len: usize) -> i32;
+#[cfg(not(target_arch = "x86_64"))]
+pub type NetTxPacketFn =
+    extern "C" fn(ctx: *mut core::ffi::c_void, pkt_ptr: *const u8, pkt_len: usize) -> i32;
+
+#[cfg(target_arch = "x86_64")]
+pub type NetRxPacketFn = extern "sysv64" fn(
+    ctx: *mut core::ffi::c_void,
+    pkt_ptr: *mut u8,
+    max_len: usize,
+    out_len: *mut usize,
+) -> i32;
+#[cfg(not(target_arch = "x86_64"))]
+pub type NetRxPacketFn = extern "C" fn(
+    ctx: *mut core::ffi::c_void,
+    pkt_ptr: *mut u8,
+    max_len: usize,
+    out_len: *mut usize,
+) -> i32;
+
 /// Standardized Network Interface VTable (`NetDeviceOps`: e1000/igb, RTL8139/8168, VirtIO-Net, Wi-Fi).
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -2522,15 +2938,9 @@ pub struct NetDeviceOps {
     pub is_wireless: u8,
     pub mtu: u32,
     pub flags: u32,
-    pub get_link_status: extern "C" fn(ctx: *mut core::ffi::c_void, out_up: *mut u32) -> i32,
-    pub tx_packet:
-        extern "C" fn(ctx: *mut core::ffi::c_void, pkt_ptr: *const u8, pkt_len: usize) -> i32,
-    pub rx_packet: extern "C" fn(
-        ctx: *mut core::ffi::c_void,
-        pkt_ptr: *mut u8,
-        max_len: usize,
-        out_len: *mut usize,
-    ) -> i32,
+    pub get_link_status: NetGetLinkStatusFn,
+    pub tx_packet: NetTxPacketFn,
+    pub rx_packet: NetRxPacketFn,
     pub ctx: *mut core::ffi::c_void,
     pub _reserved: [u64; 4],
 }
@@ -2552,6 +2962,33 @@ impl NetDeviceOps {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+pub type AudioConfigurePcmFn = extern "sysv64" fn(
+    ctx: *mut core::ffi::c_void,
+    sample_rate: u32,
+    channels: u8,
+    bits_per_sample: u8,
+) -> i32;
+#[cfg(not(target_arch = "x86_64"))]
+pub type AudioConfigurePcmFn = extern "C" fn(
+    ctx: *mut core::ffi::c_void,
+    sample_rate: u32,
+    channels: u8,
+    bits_per_sample: u8,
+) -> i32;
+
+#[cfg(target_arch = "x86_64")]
+pub type AudioDmaPeriodFn =
+    extern "sysv64" fn(ctx: *mut core::ffi::c_void, buf_phys: u64, frames: u32) -> i32;
+#[cfg(not(target_arch = "x86_64"))]
+pub type AudioDmaPeriodFn =
+    extern "C" fn(ctx: *mut core::ffi::c_void, buf_phys: u64, frames: u32) -> i32;
+
+#[cfg(target_arch = "x86_64")]
+pub type AudioSetPlaybackStateFn = extern "sysv64" fn(ctx: *mut core::ffi::c_void, running: u8) -> i32;
+#[cfg(not(target_arch = "x86_64"))]
+pub type AudioSetPlaybackStateFn = extern "C" fn(ctx: *mut core::ffi::c_void, running: u8) -> i32;
+
 /// Standardized Audio Device VTable (`AudioDeviceOps`: Intel HDA, AC'97, VirtIO-Sound).
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -2562,17 +2999,10 @@ pub struct AudioDeviceOps {
     pub channels: u8,
     pub bits_per_sample: u8,
     pub flags: u16,
-    pub configure_pcm: extern "C" fn(
-        ctx: *mut core::ffi::c_void,
-        sample_rate: u32,
-        channels: u8,
-        bits_per_sample: u8,
-    ) -> i32,
-    pub submit_dma_period:
-        extern "C" fn(ctx: *mut core::ffi::c_void, buf_phys: u64, frames: u32) -> i32,
-    pub capture_dma_period:
-        extern "C" fn(ctx: *mut core::ffi::c_void, buf_phys: u64, frames: u32) -> i32,
-    pub set_playback_state: extern "C" fn(ctx: *mut core::ffi::c_void, running: u8) -> i32,
+    pub configure_pcm: AudioConfigurePcmFn,
+    pub submit_dma_period: AudioDmaPeriodFn,
+    pub capture_dma_period: AudioDmaPeriodFn,
+    pub set_playback_state: AudioSetPlaybackStateFn,
     pub ctx: *mut core::ffi::c_void,
     pub _reserved: [u64; 4],
 }
@@ -2594,6 +3024,25 @@ impl AudioDeviceOps {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+pub type DisplayGetScanoutFn = extern "sysv64" fn(ctx: *mut core::ffi::c_void, out_fb: *mut FbInfo) -> i32;
+#[cfg(not(target_arch = "x86_64"))]
+pub type DisplayGetScanoutFn = extern "C" fn(ctx: *mut core::ffi::c_void, out_fb: *mut FbInfo) -> i32;
+
+#[cfg(target_arch = "x86_64")]
+pub type DisplayModesetFn =
+    extern "sysv64" fn(ctx: *mut core::ffi::c_void, width: u32, height: u32, bpp: u32) -> i32;
+#[cfg(not(target_arch = "x86_64"))]
+pub type DisplayModesetFn =
+    extern "C" fn(ctx: *mut core::ffi::c_void, width: u32, height: u32, bpp: u32) -> i32;
+
+#[cfg(target_arch = "x86_64")]
+pub type DisplaySubmitCmdBufFn =
+    extern "sysv64" fn(ctx: *mut core::ffi::c_void, cmd_ptr: *const u8, cmd_len: usize) -> i32;
+#[cfg(not(target_arch = "x86_64"))]
+pub type DisplaySubmitCmdBufFn =
+    extern "C" fn(ctx: *mut core::ffi::c_void, cmd_ptr: *const u8, cmd_len: usize) -> i32;
+
 /// Standardized Display / GPU VTable (`DisplayDeviceOps`: GOP Framebuffer, VirtIO-GPU, Modesetting).
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -2606,11 +3055,9 @@ pub struct DisplayDeviceOps {
     pub pixel_format: u32,
     pub fb_phys_addr: u64,
     pub fb_size_bytes: u64,
-    pub get_scanout: extern "C" fn(ctx: *mut core::ffi::c_void, out_fb: *mut FbInfo) -> i32,
-    pub modeset:
-        extern "C" fn(ctx: *mut core::ffi::c_void, width: u32, height: u32, bpp: u32) -> i32,
-    pub submit_cmd_buf:
-        extern "C" fn(ctx: *mut core::ffi::c_void, cmd_ptr: *const u8, cmd_len: usize) -> i32,
+    pub get_scanout: DisplayGetScanoutFn,
+    pub modeset: DisplayModesetFn,
+    pub submit_cmd_buf: DisplaySubmitCmdBufFn,
     pub ctx: *mut core::ffi::c_void,
     pub _reserved: [u64; 4],
 }
@@ -2701,6 +3148,14 @@ pub mod PowerActionFlags {
 
 /// Lifecycle hook invoked on every active driver device class prior to/after a power transition
 /// so caches flush, DMA engines halt cleanly, and suspend/resume state is synchronized.
+#[cfg(target_arch = "x86_64")]
+pub type PowerStateChangeFn = extern "sysv64" fn(
+    ctx: *mut core::ffi::c_void,
+    driver_id: u32,
+    action: u32,
+    target_state: u32,
+) -> i32;
+#[cfg(not(target_arch = "x86_64"))]
 pub type PowerStateChangeFn = extern "C" fn(
     ctx: *mut core::ffi::c_void,
     driver_id: u32,
@@ -2709,6 +3164,14 @@ pub type PowerStateChangeFn = extern "C" fn(
 ) -> i32;
 
 /// Unified Power VTable hardware transition callback (`PowerOff`, `Sleep`, `Restart`).
+#[cfg(target_arch = "x86_64")]
+pub type PowerTriggerFn = extern "sysv64" fn(
+    ctx: *mut core::ffi::c_void,
+    action: u32,
+    acpi_rsdp_or_dtb: u64,
+    flags: u32,
+) -> i32;
+#[cfg(not(target_arch = "x86_64"))]
 pub type PowerTriggerFn = extern "C" fn(
     ctx: *mut core::ffi::c_void,
     action: u32,
@@ -2717,6 +3180,10 @@ pub type PowerTriggerFn = extern "C" fn(
 ) -> i32;
 
 /// Broadcasts `on_power_state_change` across all dynamically-assigned active `driver_id`s.
+#[cfg(target_arch = "x86_64")]
+pub type PowerNotifyDriversFn =
+    extern "sysv64" fn(ctx: *mut core::ffi::c_void, action: u32, target_state: u32) -> i32;
+#[cfg(not(target_arch = "x86_64"))]
 pub type PowerNotifyDriversFn =
     extern "C" fn(ctx: *mut core::ffi::c_void, action: u32, target_state: u32) -> i32;
 
@@ -2736,6 +3203,16 @@ fn invoke_reserved_power_hook(
     hook(ctx, driver_id, action, target_state)
 }
 
+#[cfg(target_arch = "x86_64")]
+extern "sysv64" fn nop_power_trigger(
+    _ctx: *mut core::ffi::c_void,
+    _action: u32,
+    _acpi_rsdp_or_dtb: u64,
+    _flags: u32,
+) -> i32 {
+    AbiStatus::UnsupportedOp as i32
+}
+#[cfg(not(target_arch = "x86_64"))]
 extern "C" fn nop_power_trigger(
     _ctx: *mut core::ffi::c_void,
     _action: u32,
@@ -2745,6 +3222,15 @@ extern "C" fn nop_power_trigger(
     AbiStatus::UnsupportedOp as i32
 }
 
+#[cfg(target_arch = "x86_64")]
+extern "sysv64" fn nop_power_notify(
+    _ctx: *mut core::ffi::c_void,
+    _action: u32,
+    _target_state: u32,
+) -> i32 {
+    AbiStatus::Ok as i32
+}
+#[cfg(not(target_arch = "x86_64"))]
 extern "C" fn nop_power_notify(
     _ctx: *mut core::ffi::c_void,
     _action: u32,
@@ -2753,6 +3239,16 @@ extern "C" fn nop_power_notify(
     AbiStatus::Ok as i32
 }
 
+#[cfg(target_arch = "x86_64")]
+extern "sysv64" fn nop_power_state_change(
+    _ctx: *mut core::ffi::c_void,
+    _driver_id: u32,
+    _action: u32,
+    _target_state: u32,
+) -> i32 {
+    AbiStatus::Ok as i32
+}
+#[cfg(not(target_arch = "x86_64"))]
 extern "C" fn nop_power_state_change(
     _ctx: *mut core::ffi::c_void,
     _driver_id: u32,
@@ -2869,7 +3365,7 @@ impl DevIoctlRequest {
 pub mod driver_base {
     use super::{
         AbiStatus, CapPerm, CapabilityToken, DriverHandle, IrqHandlerFn, KernelServiceVTable,
-        SubsystemKind,
+        SubsystemKind, UNIVERSAL_MMIO_BASE,
     };
     use core::alloc::{GlobalAlloc, Layout};
     use core::cell::UnsafeCell;
@@ -2891,9 +3387,34 @@ pub mod driver_base {
             Self { base: 0, size: 0, perms: 0 }
         }
 
+        /// Constructs an `MmioRegion` from a `CapabilityToken`.
+        /// For user-mode drivers, passing `mapped_virt == 0` on an active capability token
+        /// defaults to `UNIVERSAL_MMIO_BASE` (`0x0000_1000_0000`).
         #[inline]
         pub const fn from_token(token: &CapabilityToken, mapped_virt: u64) -> Self {
-            let base = if mapped_virt != 0 { mapped_virt } else { token.mmio_base };
+            let base = if mapped_virt != 0 {
+                mapped_virt
+            } else if token.active != 0 && token.mmio_size > 0 {
+                (UNIVERSAL_MMIO_BASE as u64).saturating_add(token.mmio_base & 0xFFF)
+            } else {
+                token.mmio_base
+            };
+            Self {
+                base,
+                size: token.mmio_size,
+                perms: token.perms,
+            }
+        }
+
+        /// Constructs a user-mode `MmioRegion` bound unconditionally to `UNIVERSAL_MMIO_BASE`
+        /// (`0x0000_1000_0000`).
+        #[inline]
+        pub const fn from_user_token(token: &CapabilityToken) -> Self {
+            let base = if token.active != 0 {
+                (UNIVERSAL_MMIO_BASE as u64).saturating_add(token.mmio_base & 0xFFF)
+            } else {
+                0
+            };
             Self {
                 base,
                 size: token.mmio_size,
@@ -3067,26 +3588,43 @@ pub mod driver_base {
 
         #[inline]
         pub fn alloc_dma(&self, size: usize, align: usize, out_phys: &mut u64) -> *mut u8 {
-            let Some(vt) = self.get() else {
+            if let Some(vt) = self.get() {
+                return (vt.alloc_dma)(size, align, out_phys as *mut u64);
+            }
+            let rc = crate::arch_syscall(
+                crate::SYS_DMA_ALLOC,
+                size as u64,
+                align as u64,
+                (out_phys as *mut u64) as u64,
+            );
+            if rc <= 0 && rc >= -64 {
                 *out_phys = 0;
                 return null_mut();
-            };
-            (vt.alloc_dma)(size, align, out_phys as *mut u64)
+            }
+            rc as usize as *mut u8
         }
 
         #[inline]
         pub fn free_dma(&self, ptr: *mut u8, size: usize) -> i32 {
-            let Some(vt) = self.get() else {
-                return AbiStatus::UnsupportedOp as i32;
-            };
-            (vt.free_dma)(ptr, size)
+            if let Some(vt) = self.get() {
+                return (vt.free_dma)(ptr, size);
+            }
+            crate::arch_syscall(6, ptr as u64, size as u64, 0) as i32
         }
 
         #[inline]
         pub fn map_mmio(&self, token: &CapabilityToken) -> Option<MmioRegion> {
-            let vt = self.get()?;
             let mut virt: u64 = 0;
-            let rc = (vt.map_mmio)(token as *const CapabilityToken, &mut virt as *mut u64);
+            let rc = if let Some(vt) = self.get() {
+                (vt.map_mmio)(token as *const CapabilityToken, &mut virt as *mut u64)
+            } else {
+                crate::arch_syscall(
+                    crate::SYS_MAP_MMIO,
+                    token as *const CapabilityToken as u64,
+                    &mut virt as *mut u64 as u64,
+                    0,
+                ) as i32
+            };
             if rc != AbiStatus::Ok as i32 || virt == 0 {
                 return None;
             }
@@ -3109,18 +3647,19 @@ pub mod driver_base {
 
         #[inline]
         pub fn sleep_ns(&self, nanoseconds: u64) -> i32 {
-            let Some(vt) = self.get() else {
-                return AbiStatus::UnsupportedOp as i32;
-            };
-            (vt.sleep_ns)(nanoseconds)
+            if let Some(vt) = self.get() {
+                return (vt.sleep_ns)(nanoseconds);
+            }
+            crate::arch_syscall(crate::SYS_YIELD, nanoseconds, 0, 0) as i32
         }
 
         #[inline]
         pub fn klog(&self, level: u32, msg: &[u8]) -> i32 {
-            let Some(vt) = self.get() else {
-                return AbiStatus::UnsupportedOp as i32;
-            };
-            (vt.klog)(level, msg.as_ptr(), msg.len())
+            if let Some(vt) = self.get() {
+                return (vt.klog)(level, msg.as_ptr(), msg.len());
+            }
+            crate::arch_syscall(crate::SYS_KLOG, level as u64, msg.as_ptr() as u64, msg.len() as u64)
+                as i32
         }
 
         #[inline]
@@ -3133,6 +3672,21 @@ pub mod driver_base {
                 (ops as *const T).cast::<c_void>(),
                 core::mem::size_of::<T>() as u32,
             )
+        }
+
+        #[inline]
+        pub fn port_in8(&self, port: u16) -> Option<u8> {
+            let rc = crate::arch_syscall(crate::SYS_PORT_IO, port as u64, 0, 0);
+            if rc < 0 {
+                None
+            } else {
+                Some((rc & 0xFF) as u8)
+            }
+        }
+
+        #[inline]
+        pub fn port_out8(&self, port: u16, val: u8) -> bool {
+            crate::arch_syscall(crate::SYS_PORT_IO, port as u64, 1, val as u64) >= 0
         }
     }
 
@@ -3562,6 +4116,54 @@ macro_rules! ak_driver_base {
         #[allow(dead_code)]
         fn ak_dma_allocator_ref() -> &'static $crate::driver_base::DmaPoolAllocator {
             &DRV_DMA_ALLOC
+        }
+
+        /// Unified user-space syscall gate across x86_64 (`syscall`), AArch64 (`svc #0`),
+        /// and RISC-V 64 (`ecall`).
+        #[inline(always)]
+        #[allow(dead_code)]
+        pub fn ak_syscall(id: usize, arg0: u64, arg1: u64, arg2: u64) -> isize {
+            $crate::arch_syscall(id, arg0, arg1, arg2)
+        }
+
+        /// Reads a 32-bit device register at `UNIVERSAL_MMIO_BASE + offset`.
+        #[inline(always)]
+        #[allow(dead_code)]
+        pub fn ak_mmio_read32(offset: usize) -> u32 {
+            let addr = $crate::UNIVERSAL_MMIO_BASE.wrapping_add(offset) as *const u32;
+            // SAFETY: Uniform user-mode MMIO window mapped by kernel MMU at `UNIVERSAL_MMIO_BASE`.
+            unsafe { core::ptr::read_volatile(addr) }
+        }
+
+        /// Writes a 32-bit device register at `UNIVERSAL_MMIO_BASE + offset`.
+        #[inline(always)]
+        #[allow(dead_code)]
+        pub fn ak_mmio_write32(offset: usize, val: u32) {
+            let addr = $crate::UNIVERSAL_MMIO_BASE.wrapping_add(offset) as *mut u32;
+            // SAFETY: Uniform user-mode MMIO window mapped by kernel MMU at `UNIVERSAL_MMIO_BASE`.
+            unsafe { core::ptr::write_volatile(addr, val) };
+        }
+
+        /// Allocates automatically cache-coherent DMA memory via `KSVC` or `SYS_DMA_ALLOC`.
+        #[inline]
+        #[allow(dead_code)]
+        pub fn ak_dma_alloc(size: usize, align: usize, out_phys: &mut u64) -> *mut u8 {
+            KSVC.alloc_dma(size, align, out_phys)
+        }
+
+        /// Reads an 8-bit legacy I/O port through the kernel `SYS_PORT_IO` syscall gate.
+        #[inline(always)]
+        #[allow(dead_code)]
+        pub fn ak_port_in8(port: u16) -> u8 {
+            let rc = ak_syscall($crate::SYS_PORT_IO, port as u64, 0, 0);
+            if rc < 0 { 0xFF } else { (rc & 0xFF) as u8 }
+        }
+
+        /// Writes an 8-bit legacy I/O port through the kernel `SYS_PORT_IO` syscall gate.
+        #[inline(always)]
+        #[allow(dead_code)]
+        pub fn ak_port_out8(port: u16, val: u8) -> bool {
+            ak_syscall($crate::SYS_PORT_IO, port as u64, 1, val as u64) >= 0
         }
 
         #[cfg(not(test))]

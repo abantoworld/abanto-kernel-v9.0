@@ -41,9 +41,12 @@ use crate::xml_ui::{
     XmlDesktopSpec, XmlDrawNode, XmlLauncherSpec, XmlPanelSpec, XmlTagKind, MAX_XML_ACTIONS,
 };
 use abanto_abi::{
-    CapPerm, DeviceClass, DeviceEvent, DriverHandle, FbInfo, IpcMessage, IsaKind,
-    KernelTelemetryView, PowerAction, PowerState, SpscRing, ABI_OP_ATTACH_APP_SURFACE,
-    ABI_OP_POWER_STATE, APP_IPC_OP_NAV_URL, APP_IPC_OP_THEME_CYCLE, APP_IPC_OP_VFS_SYNC,
+    apm_pack_name24, apm_unpack_name24, CapPerm, DesktopShortcutEntry, DeviceClass, DeviceEvent,
+    DriverHandle, FbInfo, IpcMessage, IsaKind, KernelTelemetryView, PowerAction, PowerState,
+    SpscRing, ABI_OP_ATTACH_APP_SURFACE, ABI_OP_POWER_STATE, APM_FLAG_APP,
+    APM_FLAG_CREATE_SHORTCUT, APM_FLAG_DRIVER, APM_FLAG_SHORTCUT_REMOVE, APM_IPC_OP_INSTALL,
+    APM_IPC_OP_SHORTCUT_UPDATE, APM_MAX_SHORTCUTS, APP_IPC_OP_LAUNCH_APP,
+    APP_IPC_OP_LAUNCH_WIZARD, APP_IPC_OP_NAV_URL, APP_IPC_OP_THEME_CYCLE, APP_IPC_OP_VFS_SYNC,
     HID_OP_HEARTBEAT, HID_OP_HOTPLUG, HID_OP_KEY, HID_OP_MOUSE, HID_OP_SCROLL, HID_OP_TOUCHPAD,
     INVALID_DRIVER_ID, KEY_EXT_BACKSPACE, KEY_EXT_DOWN, KEY_EXT_ENTER, KEY_EXT_ESC, KEY_EXT_UP,
     KEY_MOD_ALT, KEY_MOD_CTRL, MAX_DRIVER_SLOTS, MAX_TELEMETRY_NODES,
@@ -229,6 +232,92 @@ struct CompositorState {
     wm: WindowManager,
     personalize: PersonalizeState,
     trash: TrashRegistry,
+    wizard: SetupWizardState,
+    ctx_menu: DesktopContextMenu,
+    shortcuts: [DesktopShortcutEntry; APM_MAX_SHORTCUTS],
+    selected_shortcut: i8,
+    last_icon_click_idx: i8,
+    last_icon_click_tick: u64,
+}
+
+#[derive(Clone, Copy)]
+struct SetupWizardState {
+    open: bool,
+    step: u8, // 1=Welcome, 2=Permissions & Options, 3=Installing, 4=Finish
+    is_driver: bool,
+    create_shortcut: bool,
+    progress_pct: u8,
+    size_bytes: u32,
+    required_caps: u32,
+    name_len: u8,
+    name: [u8; 24],
+    install_dispatched: bool,
+}
+
+impl SetupWizardState {
+    const fn closed() -> Self {
+        Self {
+            open: false,
+            step: 1,
+            is_driver: false,
+            create_shortcut: true,
+            progress_pct: 0,
+            size_bytes: 0,
+            required_caps: 0,
+            name_len: 0,
+            name: [0; 24],
+            install_dispatched: false,
+        }
+    }
+
+    fn open_for(&mut self, name: &[u8], flags: u32, size_bytes: u32, required_caps: u32) {
+        let n = name.len().min(24);
+        let is_drv = (flags & APM_FLAG_DRIVER) != 0;
+        self.open = true;
+        self.step = 1;
+        self.is_driver = is_drv;
+        self.create_shortcut = !is_drv || (flags & APM_FLAG_CREATE_SHORTCUT) != 0;
+        self.progress_pct = 0;
+        self.size_bytes = size_bytes.max(16384);
+        self.required_caps = if required_caps != 0 { required_caps } else if is_drv { 0x07 } else { 0x0F };
+        self.name = [0; 24];
+        self.name[..n].copy_from_slice(&name[..n]);
+        self.name_len = n as u8;
+        self.install_dispatched = false;
+    }
+
+    fn name_bytes(&self) -> &[u8] {
+        &self.name[..(self.name_len as usize).min(24)]
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DesktopContextMenu {
+    open: bool,
+    x: i32,
+    y: i32,
+    target_is_shortcut: bool,
+    target_idx: i8,
+    target_len: u8,
+    target_name: [u8; 24],
+}
+
+impl DesktopContextMenu {
+    const fn closed() -> Self {
+        Self {
+            open: false,
+            x: 0,
+            y: 0,
+            target_is_shortcut: false,
+            target_idx: -1,
+            target_len: 0,
+            target_name: [0; 24],
+        }
+    }
+
+    fn name_bytes(&self) -> &[u8] {
+        &self.target_name[..(self.target_len as usize).min(24)]
+    }
 }
 
 struct SyncCompositor(UnsafeCell<CompositorState>);
@@ -272,7 +361,171 @@ static COMP: SyncCompositor = SyncCompositor(UnsafeCell::new(CompositorState {
     wm: WindowManager::new(),
     personalize: PersonalizeState::new(),
     trash: TrashRegistry::new(),
+    wizard: SetupWizardState::closed(),
+    ctx_menu: DesktopContextMenu::closed(),
+    shortcuts: [DesktopShortcutEntry::empty(); APM_MAX_SHORTCUTS],
+    selected_shortcut: -1,
+    last_icon_click_idx: -1,
+    last_icon_click_tick: 0,
 }));
+
+fn names_eq_ci_gui(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < a.len() {
+        if a[i].to_ascii_lowercase() != b[i].to_ascii_lowercase() {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn upsert_desktop_shortcut(st: &mut CompositorState, name: &[u8], icon_kind: u8, flags: u32) {
+    if name.is_empty() {
+        return;
+    }
+    let nlen = name.len().min(24);
+    let mut free_slot: Option<usize> = None;
+    let mut i = 0usize;
+    while i < APM_MAX_SHORTCUTS {
+        let s = &mut st.shortcuts[i];
+        if s.active != 0 && names_eq_ci_gui(s.name_bytes(), &name[..nlen]) {
+            s.icon_kind = icon_kind;
+            s.flags = flags;
+            st.wm.damage.mark_full();
+            return;
+        }
+        if s.active == 0 && free_slot.is_none() {
+            free_slot = Some(i);
+        }
+        i += 1;
+    }
+    if let Some(slot) = free_slot {
+        let mut s = DesktopShortcutEntry::empty();
+        s.active = 1;
+        s.icon_kind = icon_kind;
+        s.name_len = nlen as u8;
+        s.flags = flags;
+        s.name[..nlen].copy_from_slice(&name[..nlen]);
+        st.shortcuts[slot] = s;
+        st.wm.damage.mark_full();
+    }
+}
+
+fn remove_desktop_shortcut(st: &mut CompositorState, name: &[u8]) {
+    if name.is_empty() {
+        return;
+    }
+    let nlen = name.len().min(24);
+    let mut i = 0usize;
+    while i < APM_MAX_SHORTCUTS {
+        if st.shortcuts[i].active != 0 && names_eq_ci_gui(st.shortcuts[i].name_bytes(), &name[..nlen]) {
+            st.shortcuts[i] = DesktopShortcutEntry::empty();
+            st.wm.damage.mark_full();
+        }
+        i += 1;
+    }
+}
+
+fn dynamic_shortcut_rect(st: &CompositorState, sh: i32, ph: i32, order_idx: usize) -> Rect {
+    let base_idx = st.desktop_spec.icon_count + order_idx;
+    desktop_icon_rect(&st.desktop_spec, sh, ph, base_idx)
+}
+
+fn wizard_dialog_rect(sw: i32, sh: i32) -> Rect {
+    let w = 420.min(sw - 40).max(280);
+    let h = 256.min(sh - 60).max(200);
+    Rect::new((sw - w) / 2, (sh - h) / 2, w, h)
+}
+
+fn push_gui_apm_ipc(opcode: u32, flags: u32, size_bytes: u32, required_caps: u32, name: &[u8]) {
+    let mut msg = IpcMessage::empty();
+    msg.src_pid = 3;
+    msg.dst_pid = 1;
+    msg.opcode = opcode;
+    msg.arg0 = (flags as u64) | ((size_bytes as u64) << 32);
+    msg.arg1 = required_caps as u64;
+    msg.payload = apm_pack_name24(name);
+    let _ = IPC_TX_RING.push(msg);
+}
+
+fn launch_app_by_name(st: &mut CompositorState, name: &[u8]) {
+    let mut msg = IpcMessage::empty();
+    msg.src_pid = 3;
+    msg.dst_pid = 1;
+    msg.opcode = APP_IPC_OP_LAUNCH_APP;
+    msg.payload = apm_pack_name24(name);
+    let _ = IPC_TX_RING.push(msg);
+    if names_eq_ci_gui(name, b"terminal.aep") {
+        dispatch_app_action(st, b"app:terminal");
+    } else if names_eq_ci_gui(name, b"firefox.aep") {
+        dispatch_app_action(st, b"app:firefox");
+    } else if names_eq_ci_gui(name, b"filemanager.aep") {
+        dispatch_app_action(st, b"app:explorer");
+    } else {
+        let _ = st.wm.find_or_focus_kind(WindowKind::ApmCenter, st.personalize.shell);
+    }
+    st.wm.damage.mark_full();
+}
+
+fn handle_right_click(st: &mut CompositorState, px: i32, py: i32) {
+    let sh = st.height as i32;
+    let ph = st.panel_spec.height;
+    let mut menu = DesktopContextMenu::closed();
+    menu.open = true;
+    menu.x = px.clamp(8, (st.width as i32 - 176).max(8));
+    menu.y = py.clamp(8, (sh - 108).max(8));
+
+    // Check dynamic desktop shortcuts first
+    let mut ord = 0usize;
+    let mut i = 0usize;
+    while i < APM_MAX_SHORTCUTS {
+        let sc = &st.shortcuts[i];
+        if sc.active != 0 {
+            let r = dynamic_shortcut_rect(st, sh, ph, ord);
+            if r.contains(px, py) {
+                menu.target_is_shortcut = true;
+                menu.target_idx = i as i8;
+                menu.target_len = sc.name_len;
+                menu.target_name = sc.name;
+                st.ctx_menu = menu;
+                st.wm.damage.mark_full();
+                return;
+            }
+            ord += 1;
+        }
+        i += 1;
+    }
+
+    // Check built-in desktop icons
+    let cnt = st.desktop_spec.icon_count;
+    let mut bi = 0usize;
+    while bi < cnt {
+        let r = desktop_icon_rect(&st.desktop_spec, sh, ph, bi);
+        if r.contains(px, py) {
+            let lbl = &st.desktop_spec.icons[bi].label[..(st.desktop_spec.icons[bi].label_len as usize).min(24)];
+            let n = lbl.len().min(24);
+            menu.target_is_shortcut = false;
+            menu.target_idx = bi as i8;
+            menu.target_len = n as u8;
+            menu.target_name[..n].copy_from_slice(&lbl[..n]);
+            st.ctx_menu = menu;
+            st.wm.damage.mark_full();
+            return;
+        }
+        bi += 1;
+    }
+
+    // Blank desktop right-click targets currently selected shortcut or default app
+    let fallback = b"terminal.aep";
+    menu.target_len = fallback.len() as u8;
+    menu.target_name[..fallback.len()].copy_from_slice(fallback);
+    st.ctx_menu = menu;
+    st.wm.damage.mark_full();
+}
 
 fn refresh_tray_status_from_drivers(st: &mut CompositorState) {
     let mut usb = 0u8;
@@ -823,6 +1076,107 @@ fn handle_pointer_down(st: &mut CompositorState, px: i32, py: i32) {
     let sw = st.width as i32;
     let sh = st.height as i32;
 
+    // 0. Right-Click Desktop Context Menu (Open / Create Shortcut / Remove from Desktop)
+    if st.ctx_menu.open {
+        let mr = Rect::new(st.ctx_menu.x, st.ctx_menu.y, 168, 78);
+        if mr.contains(px, py) {
+            let row = ((py - mr.y - 6) / 22).clamp(0, 2);
+            let mut copy = [0u8; 24];
+            let nlen = (st.ctx_menu.target_len as usize).min(24);
+            copy[..nlen].copy_from_slice(&st.ctx_menu.target_name[..nlen]);
+            let is_sc = st.ctx_menu.target_is_shortcut;
+            let tidx = st.ctx_menu.target_idx;
+            st.ctx_menu.open = false;
+            if row == 0 {
+                // Open
+                if is_sc {
+                    launch_app_by_name(st, &copy[..nlen]);
+                } else if tidx >= 0 && (tidx as usize) < st.desktop_spec.icon_count {
+                    let mut act = [0u8; 24];
+                    let al = (st.desktop_spec.icons[tidx as usize].action_len as usize).min(24);
+                    act[..al].copy_from_slice(&st.desktop_spec.icons[tidx as usize].action[..al]);
+                    dispatch_app_action(st, &act[..al]);
+                } else {
+                    launch_app_by_name(st, &copy[..nlen]);
+                }
+            } else if row == 1 {
+                // Create Shortcut
+                upsert_desktop_shortcut(st, &copy[..nlen], 0, APM_FLAG_APP | APM_FLAG_CREATE_SHORTCUT);
+                push_gui_apm_ipc(
+                    APM_IPC_OP_SHORTCUT_UPDATE,
+                    APM_FLAG_APP | APM_FLAG_CREATE_SHORTCUT,
+                    0,
+                    0,
+                    &copy[..nlen],
+                );
+            } else {
+                // Remove from Desktop
+                remove_desktop_shortcut(st, &copy[..nlen]);
+                push_gui_apm_ipc(
+                    APM_IPC_OP_SHORTCUT_UPDATE,
+                    APM_FLAG_SHORTCUT_REMOVE,
+                    0,
+                    0,
+                    &copy[..nlen],
+                );
+            }
+            st.wm.damage.mark_full();
+            return;
+        }
+        st.ctx_menu.open = false;
+        st.wm.damage.mark_full();
+    }
+
+    // 0b. Windows-Style 4-Step Setup Wizard modal hit-test
+    if st.wizard.open {
+        let wr = wizard_dialog_rect(sw, sh);
+        if !wr.contains(px, py) {
+            return;
+        }
+        let close_r = Rect::new(wr.right() - 28, wr.y + 6, 20, 18);
+        let btn_cancel = Rect::new(wr.right() - 92, wr.bottom() - 34, 78, 24);
+        let btn_next = Rect::new(wr.right() - 180, wr.bottom() - 34, 80, 24);
+        let btn_back = Rect::new(wr.right() - 268, wr.bottom() - 34, 80, 24);
+        if close_r.contains(px, py) {
+            st.wizard.open = false;
+            st.wm.damage.mark_full();
+            return;
+        }
+        match st.wizard.step {
+            1 => {
+                if btn_cancel.contains(px, py) {
+                    st.wizard.open = false;
+                } else if btn_next.contains(px, py) {
+                    st.wizard.step = 2;
+                }
+            }
+            2 => {
+                let chk_r = Rect::new(wr.x + 20, wr.y + 152, wr.w - 40, 24);
+                if chk_r.contains(px, py) {
+                    st.wizard.create_shortcut = !st.wizard.create_shortcut;
+                } else if btn_back.contains(px, py) {
+                    st.wizard.step = 1;
+                } else if btn_next.contains(px, py) {
+                    st.wizard.step = 3;
+                    st.wizard.progress_pct = 15;
+                    st.wizard.install_dispatched = false;
+                } else if btn_cancel.contains(px, py) {
+                    st.wizard.open = false;
+                }
+            }
+            3 => {
+                // Installing step advances automatically in render/tick
+            }
+            _ => {
+                if btn_next.contains(px, py) || btn_cancel.contains(px, py) {
+                    st.wizard.open = false;
+                }
+            }
+        }
+        st.wm.damage.mark_full();
+        return;
+    }
+
     // 1. Command Palette hit-test
     if st.wm.palette.open {
         let ov = CommandPaletteState::overlay_rect(sw, sh);
@@ -1129,8 +1483,37 @@ fn handle_pointer_down(st: &mut CompositorState, px: i32, py: i32) {
             }
             idx += 1;
         }
-        if st.launcher.selected_desktop_icon != -1 {
+        // Check dynamic desktop shortcuts (created via Wizard / apm / context menu)
+        let mut ord = 0usize;
+        let mut si = 0usize;
+        while si < APM_MAX_SHORTCUTS {
+            if st.shortcuts[si].active != 0 {
+                let r = dynamic_shortcut_rect(st, sh, panel_h, ord);
+                if r.contains(px, py) {
+                    let is_dbl = st.selected_shortcut == si as i8
+                        || (st.last_icon_click_idx == (100 + si as i8)
+                            && st.heartbeat_ticks.wrapping_sub(st.last_icon_click_tick) <= 25);
+                    st.last_icon_click_idx = 100 + si as i8;
+                    st.last_icon_click_tick = st.heartbeat_ticks;
+                    if is_dbl {
+                        let mut copy = [0u8; 24];
+                        let nlen = (st.shortcuts[si].name_len as usize).min(24);
+                        copy[..nlen].copy_from_slice(&st.shortcuts[si].name[..nlen]);
+                        launch_app_by_name(st, &copy[..nlen]);
+                    } else {
+                        st.selected_shortcut = si as i8;
+                        st.launcher.selected_desktop_icon = -1;
+                        st.wm.damage.mark_full();
+                    }
+                    return;
+                }
+                ord += 1;
+            }
+            si += 1;
+        }
+        if st.launcher.selected_desktop_icon != -1 || st.selected_shortcut != -1 {
             st.launcher.selected_desktop_icon = -1;
+            st.selected_shortcut = -1;
             st.wm.damage.mark_full();
         }
     }
@@ -1165,7 +1548,11 @@ pub fn process_hid_ring(ring: &SpscRing<IpcMessage, 64>) -> bool {
             let buttons = ((msg.payload[0] >> 32) & 0xFF) as u8;
             let left_down = (buttons & 1) != 0;
             let prev_down = (st.prev_buttons & 1) != 0;
-            if left_down && !prev_down {
+            let right_down = (buttons & 2) != 0;
+            let prev_right = (st.prev_buttons & 2) != 0;
+            if right_down && !prev_right {
+                handle_right_click(st, st.cursor_x, st.cursor_y);
+            } else if left_down && !prev_down {
                 handle_pointer_down(st, st.cursor_x, st.cursor_y);
             } else if left_down && prev_down {
                 if let Some(slot) = st.wm.dragging_win {
@@ -1247,6 +1634,33 @@ pub fn process_hid_ring(ring: &SpscRing<IpcMessage, 64>) -> bool {
             dirty = true;
         } else if msg.opcode == APP_IPC_OP_VFS_SYNC || msg.opcode == APP_IPC_OP_NAV_URL {
             st.wm.damage.mark_full();
+            dirty = true;
+        } else if msg.opcode == APP_IPC_OP_LAUNCH_WIZARD {
+            let (nbuf, nlen) = apm_unpack_name24(msg.payload);
+            let flags = (msg.arg0 & 0xFFFF_FFFF) as u32;
+            let size_bytes = ((msg.arg0 >> 32) & 0xFFFF_FFFF) as u32;
+            let caps = (msg.arg1 & 0xFFFF_FFFF) as u32;
+            st.wizard.open_for(&nbuf[..nlen], flags, size_bytes, caps);
+            st.ctx_menu.open = false;
+            st.wm.damage.mark_full();
+            dirty = true;
+        } else if msg.opcode == APM_IPC_OP_INSTALL {
+            let (nbuf, nlen) = apm_unpack_name24(msg.payload);
+            let flags = (msg.arg0 & 0xFFFF_FFFF) as u32;
+            if (flags & APM_FLAG_CREATE_SHORTCUT) != 0 {
+                let icon_kind = if (flags & APM_FLAG_DRIVER) != 0 { 1 } else { 0 };
+                upsert_desktop_shortcut(st, &nbuf[..nlen], icon_kind, flags);
+                dirty = true;
+            }
+        } else if msg.opcode == APM_IPC_OP_SHORTCUT_UPDATE {
+            let (nbuf, nlen) = apm_unpack_name24(msg.payload);
+            let flags = (msg.arg0 & 0xFFFF_FFFF) as u32;
+            if (flags & APM_FLAG_SHORTCUT_REMOVE) != 0 {
+                remove_desktop_shortcut(st, &nbuf[..nlen]);
+            } else {
+                let icon_kind = if (flags & APM_FLAG_DRIVER) != 0 { 1 } else { 0 };
+                upsert_desktop_shortcut(st, &nbuf[..nlen], icon_kind, flags);
+            }
             dirty = true;
         } else if msg.opcode == HID_OP_KEY {
             let ch = (msg.arg0 & 0xFF) as u8;
@@ -2192,6 +2606,194 @@ fn draw_desktop_icons(fb: &FbInfo, st: &CompositorState) {
         }
         i += 1;
     }
+
+    // Dynamic Desktop Shortcuts created by Wizard / apm / context menu
+    let mut ord = 0usize;
+    let mut si = 0usize;
+    while si < APM_MAX_SHORTCUTS {
+        let sc = &st.shortcuts[si];
+        if sc.active != 0 {
+            let r = dynamic_shortcut_rect(st, sh, ph, ord);
+            let selected = st.selected_shortcut == si as i8;
+            if selected {
+                fill_rounded_rect_raw(fb, r, 5, st.desktop_spec.accent, 78);
+                stroke_rect_raw(fb, r, st.desktop_spec.accent);
+            }
+            let tile = Rect::new(r.x + (r.w - 40) / 2, r.y + 4, 40, 40);
+            let bg = if sc.icon_kind == 1 { 0xFF0F_3D3E } else { 0xFF1E_293B };
+            let bdr = if sc.icon_kind == 1 { 0xFF10_B981 } else { 0xFF38_BDF8 };
+            fill_rounded_rect_raw(fb, tile, 6, bg, 236);
+            stroke_rect_raw(fb, tile, bdr);
+            let badge: &[u8] = if sc.icon_kind == 1 { b"DRV" } else { b"APP" };
+            draw_centered_text(fb, tile, tile.y + 17, badge, st.desktop_spec.fg);
+            draw_centered_text(fb, r, r.y + 49, sc.name_bytes(), st.desktop_spec.fg);
+            ord += 1;
+        }
+        si += 1;
+    }
+}
+
+fn draw_setup_wizard(fb: &FbInfo, st: &mut CompositorState) {
+    if !st.wizard.open {
+        return;
+    }
+    let sw = fb.width as i32;
+    let sh = fb.height as i32;
+    let wr = wizard_dialog_rect(sw, sh);
+    fill_rounded_rect_raw(fb, wr, 8, 0xFF0F_172A, 248);
+    stroke_rect_raw(fb, wr, 0xFF38_BDF8);
+
+    // Title bar
+    fill_rect_raw(fb, Rect::new(wr.x + 1, wr.y + 1, wr.w - 2, 28), 0xFF1E_293B, 255);
+    draw_text_fit(fb, wr.x + 12, wr.y + 10, wr.w - 50, b"ABANTO Setup Wizard", 0xFFF8_FAFC);
+    let close_r = Rect::new(wr.right() - 28, wr.y + 6, 20, 18);
+    fill_rect_raw(fb, close_r, 0xFF99_1B1B, 255);
+    draw_centered_text(fb, close_r, close_r.y + 5, b"X", 0xFFF8_FAFC);
+
+    // Step indicator strip
+    let step_lbl: &[u8] = match st.wizard.step {
+        1 => b"Step 1/4: Welcome",
+        2 => b"Step 2/4: Permissions & Options",
+        3 => b"Step 3/4: Installing...",
+        _ => b"Step 4/4: Installation Complete",
+    };
+    draw_text_fit(fb, wr.x + 20, wr.y + 44, wr.w - 40, step_lbl, 0xFF38_BDF8);
+    fill_rect_raw(fb, Rect::new(wr.x + 20, wr.y + 62, wr.w - 40, 1), 0xFF33_4155, 255);
+
+    let pkg_type: &[u8] = if st.wizard.is_driver { b"Hardware Driver (.adm)" } else { b"Application (.aep)" };
+    let mut name_buf = [0u8; 40];
+    let nlen = (st.wizard.name_len as usize).min(24);
+    name_buf[..9].copy_from_slice(b"Package: ");
+    name_buf[9..9 + nlen].copy_from_slice(&st.wizard.name[..nlen]);
+
+    match st.wizard.step {
+        1 => {
+            draw_text_fit(fb, wr.x + 20, wr.y + 78, wr.w - 40, &name_buf[..9 + nlen], 0xFFF8_FAFC);
+            draw_text_fit(fb, wr.x + 20, wr.y + 100, wr.w - 40, pkg_type, 0xFF10_B981);
+            draw_text_fit(fb, wr.x + 20, wr.y + 122, wr.w - 40, b"Ready to verify ADM9/AEP9 signature & CRC32.", 0xFF94_A3B8);
+            let mut sz_txt = [0u8; 24];
+            sz_txt[..6].copy_from_slice(b"Size: ");
+            let mut kb = (st.wizard.size_bytes / 1024).max(1);
+            let mut digits = [0u8; 10];
+            let mut dc = 0usize;
+            while kb > 0 && dc < 10 {
+                digits[dc] = b'0' + (kb % 10) as u8;
+                kb /= 10;
+                dc += 1;
+            }
+            let mut pos = 6usize;
+            while dc > 0 {
+                dc -= 1;
+                sz_txt[pos] = digits[dc];
+                pos += 1;
+            }
+            sz_txt[pos] = b'K';
+            sz_txt[pos + 1] = b'B';
+            draw_text_fit(fb, wr.x + 20, wr.y + 144, wr.w - 40, &sz_txt[..pos + 2], 0xFFE2_E8F0);
+        }
+        2 => {
+            draw_text_fit(fb, wr.x + 20, wr.y + 78, wr.w - 40, b"Required Sandbox Capabilities:", 0xFFF8_FAFC);
+            let caps_line: &[u8] = if st.wizard.is_driver {
+                b"  MMIO_BASE (0x10000000) | DMA_COHERENT | IRQ_ACK"
+            } else {
+                b"  FB_PRESENT | IPC_SEND | IPC_RECV | AFS24_FS"
+            };
+            draw_text_fit(fb, wr.x + 20, wr.y + 100, wr.w - 40, caps_line, 0xFF10_B981);
+            draw_text_fit(fb, wr.x + 20, wr.y + 124, wr.w - 40, b"Isolated in Ring-3 / EL0 / U-Mode sandbox.", 0xFF94_A3B8);
+
+            // Mouse-clickable "Create a desktop shortcut" checkbox
+            let chk_box = Rect::new(wr.x + 20, wr.y + 154, 18, 18);
+            fill_rect_raw(fb, chk_box, if st.wizard.create_shortcut { 0xFF02_84C7 } else { 0xFF1E_293B }, 255);
+            stroke_rect_raw(fb, chk_box, 0xFF38_BDF8);
+            if st.wizard.create_shortcut {
+                draw_centered_text(fb, chk_box, chk_box.y + 5, b"X", 0xFFF8_FAFC);
+            }
+            draw_text_fit(fb, chk_box.right() + 10, wr.y + 158, wr.w - 72, b"Create a desktop shortcut", 0xFFF8_FAFC);
+        }
+        3 => {
+            // Advance live installation progress 0% -> 100%
+            if !st.wizard.install_dispatched {
+                let mut flags = if st.wizard.is_driver { APM_FLAG_DRIVER } else { APM_FLAG_APP };
+                if st.wizard.create_shortcut {
+                    flags |= APM_FLAG_CREATE_SHORTCUT;
+                }
+                let mut copy = [0u8; 24];
+                copy[..nlen].copy_from_slice(&st.wizard.name[..nlen]);
+                push_gui_apm_ipc(
+                    APM_IPC_OP_INSTALL,
+                    flags,
+                    st.wizard.size_bytes,
+                    st.wizard.required_caps,
+                    &copy[..nlen],
+                );
+                if st.wizard.create_shortcut {
+                    upsert_desktop_shortcut(st, &copy[..nlen], if st.wizard.is_driver { 1 } else { 0 }, flags);
+                }
+                st.wizard.install_dispatched = true;
+            }
+            draw_text_fit(fb, wr.x + 20, wr.y + 84, wr.w - 40, &name_buf[..9 + nlen], 0xFFF8_FAFC);
+            draw_text_fit(fb, wr.x + 20, wr.y + 108, wr.w - 40, b"Binding package in AFS24 & DriverStore...", 0xFF94_A3B8);
+            let bar = Rect::new(wr.x + 20, wr.y + 138, wr.w - 40, 20);
+            fill_rect_raw(fb, bar, 0xFF1E_293B, 255);
+            stroke_rect_raw(fb, bar, 0xFF38_BDF8);
+            let fill_w = ((bar.w - 4) * (st.wizard.progress_pct as i32)) / 100;
+            fill_rect_raw(fb, Rect::new(bar.x + 2, bar.y + 2, fill_w.max(0), bar.h - 4), 0xFF10_B981, 255);
+            if st.wizard.progress_pct < 100 {
+                st.wizard.progress_pct = st.wizard.progress_pct.saturating_add(17).min(100);
+                st.wm.damage.mark_full();
+            } else {
+                st.wizard.step = 4;
+                st.wm.damage.mark_full();
+            }
+        }
+        _ => {
+            draw_text_fit(fb, wr.x + 20, wr.y + 88, wr.w - 40, b"Installation Complete", 0xFF10_B981);
+            draw_text_fit(fb, wr.x + 20, wr.y + 114, wr.w - 40, &name_buf[..9 + nlen], 0xFFF8_FAFC);
+            let sc_note: &[u8] = if st.wizard.create_shortcut {
+                b"Desktop shortcut added and saved to AFS24."
+            } else {
+                b"Installed cleanly without desktop shortcut."
+            };
+            draw_text_fit(fb, wr.x + 20, wr.y + 140, wr.w - 40, sc_note, 0xFF94_A3B8);
+        }
+    }
+
+    // Bottom navigation buttons
+    fill_rect_raw(fb, Rect::new(wr.x + 1, wr.bottom() - 44, wr.w - 2, 43), 0xFF1E_293B, 255);
+    let btn_cancel = Rect::new(wr.right() - 92, wr.bottom() - 34, 78, 24);
+    let btn_next = Rect::new(wr.right() - 180, wr.bottom() - 34, 80, 24);
+    let btn_back = Rect::new(wr.right() - 268, wr.bottom() - 34, 80, 24);
+
+    if st.wizard.step == 2 {
+        fill_rounded_rect_raw(fb, btn_back, 4, 0xFF33_4155, 255);
+        draw_centered_text(fb, btn_back, btn_back.y + 8, b"< Back", 0xFFF8_FAFC);
+    }
+    if st.wizard.step == 1 || st.wizard.step == 2 {
+        let lbl: &[u8] = if st.wizard.step == 1 { b"Next >" } else { b"Install" };
+        fill_rounded_rect_raw(fb, btn_next, 4, 0xFF02_84C7, 255);
+        draw_centered_text(fb, btn_next, btn_next.y + 8, lbl, 0xFFF8_FAFC);
+        fill_rounded_rect_raw(fb, btn_cancel, 4, 0xFF33_4155, 255);
+        draw_centered_text(fb, btn_cancel, btn_cancel.y + 8, b"Cancel", 0xFFF8_FAFC);
+    } else if st.wizard.step == 4 {
+        fill_rounded_rect_raw(fb, btn_next, 4, 0xFF10_B981, 255);
+        draw_centered_text(fb, btn_next, btn_next.y + 8, b"Finish", 0xFF0F_172A);
+    }
+}
+
+fn draw_context_menu(fb: &FbInfo, st: &CompositorState) {
+    if !st.ctx_menu.open {
+        return;
+    }
+    let mr = Rect::new(st.ctx_menu.x, st.ctx_menu.y, 168, 78);
+    fill_rounded_rect_raw(fb, mr, 5, 0xFF0F_172A, 248);
+    stroke_rect_raw(fb, mr, 0xFF38_BDF8);
+    let items: [&[u8]; 3] = [b"Open", b"Create Shortcut", b"Remove from Desktop"];
+    let mut i = 0usize;
+    while i < 3 {
+        let ry = mr.y + 6 + (i as i32) * 22;
+        draw_text_fit(fb, mr.x + 12, ry + 6, mr.w - 20, items[i], 0xFFF8_FAFC);
+        i += 1;
+    }
 }
 
 fn task_action_window_kind(act: &[u8]) -> Option<WindowKind> {
@@ -2730,6 +3332,8 @@ pub fn render_desktop_with_telemetry(fb: &FbInfo, tel: &KernelTelemetryView) {
 
     draw_breeze_launcher(fb, st);
     draw_command_palette(fb, st);
+    draw_setup_wizard(fb, st);
+    draw_context_menu(fb, st);
 
     save_cursor_under(fb, st.cursor_x, st.cursor_y, &mut st.cursor_saved);
     st.cursor_saved_valid = 1;

@@ -13,19 +13,27 @@ mod trap;
 
 use abanto_abi::{
     driver_base::{DriverSlotInfo, DriverSlotTable},
-    ieee_crc32, AbiStatus, Akb9FatHeader, Akb9IrHeader, AppAbiOp, AppAbiRequest, AppSurfaceGrant,
-    AudioDeviceOps, BlockDeviceOps, BootHandoff, CapPerm, CapabilityToken, DevIoctlRequest,
-    DeviceClass, DeviceEvent, DeviceLifecycleState, DisplayDeviceOps, DriverAbiOp,
-    DriverAbiRequest, DriverHandle, FbInfo, GuiAbiHandshake, GuiSurfaceGrant, HidInputOps,
-    HotPlugEvent, HotPlugKind, IpcMessage, IrqHandlerFn, IsaKind, KernelServiceVTable,
-    KernelTelemetryView, LiveDeviceRegistry, MemRegion, NativeCacheHeader, NetDeviceOps, OsAbiOp,
-    OsAbiRequest, PciClass, PowerAction, PowerDeviceOps, SavedHardwareProfile, SpscRing,
-    SubsystemKind, TelemetryNodeSummary, UsbHostOps, VfsDirKind, VfsDirSnapshot,
-    ABANTO_ABI_VERSION, ABI_OP_ATTACH_APP_SURFACE, ABI_OP_POWER_STATE, ADM9_MAGIC, AEP9_MAGIC,
-    AOS9_MAGIC, APP_IPC_OP_VFS_SYNC, AUI9_MAGIC, CACHE_STATUS_HIT, CACHE_STATUS_READY,
-    DEV_IOCTL_POWER, GUI_ABI_VERSION, GUI_IPC_OP_POWER_EVENT, HID_OP_HOTPLUG, HID_OP_KEY,
-    HID_OP_MOUSE, HID_OP_SCROLL, HID_OP_TOUCHPAD, INVALID_DRIVER_ID, KEY_EXT_TAB, KEY_MOD_ALT,
-    MAX_DRIVER_SLOTS, MAX_HARDWARE_NODES, MAX_TELEMETRY_NODES,
+    apm_unpack_name24, ieee_crc32, AbiStatus, Akb9FatHeader, Akb9IrHeader, ApmControlRequest,
+    ApmOp, AppAbiOp, AppAbiRequest, AppSurfaceGrant, AudioDeviceOps, BlockDeviceOps, BootHandoff,
+    CapPerm, CapabilityToken, DevIoctlRequest, DeviceClass, DeviceEvent, DeviceLifecycleState,
+    DisplayDeviceOps, DriverAbiOp, DriverAbiRequest, DriverHandle, FbInfo, GuiAbiHandshake,
+    GuiSurfaceGrant, HidInputOps, HotPlugEvent, HotPlugKind, IpcMessage, IrqHandlerFn, IsaKind,
+    KernelServiceVTable, KernelTelemetryView, LiveDeviceRegistry, MemRegion, NativeCacheHeader,
+    NetDeviceOps, OsAbiOp, OsAbiRequest, PciClass, PowerAction, PowerDeviceOps,
+    SavedHardwareProfile, SpscRing, SubsystemKind, TelemetryNodeSummary, UsbHostOps, VfsDirKind,
+    VfsDirSnapshot, ABANTO_ABI_VERSION, ABI_OP_ATTACH_APP_SURFACE, ABI_OP_POWER_STATE, ADM9_MAGIC,
+    AEP9_MAGIC, AOS9_MAGIC, APM_FLAG_APP, APM_FLAG_CREATE_SHORTCUT, APM_FLAG_DRIVER,
+    APM_FLAG_DYNAMIC_LOAD, APM_FLAG_SHORTCUT_REMOVE, APM_IPC_OP_INFO, APM_IPC_OP_INSTALL,
+    APM_IPC_OP_LIST, APM_IPC_OP_REMOVE, APM_IPC_OP_SHORTCUT_UPDATE, APM_MAX_PACKAGES,
+    APP_IPC_OP_VFS_SYNC, AUI9_MAGIC, CACHE_STATUS_HIT, CACHE_STATUS_READY, DEV_IOCTL_POWER,
+    GUI_ABI_VERSION, GUI_IPC_OP_POWER_EVENT, HID_OP_HOTPLUG, HID_OP_KEY, HID_OP_MOUSE,
+    HID_OP_SCROLL, HID_OP_TOUCHPAD, INVALID_DRIVER_ID, KEY_EXT_TAB, KEY_MOD_ALT, MAX_DRIVER_SLOTS,
+    MAX_HARDWARE_NODES, MAX_TELEMETRY_NODES, UNIVERSAL_MMIO_BASE,
+};
+use trap::{
+    MAX_PERIPH_CLASSES, PERIPH_APP, PERIPH_AUDIO, PERIPH_GPU, PERIPH_GUI, PERIPH_HYBRID_INPUT,
+    PERIPH_I2C, PERIPH_NETWORK, PERIPH_OS, PERIPH_PS2, PERIPH_QUARANTINED, PERIPH_STORAGE,
+    PERIPH_USB,
 };
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
@@ -79,25 +87,8 @@ const R_RELATIVE: u32 = 3;
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")))]
 const R_RELATIVE: u32 = 0;
 
-#[cfg(target_arch = "x86_64")]
-type ModOsEntryFn = extern "sysv64" fn(*mut OsAbiRequest) -> i32;
-#[cfg(not(target_arch = "x86_64"))]
-type ModOsEntryFn = extern "C" fn(*mut OsAbiRequest) -> i32;
-
-#[cfg(target_arch = "x86_64")]
-type ModDrvEntryFn = extern "sysv64" fn(*mut DriverAbiRequest) -> i32;
-#[cfg(not(target_arch = "x86_64"))]
-type ModDrvEntryFn = extern "C" fn(*mut DriverAbiRequest) -> i32;
-
-#[cfg(target_arch = "x86_64")]
-type ModGuiEntryFn = extern "sysv64" fn(*const GuiAbiHandshake) -> i32;
-#[cfg(not(target_arch = "x86_64"))]
-type ModGuiEntryFn = extern "C" fn(*const GuiAbiHandshake) -> i32;
-
-#[cfg(target_arch = "x86_64")]
-type ModAppEntryFn = extern "sysv64" fn(*mut AppAbiRequest) -> i32;
-#[cfg(not(target_arch = "x86_64"))]
-type ModAppEntryFn = extern "C" fn(*mut AppAbiRequest) -> i32;
+// Module ABI signatures are invoked strictly via `trap::enter_user_mode_trampoline`
+// (`iretq` / `eret` / `sret`) through `invoke_module_user_mode` (zero direct `transmute` calls).
 
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -396,7 +387,6 @@ static NATIVE_CACHE_HDR: StaticCell<NativeCacheHeader> = StaticCell(UnsafeCell::
     header_crc32: 0,
 }));
 
-static GUI_EVENT_RING: SpscRing<IpcMessage, 64> = SpscRing::new();
 static MMAP_BUF: StaticCell<[u8; 65536]> = StaticCell(UnsafeCell::new([0u8; 65536]));
 static STORAGE_CAP: StaticCell<CapabilityToken> = StaticCell(UnsafeCell::new(CapabilityToken::empty()));
 
@@ -654,17 +644,7 @@ unsafe fn diag_segment(
     }
 }
 
-static GUI_HANDSHAKE: StaticCell<GuiAbiHandshake> = StaticCell(UnsafeCell::new(GuiAbiHandshake {
-    abi_version: 0,
-    frame_seq: 0,
-    surface: GuiSurfaceGrant {
-        cap: CapabilityToken::empty(),
-        fb: FbInfo::empty(),
-        hid_event_ring: core::ptr::null(),
-    },
-    telemetry: KernelTelemetryView::empty(),
-}));
-
+#[repr(C)]
 #[derive(Clone, Copy)]
 struct LoadedModule {
     entry: u64,
@@ -691,17 +671,20 @@ static CRITICAL_MAP_COUNT: StaticCell<usize> = StaticCell(UnsafeCell::new(0));
 static MODULES_VALIDATED: StaticCell<u8> = StaticCell(UnsafeCell::new(0));
 
 // Universal Dynamic MMU pre-allocated page-table pool (zero heap allocation post-EBS).
-const MMU_PT_POOL_PAGES: usize = 256; // 1 MiB for identity + HHDM page tables
+const MMU_PT_POOL_PAGES: usize = 256; // 1 MiB for identity + HHDM + universal MMIO page tables
 const HHDM_OFFSET_48: u64 = 0xFFFF_8000_0000_0000;
 const HHDM_OFFSET_57: u64 = 0xFF00_0000_0000_0000;
 #[cfg(target_arch = "riscv64")]
 const HHDM_OFFSET_SV39: u64 = 0xFFFF_FFC0_0000_0000;
 static MMU_PT_POOL_BASE: AtomicU64 = AtomicU64::new(0);
 static MMU_PT_POOL_SIZE: AtomicU64 = AtomicU64::new(0);
+static MMU_PT_POOL_USED: AtomicU64 = AtomicU64::new(0);
 static MMU_HHDM_ACTIVE: AtomicBool = AtomicBool::new(false);
 static MMU_HHDM_OFFSET: AtomicU64 = AtomicU64::new(0);
 static MMU_PAGE_TABLE_ROOT: AtomicU64 = AtomicU64::new(0);
 static MMU_HHDM_ROOT: AtomicU64 = AtomicU64::new(0);
+static UNIVERSAL_MMIO_MAPPED_PHYS: AtomicU64 = AtomicU64::new(0);
+static UNIVERSAL_MMIO_MAPPED_SIZE: AtomicU64 = AtomicU64::new(0);
 
 // Static fallback page-table pool for non-UEFI direct DTB boot (zero firmware allocator needed).
 #[repr(C, align(4096))]
@@ -709,26 +692,223 @@ struct DirectPtPool([u8; 64 * 4096]);
 static DIRECT_DTB_PT_POOL: StaticCell<DirectPtPool> =
     StaticCell(UnsafeCell::new(DirectPtPool([0u8; 64 * 4096])));
 
-// GUI-First non-blocking bring-up & per-class peripheral quarantine flags.
-const PERIPH_STORAGE: usize = 0;
-const PERIPH_NETWORK: usize = 1;
-const PERIPH_AUDIO: usize = 2;
-const PERIPH_GPU: usize = 3;
-const PERIPH_HYBRID_INPUT: usize = 4;
-const PERIPH_USB: usize = 5;
-const PERIPH_PS2: usize = 6;
-const PERIPH_I2C: usize = 7;
-const MAX_PERIPH_CLASSES: usize = 8;
-static PERIPH_QUARANTINED: [AtomicBool; MAX_PERIPH_CLASSES] = [
-    AtomicBool::new(false),
-    AtomicBool::new(false),
-    AtomicBool::new(false),
-    AtomicBool::new(false),
-    AtomicBool::new(false),
-    AtomicBool::new(false),
-    AtomicBool::new(false),
-    AtomicBool::new(false),
-];
+// Page-aligned User-Mode ABI Shared Arena, Sandbox Stack, and Syscall Trampoline Stub Page.
+// Kept strictly separate from Supervisor-only IDT/GDT/PT/Recovery pages.
+#[repr(C, align(4096))]
+struct UserStubPage([u8; 4096]);
+static USER_STUB_PAGE: StaticCell<UserStubPage> = StaticCell(UnsafeCell::new(UserStubPage([0u8; 4096])));
+static USER_STUBS_READY: AtomicBool = AtomicBool::new(false);
+
+const STUB_OFF_EXIT: usize = 0x000;
+const STUB_OFF_ALLOC_DMA: usize = 0x040;
+const STUB_OFF_FREE_DMA: usize = 0x080;
+const STUB_OFF_MAP_MMIO: usize = 0x0C0;
+const STUB_OFF_REG_IRQ: usize = 0x100;
+const STUB_OFF_SLEEP_NS: usize = 0x140;
+const STUB_OFF_KLOG: usize = 0x180;
+const STUB_OFF_REG_SUBSYS: usize = 0x1C0;
+const STUB_OFF_BLK_READ: usize = 0x200;
+const STUB_OFF_BLK_WRITE: usize = 0x240;
+
+const USER_SANDBOX_STACK_SLICE: usize = 16 * 1024;
+const USER_SANDBOX_STACK_BYTES: usize = 4 * USER_SANDBOX_STACK_SLICE;
+
+#[repr(C, align(4096))]
+struct UserSandboxStack([u8; USER_SANDBOX_STACK_BYTES]);
+static USER_SANDBOX_STACK: StaticCell<UserSandboxStack> =
+    StaticCell(UnsafeCell::new(UserSandboxStack([0u8; USER_SANDBOX_STACK_BYTES])));
+
+#[repr(C, align(4096))]
+struct UserSharedAbiArena {
+    gui_event_ring: SpscRing<IpcMessage, 64>,
+    drv_ring_hybrid: SpscRing<IpcMessage, 64>,
+    drv_ring_xhci: SpscRing<IpcMessage, 64>,
+    drv_ring_ps2: SpscRing<IpcMessage, 64>,
+    drv_ring_i2c: SpscRing<IpcMessage, 64>,
+    app_tx_ring: SpscRing<IpcMessage, 64>,
+    hid_report_buf: [u8; 16],
+    vfs_snapshot: VfsDirSnapshot,
+    last_telemetry: KernelTelemetryView,
+    gui_handshake: GuiAbiHandshake,
+    ksvc_vtable: KernelServiceVTable,
+    drv_req: DriverAbiRequest,
+    os_req: OsAbiRequest,
+    app_req: AppAbiRequest,
+    ioctl_req: DevIoctlRequest,
+    apm_req: ApmControlRequest,
+    profile_copy: SavedHardwareProfile,
+    cache_hdr_copy: NativeCacheHeader,
+    storage_cap_copy: CapabilityToken,
+}
+
+static USER_SHARED: StaticCell<UserSharedAbiArena> = StaticCell(UnsafeCell::new(UserSharedAbiArena {
+    gui_event_ring: SpscRing::new(),
+    drv_ring_hybrid: SpscRing::new(),
+    drv_ring_xhci: SpscRing::new(),
+    drv_ring_ps2: SpscRing::new(),
+    drv_ring_i2c: SpscRing::new(),
+    app_tx_ring: SpscRing::new(),
+    hid_report_buf: [0u8; 16],
+    vfs_snapshot: VfsDirSnapshot::empty(),
+    last_telemetry: KernelTelemetryView::empty(),
+    gui_handshake: GuiAbiHandshake {
+        abi_version: 0,
+        frame_seq: 0,
+        surface: GuiSurfaceGrant {
+            cap: CapabilityToken::empty(),
+            fb: FbInfo::empty(),
+            hid_event_ring: core::ptr::null(),
+        },
+        telemetry: KernelTelemetryView::empty(),
+    },
+    ksvc_vtable: KernelServiceVTable {
+        abi_version: ABANTO_ABI_VERSION,
+        struct_size: core::mem::size_of::<KernelServiceVTable>() as u32,
+        alloc_dma: ksvc_dummy_alloc_dma,
+        free_dma: ksvc_dummy_free_dma,
+        map_mmio: ksvc_dummy_map_mmio,
+        register_irq: ksvc_dummy_register_irq,
+        sleep_ns: ksvc_dummy_sleep_ns,
+        klog: ksvc_dummy_klog,
+        register_subsystem: ksvc_dummy_register_subsystem,
+        _reserved: [0; 4],
+    },
+    drv_req: DriverAbiRequest {
+        abi_version: GUI_ABI_VERSION,
+        op: 0,
+        result: 0,
+        bound_count: 0,
+        lba: 0,
+        buf_len: 0,
+        token: CapabilityToken::empty(),
+        hotplug: HotPlugEvent {
+            kind: HotPlugKind::PcieHotPlug,
+            attached: 0,
+            port_id: 0,
+            generation: 0,
+            token: CapabilityToken::empty(),
+        },
+        profile_ptr: core::ptr::null(),
+        hid_ring: core::ptr::null(),
+        buf_ptr: core::ptr::null(),
+        struct_size: core::mem::size_of::<DriverAbiRequest>() as u32,
+        _reserved: 0,
+        live_registry_ptr: core::ptr::null(),
+    },
+    os_req: OsAbiRequest {
+        abi_version: GUI_ABI_VERSION,
+        op: 0,
+        smp_cpu_count: 1,
+        _pad: [0; 3],
+        result: 0,
+        afs24_generation: 0,
+        active_procs: 0,
+        storage_cap: CapabilityToken::empty(),
+        profile_ptr: core::ptr::null(),
+        cache_ptr: core::ptr::null(),
+        block_write_addr: 0,
+        struct_size: core::mem::size_of::<OsAbiRequest>() as u32,
+        _reserved: 0,
+    },
+    app_req: AppAbiRequest {
+        abi_version: GUI_ABI_VERSION,
+        op: 0,
+        result: 0,
+        flags: 0,
+        key_char: 0,
+        key_mods: 0,
+        pointer_buttons: 0,
+        _pad0: 0,
+        pointer_x: 0,
+        pointer_y: 0,
+        scroll_dx: 0,
+        scroll_dy: 0,
+        theme_id: 0,
+        surface: AppSurfaceGrant {
+            cap: CapabilityToken::empty(),
+            pid: 0,
+            active_dir: 0,
+            _pad0: 0,
+            width: 0,
+            height: 0,
+            stride_px: 0,
+            pixels_ptr: core::ptr::null_mut(),
+            pixel_count: 0,
+            tx_ring: core::ptr::null(),
+        },
+        telemetry: core::ptr::null(),
+        vfs: core::ptr::null(),
+        struct_size: core::mem::size_of::<AppAbiRequest>() as u32,
+        _reserved: 0,
+        ext_keycode: 0,
+        _ext_pad: [0; 6],
+    },
+    ioctl_req: DevIoctlRequest::empty(),
+    apm_req: ApmControlRequest::empty(),
+    profile_copy: SavedHardwareProfile::empty(),
+    cache_hdr_copy: NativeCacheHeader {
+        magic: [0; 8],
+        isa_id: 0,
+        ir_crc32: 0,
+        profile_crc32: 0,
+        synth_bytes: 0,
+        flags: 0,
+        header_crc32: 0,
+    },
+    storage_cap_copy: CapabilityToken::empty(),
+}));
+
+#[derive(Clone, Copy)]
+struct DynamicModuleSlot {
+    active: u8,
+    is_driver: u8,
+    name_len: u8,
+    _pad: u8,
+    name: [u8; 24],
+    module: LoadedModule,
+}
+
+impl DynamicModuleSlot {
+    const fn empty() -> Self {
+        Self {
+            active: 0,
+            is_driver: 0,
+            name_len: 0,
+            _pad: 0,
+            name: [0; 24],
+            module: LoadedModule::empty(),
+        }
+    }
+}
+
+static DYNAMIC_MODULE_STORE: StaticCell<[DynamicModuleSlot; APM_MAX_PACKAGES]> =
+    StaticCell(UnsafeCell::new([DynamicModuleSlot::empty(); APM_MAX_PACKAGES]));
+
+#[inline]
+fn user_gui_event_ring() -> &'static SpscRing<IpcMessage, 64> {
+    unsafe { &(*USER_SHARED.0.get()).gui_event_ring }
+}
+#[inline]
+fn user_drv_ring_hybrid() -> &'static SpscRing<IpcMessage, 64> {
+    unsafe { &(*USER_SHARED.0.get()).drv_ring_hybrid }
+}
+#[inline]
+fn user_drv_ring_xhci() -> &'static SpscRing<IpcMessage, 64> {
+    unsafe { &(*USER_SHARED.0.get()).drv_ring_xhci }
+}
+#[inline]
+fn user_drv_ring_ps2() -> &'static SpscRing<IpcMessage, 64> {
+    unsafe { &(*USER_SHARED.0.get()).drv_ring_ps2 }
+}
+#[inline]
+fn user_drv_ring_i2c() -> &'static SpscRing<IpcMessage, 64> {
+    unsafe { &(*USER_SHARED.0.get()).drv_ring_i2c }
+}
+#[inline]
+fn user_app_tx_ring() -> &'static SpscRing<IpcMessage, 64> {
+    unsafe { &(*USER_SHARED.0.get()).app_tx_ring }
+}
+
 static EARLY_GUI_SHOWN: AtomicBool = AtomicBool::new(false);
 static GUI_POST_EARLY_FULL_SYNC: AtomicBool = AtomicBool::new(false);
 static HEADLESS_SERIAL_LOGGED: AtomicBool = AtomicBool::new(false);
@@ -820,13 +1000,10 @@ static DRV_GPU_MOD: StaticCell<LoadedModule> = StaticCell(UnsafeCell::new(Loaded
 static APP_TERM_MOD: StaticCell<LoadedModule> = StaticCell(UnsafeCell::new(LoadedModule::empty()));
 static APP_FF_MOD: StaticCell<LoadedModule> = StaticCell(UnsafeCell::new(LoadedModule::empty()));
 static APP_FM_MOD: StaticCell<LoadedModule> = StaticCell(UnsafeCell::new(LoadedModule::empty()));
+static CORE_OS_MOD: StaticCell<LoadedModule> = StaticCell(UnsafeCell::new(LoadedModule::empty()));
+static CORE_DRV_MOD: StaticCell<LoadedModule> = StaticCell(UnsafeCell::new(LoadedModule::empty()));
+static CORE_GUI_MOD: StaticCell<LoadedModule> = StaticCell(UnsafeCell::new(LoadedModule::empty()));
 
-static DRV_RING_HYBRID: SpscRing<IpcMessage, 64> = SpscRing::new();
-static DRV_RING_XHCI: SpscRing<IpcMessage, 64> = SpscRing::new();
-static DRV_RING_PS2: SpscRing<IpcMessage, 64> = SpscRing::new();
-static DRV_RING_I2C: SpscRing<IpcMessage, 64> = SpscRing::new();
-static APP_TX_RING: SpscRing<IpcMessage, 64> = SpscRing::new();
-static HID_REPORT_BUF: StaticCell<[u8; 16]> = StaticCell(UnsafeCell::new([0u8; 16]));
 static EMPTY_LIVE_REGISTRY: StaticCell<LiveDeviceRegistry> =
     StaticCell(UnsafeCell::new(LiveDeviceRegistry::empty()));
 static LIVE_REGISTRY_PTR: AtomicPtr<LiveDeviceRegistry> = AtomicPtr::new(null_mut());
@@ -834,8 +1011,6 @@ static PANIC_ST: AtomicPtr<EfiSystemTable> = AtomicPtr::new(null_mut());
 static BOOT_SERVICES_EXITED: AtomicBool = AtomicBool::new(false);
 static FOCUSED_APP_PID: AtomicU32 = AtomicU32::new(5);
 static PROFILE_SYNC_REQUESTED: AtomicBool = AtomicBool::new(false);
-static VFS_SNAPSHOT: StaticCell<VfsDirSnapshot> = StaticCell(UnsafeCell::new(VfsDirSnapshot::empty()));
-static LAST_TELEMETRY: StaticCell<KernelTelemetryView> = StaticCell(UnsafeCell::new(KernelTelemetryView::empty()));
 static APP_SURFACES_SENT: StaticCell<u8> = StaticCell(UnsafeCell::new(0));
 
 #[repr(C)]
@@ -897,12 +1072,15 @@ fn live_registry_ptr() -> *const LiveDeviceRegistry {
 
 #[inline]
 fn hid_report_buf_ptr() -> *mut u8 {
-    HID_REPORT_BUF.0.get().cast::<u8>()
+    unsafe { (*USER_SHARED.0.get()).hid_report_buf.as_mut_ptr() }
 }
 
-static APP_SURF_TERM: StaticCell<[u32; APP_SURF_PIXELS]> = StaticCell(UnsafeCell::new([0u32; APP_SURF_PIXELS]));
-static APP_SURF_FF: StaticCell<[u32; APP_SURF_PIXELS]> = StaticCell(UnsafeCell::new([0u32; APP_SURF_PIXELS]));
-static APP_SURF_FM: StaticCell<[u32; APP_SURF_PIXELS]> = StaticCell(UnsafeCell::new([0u32; APP_SURF_PIXELS]));
+#[repr(C, align(4096))]
+struct AppSurfaceBuf([u32; APP_SURF_PIXELS]);
+
+static APP_SURF_TERM: StaticCell<AppSurfaceBuf> = StaticCell(UnsafeCell::new(AppSurfaceBuf([0u32; APP_SURF_PIXELS])));
+static APP_SURF_FF: StaticCell<AppSurfaceBuf> = StaticCell(UnsafeCell::new(AppSurfaceBuf([0u32; APP_SURF_PIXELS])));
+static APP_SURF_FM: StaticCell<AppSurfaceBuf> = StaticCell(UnsafeCell::new(AppSurfaceBuf([0u32; APP_SURF_PIXELS])));
 
 static DRIVER_SLOTS: DriverSlotTable<MAX_DRIVER_SLOTS> = DriverSlotTable::new();
 static NODE_DRIVER_HANDLES: [AtomicU32; MAX_HARDWARE_NODES] =
@@ -951,15 +1129,173 @@ static SUBSYS_AUDIO_OPS: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut(
 static SUBSYS_DISPLAY_OPS: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static SUBSYS_POWER_OPS: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 
-#[cfg(target_arch = "x86_64")]
-type SysvBlockReadSectorsFn = extern "sysv64" fn(*mut c_void, u64, u32, *mut u8, usize) -> i32;
-#[cfg(not(target_arch = "x86_64"))]
-type SysvBlockReadSectorsFn = extern "C" fn(*mut c_void, u64, u32, *mut u8, usize) -> i32;
+#[inline]
+pub fn hhdm_or_ident(phys: u64) -> u64 {
+    if phys == 0 {
+        return 0;
+    }
+    if MMU_HHDM_ACTIVE.load(Ordering::Acquire) {
+        let off = MMU_HHDM_OFFSET.load(Ordering::Acquire);
+        if off != 0 && phys < off {
+            return off.saturating_add(phys);
+        }
+    }
+    phys
+}
 
-#[cfg(target_arch = "x86_64")]
-type SysvBlockWriteSectorsFn = extern "sysv64" fn(*mut c_void, u64, u32, *const u8, usize) -> i32;
-#[cfg(not(target_arch = "x86_64"))]
-type SysvBlockWriteSectorsFn = extern "C" fn(*mut c_void, u64, u32, *const u8, usize) -> i32;
+#[inline]
+fn emit_kernel_serial(handoff: &BootHandoff, msg: &[u8]) {
+    let base = if handoff.serial_addr_space == 1 {
+        hhdm_or_ident(handoff.serial_base)
+    } else {
+        handoff.serial_base
+    };
+    scan::emit_dynamic_serial(handoff.serial_addr_space, base, msg);
+}
+
+#[inline]
+fn user_stub_addr(offset: usize) -> u64 {
+    ensure_user_stubs_initialized();
+    let base = unsafe { (*USER_STUB_PAGE.0.get()).0.as_ptr() as u64 };
+    base.saturating_add(offset as u64)
+}
+
+fn ensure_user_stubs_initialized() {
+    if USER_STUBS_READY.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let page_ptr = unsafe { (*USER_STUB_PAGE.0.get()).0.as_mut_ptr() };
+    unsafe { write_bytes(page_ptr, 0, 4096) };
+
+    let stubs: [(usize, usize); 10] = [
+        (STUB_OFF_EXIT, trap::SYS_USER_RETURN),
+        (STUB_OFF_ALLOC_DMA, abanto_abi::SYS_DMA_ALLOC),
+        (STUB_OFF_FREE_DMA, trap::SYS_KSVC_FREE_DMA),
+        (STUB_OFF_MAP_MMIO, abanto_abi::SYS_MAP_MMIO),
+        (STUB_OFF_REG_IRQ, trap::SYS_KSVC_REG_IRQ),
+        (STUB_OFF_SLEEP_NS, abanto_abi::SYS_YIELD),
+        (STUB_OFF_KLOG, abanto_abi::SYS_KLOG),
+        (STUB_OFF_REG_SUBSYS, trap::SYS_KSVC_REG_SUBSYS),
+        (STUB_OFF_BLK_READ, trap::SYS_BLK_READ),
+        (STUB_OFF_BLK_WRITE, trap::SYS_BLK_WRITE),
+    ];
+
+    let mut i = 0usize;
+    while i < stubs.len() {
+        let (off, sys_id) = stubs[i];
+        let p = unsafe { page_ptr.add(off) };
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            if sys_id == trap::SYS_USER_RETURN {
+                // movsxd rdi, eax; xor eax, eax; syscall; ret
+                let code: [u8; 8] = [0x48, 0x63, 0xF8, 0x31, 0xC0, 0x0F, 0x05, 0xC3];
+                copy_nonoverlapping(code.as_ptr(), p, code.len());
+            } else {
+                // mov r10, rcx; mov eax, imm32; syscall; ret
+                let id_le = (sys_id as u32).to_le_bytes();
+                let code: [u8; 11] = [
+                    0x49, 0x89, 0xCA, 0xB8, id_le[0], id_le[1], id_le[2], id_le[3], 0x0F, 0x05,
+                    0xC3,
+                ];
+                copy_nonoverlapping(code.as_ptr(), p, code.len());
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            // movz x8, #sys_id; svc #0; ret
+            let insns: [u32; 3] = [
+                0xD280_0008 | (((sys_id as u32) & 0xFFFF) << 5),
+                0xD400_0001,
+                0xD65F_03C0,
+            ];
+            copy_nonoverlapping(insns.as_ptr().cast::<u8>(), p, 12);
+        }
+        #[cfg(target_arch = "riscv64")]
+        unsafe {
+            // addi a7, zero, sys_id; ecall; ret
+            let insns: [u32; 3] = [
+                0x0000_0893 | (((sys_id as u32) & 0xFFF) << 20),
+                0x0000_0073,
+                0x0000_8067,
+            ];
+            copy_nonoverlapping(insns.as_ptr().cast::<u8>(), p, 12);
+        }
+        i += 1;
+    }
+    synth::sync_code_cache(page_ptr as *const u8, 4096);
+}
+
+#[inline]
+fn sync_user_shared_profile(prof: &SavedHardwareProfile) -> *const SavedHardwareProfile {
+    let sh = unsafe { &mut *USER_SHARED.0.get() };
+    if sh.profile_copy.crc32 != prof.crc32 || sh.profile_copy.generation != prof.generation {
+        sh.profile_copy = *prof;
+    }
+    &sh.profile_copy as *const SavedHardwareProfile
+}
+
+#[inline]
+fn sync_user_shared_cache() -> *const NativeCacheHeader {
+    let sh = unsafe { &mut *USER_SHARED.0.get() };
+    sh.cache_hdr_copy = unsafe { *NATIVE_CACHE_HDR.0.get() };
+    &sh.cache_hdr_copy as *const NativeCacheHeader
+}
+
+/// Invokes a loaded ELF64 PIE module (`.adm`, `.aos`, `.aui`, `.aep`) strictly in
+/// non-privileged user mode (`Ring 3` / `EL0` / `U-mode`) via `trap::enter_user_mode_trampoline`.
+/// Never calls user modules directly via `core::mem::transmute`.
+fn invoke_module_user_mode(
+    entry: u64,
+    arg0: u64,
+    arg1: u64,
+    arg2: u64,
+    arg3: u64,
+    arg4: u64,
+    sandbox_slot: usize,
+) -> i32 {
+    if entry == 0 {
+        return AbiStatus::NullPointer as i32;
+    }
+    if sandbox_slot < trap::TOTAL_QUARANTINE_SLOTS && PERIPH_QUARANTINED[sandbox_slot].load(Ordering::Acquire) {
+        return AbiStatus::MissingProfileOrCap as i32;
+    }
+    ensure_user_stubs_initialized();
+    let exit_stub = user_stub_addr(STUB_OFF_EXIT);
+    let depth = trap::current_recovery_depth().min(3);
+    let stack_base = unsafe { (*USER_SANDBOX_STACK.0.get()).0.as_mut_ptr() as u64 };
+    let slice_top = stack_base.saturating_add(((depth + 1) * USER_SANDBOX_STACK_SLICE) as u64) & !0xF;
+
+    #[cfg(target_arch = "x86_64")]
+    let user_sp = {
+        let sp = slice_top.saturating_sub(8);
+        // SAFETY: Push user-mode exit stub return address onto 16-byte-aligned SysV stack top.
+        unsafe { write_volatile(sp as *mut u64, exit_stub) };
+        sp
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let user_sp = slice_top;
+
+    let frame = UserCallFrame {
+        entry,
+        user_sp,
+        a0: arg0,
+        a1: arg1,
+        a2: arg2,
+        a3: arg3,
+        a4: arg4,
+    };
+
+    #[cfg(target_arch = "x86_64")]
+    let rc = trap::enter_user_mode_trampoline(&frame, sandbox_slot);
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+    let rc = trap::enter_user_mode_trampoline(&frame, exit_stub, sandbox_slot);
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")))]
+    let rc = {
+        let _ = (frame, exit_stub);
+        AbiStatus::UnsupportedOp as i32
+    };
+    rc
+}
 
 fn ksvc_alloc_dma_impl(size: usize, align: usize, out_phys: *mut u64) -> *mut u8 {
     if size == 0 || out_phys.is_null() {
@@ -986,6 +1322,39 @@ fn ksvc_alloc_dma_impl(size: usize, align: usize, out_phys: *mut u64) -> *mut u8
             let ptr = aligned as *mut u8;
             unsafe {
                 write_bytes(ptr, 0, size);
+                #[cfg(target_arch = "x86_64")]
+                {
+                    let mut p = aligned & !63usize;
+                    let end = aligned.saturating_add(size);
+                    core::arch::asm!("mfence", options(nostack, preserves_flags));
+                    while p < end {
+                        core::arch::asm!(
+                            "clflush [{}]",
+                            in(reg) p,
+                            options(nostack, preserves_flags)
+                        );
+                        p = p.saturating_add(64);
+                    }
+                    core::arch::asm!("mfence", options(nostack, preserves_flags));
+                }
+                #[cfg(target_arch = "aarch64")]
+                {
+                    let mut p = aligned & !63usize;
+                    let end = aligned.saturating_add(size);
+                    while p < end {
+                        core::arch::asm!(
+                            "dc civac, {}",
+                            in(reg) p,
+                            options(nostack, preserves_flags)
+                        );
+                        p = p.saturating_add(64);
+                    }
+                    core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+                }
+                #[cfg(target_arch = "riscv64")]
+                {
+                    core::arch::asm!("fence rw, rw", options(nostack, preserves_flags));
+                }
                 *out_phys = aligned as u64;
             }
             return ptr;
@@ -1021,20 +1390,17 @@ fn ksvc_map_mmio_impl(token: *const CapabilityToken, out_virt: *mut u64) -> i32 
         unsafe { *out_virt = 0 };
         return AbiStatus::MissingProfileOrCap as i32;
     }
-    let handoff = unsafe { &(*SYNTH_CTX.0.get()).handoff };
-    // Dynamic universal MMU maps RAM, GOP (NC/WC), ECAM, and all discovered MMIO BARs (identity + HHDM).
-    let _mapped = is_addr_in_handoff_map(tok.mmio_base, handoff);
-    let _hhdm_ready = MMU_HHDM_ACTIVE.load(Ordering::Acquire)
-        && MMU_HHDM_OFFSET.load(Ordering::Acquire) != 0
-        && MMU_PAGE_TABLE_ROOT.load(Ordering::Acquire) != 0;
-    unsafe { *out_virt = tok.mmio_base };
+    let size = tok.mmio_size.max(4096);
+    let _ = map_device_mmio_universal(tok.mmio_base, size);
+    let ubase = (UNIVERSAL_MMIO_BASE as u64).saturating_add(tok.mmio_base & 0xFFF);
+    unsafe { *out_virt = ubase };
     AbiStatus::Ok as i32
 }
 
-fn ksvc_register_irq_impl(
+fn ksvc_register_irq_addr(
     token: *const CapabilityToken,
     irq_vector: u32,
-    handler: IrqHandlerFn,
+    handler_addr: usize,
     ctx: *mut c_void,
 ) -> i32 {
     if token.is_null() {
@@ -1053,7 +1419,7 @@ fn ksvc_register_irq_impl(
                 vector: irq_vector,
                 active: 1,
                 _pad: [0; 3],
-                handler_addr: handler as usize,
+                handler_addr,
                 ctx,
             };
             if was_new {
@@ -1065,6 +1431,15 @@ fn ksvc_register_irq_impl(
         i += 1;
     }
     AbiStatus::InvalidRingOrStorage as i32
+}
+
+fn ksvc_register_irq_impl(
+    token: *const CapabilityToken,
+    irq_vector: u32,
+    handler: IrqHandlerFn,
+    ctx: *mut c_void,
+) -> i32 {
+    ksvc_register_irq_addr(token, irq_vector, handler as usize, ctx)
 }
 
 fn ksvc_sleep_ns_impl(nanoseconds: u64) -> i32 {
@@ -1084,9 +1459,139 @@ fn ksvc_klog_impl(_level: u32, msg_ptr: *const u8, msg_len: usize) -> i32 {
     let bounded = msg_len.min(512);
     let msg = unsafe { core::slice::from_raw_parts(msg_ptr, bounded) };
     let sctx = unsafe { &*SYNTH_CTX.0.get() };
-    scan::emit_dynamic_serial(sctx.handoff.serial_addr_space, sctx.handoff.serial_base, msg);
-    scan::emit_dynamic_serial(sctx.handoff.serial_addr_space, sctx.handoff.serial_base, b"\r\n");
+    emit_kernel_serial(&sctx.handoff, msg);
+    emit_kernel_serial(&sctx.handoff, b"\r\n");
     AbiStatus::Ok as i32
+}
+
+pub fn syscall_map_mmio(token_ptr: u64, out_virt_ptr: u64, _arg2: u64) -> isize {
+    ksvc_map_mmio_impl(token_ptr as *const CapabilityToken, out_virt_ptr as *mut u64) as isize
+}
+
+pub fn syscall_dma_alloc(size: usize, align: usize, out_phys_ptr: u64) -> isize {
+    ksvc_alloc_dma_impl(size, align, out_phys_ptr as *mut u64) as isize
+}
+
+pub fn syscall_klog(level: u32, msg_ptr: *const u8, msg_len: usize) -> isize {
+    ksvc_klog_impl(level, msg_ptr, msg_len) as isize
+}
+
+pub fn syscall_free_dma(ptr: *mut u8, size: usize) -> isize {
+    ksvc_free_dma_impl(ptr, size) as isize
+}
+
+pub fn syscall_reg_irq(token_ptr: u64, irq_vector: u32, handler_addr: u64, ctx: u64) -> isize {
+    ksvc_register_irq_addr(
+        token_ptr as *const CapabilityToken,
+        irq_vector,
+        handler_addr as usize,
+        ctx as *mut c_void,
+    ) as isize
+}
+
+pub fn syscall_reg_subsys(kind_raw: u32, ops_ptr: u64, ops_size: u32) -> isize {
+    let kind = match kind_raw {
+        0 => SubsystemKind::Storage,
+        1 => SubsystemKind::UsbHost,
+        2 => SubsystemKind::HidInput,
+        3 => SubsystemKind::Network,
+        4 => SubsystemKind::Audio,
+        5 => SubsystemKind::Display,
+        6 => SubsystemKind::Power,
+        _ => return AbiStatus::UnsupportedOp as isize,
+    };
+    ksvc_register_subsystem_impl(kind, ops_ptr as *const c_void, ops_size) as isize
+}
+
+pub fn syscall_blk_read(tok_ptr: u64, lba: u64, buf_ptr: u64, len: usize) -> isize {
+    block_read_bridge_impl(tok_ptr as *const CapabilityToken, lba, buf_ptr as *mut u8, len) as isize
+}
+
+pub fn syscall_blk_write(tok_ptr: u64, lba: u64, buf_ptr: u64, len: usize) -> isize {
+    block_write_bridge_impl(tok_ptr as *const CapabilityToken, lba, buf_ptr as *const u8, len) as isize
+}
+
+fn port_io_authorized(port: u16) -> bool {
+    if port == 0 {
+        return false;
+    }
+    let port_u64 = port as u64;
+    let reg_ptr = live_registry_ptr();
+    if !reg_ptr.is_null() {
+        let reg = unsafe { &*reg_ptr };
+        let cnt = (reg.slot_count as usize).min(reg.slots.len());
+        let mut si = 0usize;
+        while si < cnt {
+            let slot = &reg.slots[si];
+            if slot.lifecycle != DeviceLifecycleState::Quarantined {
+                let bcnt = (slot.bar_count as usize).min(slot.bars.len());
+                let mut bi = 0usize;
+                while bi < bcnt {
+                    let b = &slot.bars[bi];
+                    if b.is_io != 0 && b.size > 0 && port_u64 >= b.phys_addr && port_u64 < b.phys_addr.saturating_add(b.size) {
+                        return true;
+                    }
+                    bi += 1;
+                }
+            }
+            si += 1;
+        }
+    }
+    let sctx = unsafe { &*SYNTH_CTX.0.get() };
+    let ncnt = (sctx.profile.node_count as usize).min(MAX_HARDWARE_NODES);
+    let mut ni = 0usize;
+    while ni < ncnt {
+        let node = &sctx.profile.nodes[ni];
+        if node.present != 0 {
+            let bcnt = (node.bar_count as usize).min(node.bars.len());
+            let mut bi = 0usize;
+            while bi < bcnt {
+                let b = &node.bars[bi];
+                if b.active != 0 && b._pad != 0 && b.size > 0 && port_u64 >= b.phys_addr && port_u64 < b.phys_addr.saturating_add(b.size) {
+                    return true;
+                }
+                bi += 1;
+            }
+        }
+        ni += 1;
+    }
+    false
+}
+
+pub fn syscall_port_io(port: u16, op: u32, val: u8) -> isize {
+    if !port_io_authorized(port) {
+        return AbiStatus::InvalidCapability as isize;
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        match op {
+            0 => {
+                let mut byte: u8;
+                core::arch::asm!(
+                    "in al, dx",
+                    in("dx") port,
+                    out("al") byte,
+                    options(nomem, nostack, preserves_flags),
+                );
+                byte as isize
+            }
+            1 => {
+                core::arch::asm!(
+                    "out dx, al",
+                    in("dx") port,
+                    in("al") val,
+                    options(nomem, nostack, preserves_flags),
+                );
+                AbiStatus::Ok as isize
+            }
+            _ => AbiStatus::UnsupportedOp as isize,
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (op, val);
+        AbiStatus::UnsupportedOp as isize
+    }
 }
 
 fn ksvc_register_subsystem_impl(kind: SubsystemKind, ops_ptr: *const c_void, ops_size: u32) -> i32 {
@@ -1188,7 +1693,9 @@ fn dispatch_power_ioctl(os_entry_addr: u64, req: &mut DevIoctlRequest) -> i32 {
     req.target_state = target_state;
 
     if os_entry_addr != 0 {
-        let mut os_req = OsAbiRequest {
+        let sh = unsafe { &mut *USER_SHARED.0.get() };
+        sh.ioctl_req = *req;
+        sh.os_req = OsAbiRequest {
             abi_version: GUI_ABI_VERSION,
             op: OsAbiOp::DevIoctl as u32,
             smp_cpu_count: 1,
@@ -1199,12 +1706,13 @@ fn dispatch_power_ioctl(os_entry_addr: u64, req: &mut DevIoctlRequest) -> i32 {
             storage_cap: req.token,
             profile_ptr: core::ptr::null(),
             cache_ptr: core::ptr::null(),
-            block_write_addr: (req as *mut DevIoctlRequest as usize) as u64,
+            block_write_addr: (&sh.ioctl_req as *const DevIoctlRequest as usize) as u64,
             struct_size: core::mem::size_of::<OsAbiRequest>() as u32,
             _reserved: 0,
         };
-        let os_fn: ModOsEntryFn = unsafe { core::mem::transmute(os_entry_addr) };
-        let rc = os_fn(&mut os_req);
+        let os_req_addr = (&mut sh.os_req as *mut OsAbiRequest as usize) as u64;
+        let rc = invoke_module_user_mode(os_entry_addr, os_req_addr, 0, 0, 0, 0, PERIPH_OS);
+        *req = sh.ioctl_req;
         req.result = rc;
         return rc;
     }
@@ -1213,8 +1721,24 @@ fn dispatch_power_ioctl(os_entry_addr: u64, req: &mut DevIoctlRequest) -> i32 {
     if !pwr_ptr.is_null() {
         // SAFETY: Validated `PowerDeviceOps` registered via `SubsystemKind::Power`.
         let pwr = unsafe { &*pwr_ptr.cast::<PowerDeviceOps>() };
-        let _ = (pwr.notify_drivers)(pwr.ctx, req.action, target_state);
-        let rc = (pwr.trigger_power)(pwr.ctx, req.action, req.acpi_rsdp_or_dtb, req.flags);
+        let _ = invoke_module_user_mode(
+            pwr.notify_drivers as usize as u64,
+            pwr.ctx as usize as u64,
+            req.action as u64,
+            target_state as u64,
+            0,
+            0,
+            PERIPH_OS,
+        );
+        let rc = invoke_module_user_mode(
+            pwr.trigger_power as usize as u64,
+            pwr.ctx as usize as u64,
+            req.action as u64,
+            req.acpi_rsdp_or_dtb,
+            req.flags as u64,
+            0,
+            PERIPH_OS,
+        );
         req.result = rc;
         return rc;
     }
@@ -1233,33 +1757,40 @@ pub extern "C" fn abanto_loader_sys_dev_ioctl(req_ptr: *mut DevIoctlRequest) -> 
 }
 
 #[cfg(target_arch = "x86_64")]
+#[allow(dead_code)]
 extern "sysv64" fn ksvc_alloc_dma(size: usize, align: usize, out_phys: *mut u64) -> *mut u8 {
     ksvc_alloc_dma_impl(size, align, out_phys)
 }
 #[cfg(not(target_arch = "x86_64"))]
+#[allow(dead_code)]
 extern "C" fn ksvc_alloc_dma(size: usize, align: usize, out_phys: *mut u64) -> *mut u8 {
     ksvc_alloc_dma_impl(size, align, out_phys)
 }
 
 #[cfg(target_arch = "x86_64")]
+#[allow(dead_code)]
 extern "sysv64" fn ksvc_free_dma(ptr: *mut u8, size: usize) -> i32 {
     ksvc_free_dma_impl(ptr, size)
 }
 #[cfg(not(target_arch = "x86_64"))]
+#[allow(dead_code)]
 extern "C" fn ksvc_free_dma(ptr: *mut u8, size: usize) -> i32 {
     ksvc_free_dma_impl(ptr, size)
 }
 
 #[cfg(target_arch = "x86_64")]
+#[allow(dead_code)]
 extern "sysv64" fn ksvc_map_mmio(token: *const CapabilityToken, out_virt: *mut u64) -> i32 {
     ksvc_map_mmio_impl(token, out_virt)
 }
 #[cfg(not(target_arch = "x86_64"))]
+#[allow(dead_code)]
 extern "C" fn ksvc_map_mmio(token: *const CapabilityToken, out_virt: *mut u64) -> i32 {
     ksvc_map_mmio_impl(token, out_virt)
 }
 
 #[cfg(target_arch = "x86_64")]
+#[allow(dead_code)]
 extern "sysv64" fn ksvc_register_irq(
     token: *const CapabilityToken,
     irq_vector: u32,
@@ -1269,6 +1800,7 @@ extern "sysv64" fn ksvc_register_irq(
     ksvc_register_irq_impl(token, irq_vector, handler, ctx)
 }
 #[cfg(not(target_arch = "x86_64"))]
+#[allow(dead_code)]
 extern "C" fn ksvc_register_irq(
     token: *const CapabilityToken,
     irq_vector: u32,
@@ -1279,82 +1811,103 @@ extern "C" fn ksvc_register_irq(
 }
 
 #[cfg(target_arch = "x86_64")]
+#[allow(dead_code)]
 extern "sysv64" fn ksvc_sleep_ns(nanoseconds: u64) -> i32 {
     ksvc_sleep_ns_impl(nanoseconds)
 }
 #[cfg(not(target_arch = "x86_64"))]
+#[allow(dead_code)]
 extern "C" fn ksvc_sleep_ns(nanoseconds: u64) -> i32 {
     ksvc_sleep_ns_impl(nanoseconds)
 }
 
 #[cfg(target_arch = "x86_64")]
+#[allow(dead_code)]
 extern "sysv64" fn ksvc_klog(level: u32, msg_ptr: *const u8, msg_len: usize) -> i32 {
     ksvc_klog_impl(level, msg_ptr, msg_len)
 }
 #[cfg(not(target_arch = "x86_64"))]
+#[allow(dead_code)]
 extern "C" fn ksvc_klog(level: u32, msg_ptr: *const u8, msg_len: usize) -> i32 {
     ksvc_klog_impl(level, msg_ptr, msg_len)
 }
 
 #[cfg(target_arch = "x86_64")]
+#[allow(dead_code)]
 extern "sysv64" fn ksvc_register_subsystem(kind: SubsystemKind, ops_ptr: *const c_void, ops_size: u32) -> i32 {
     ksvc_register_subsystem_impl(kind, ops_ptr, ops_size)
 }
 #[cfg(not(target_arch = "x86_64"))]
+#[allow(dead_code)]
 extern "C" fn ksvc_register_subsystem(kind: SubsystemKind, ops_ptr: *const c_void, ops_size: u32) -> i32 {
     ksvc_register_subsystem_impl(kind, ops_ptr, ops_size)
 }
 
 static KSVC_VTABLE_READY: AtomicBool = AtomicBool::new(false);
-static KSVC_VTABLE_STORAGE: StaticCell<KernelServiceVTable> = StaticCell(UnsafeCell::new(KernelServiceVTable {
-    abi_version: ABANTO_ABI_VERSION,
-    struct_size: core::mem::size_of::<KernelServiceVTable>() as u32,
-    alloc_dma: ksvc_dummy_alloc_dma,
-    free_dma: ksvc_dummy_free_dma,
-    map_mmio: ksvc_dummy_map_mmio,
-    register_irq: ksvc_dummy_register_irq,
-    sleep_ns: ksvc_dummy_sleep_ns,
-    klog: ksvc_dummy_klog,
-    register_subsystem: ksvc_dummy_register_subsystem,
-    _reserved: [0; 4],
-}));
 
+#[cfg(target_arch = "x86_64")]
+extern "sysv64" fn ksvc_dummy_alloc_dma(_size: usize, _align: usize, out_phys: *mut u64) -> *mut u8 {
+    if !out_phys.is_null() {
+        unsafe { *out_phys = 0 };
+    }
+    core::ptr::null_mut()
+}
+#[cfg(not(target_arch = "x86_64"))]
 extern "C" fn ksvc_dummy_alloc_dma(_size: usize, _align: usize, out_phys: *mut u64) -> *mut u8 {
     if !out_phys.is_null() {
         unsafe { *out_phys = 0 };
     }
     core::ptr::null_mut()
 }
+#[cfg(target_arch = "x86_64")]
+extern "sysv64" fn ksvc_dummy_free_dma(_ptr: *mut u8, _size: usize) -> i32 { AbiStatus::UnsupportedOp as i32 }
+#[cfg(not(target_arch = "x86_64"))]
 extern "C" fn ksvc_dummy_free_dma(_ptr: *mut u8, _size: usize) -> i32 { AbiStatus::UnsupportedOp as i32 }
+#[cfg(target_arch = "x86_64")]
+extern "sysv64" fn ksvc_dummy_map_mmio(_token: *const CapabilityToken, _out_virt: *mut u64) -> i32 { AbiStatus::UnsupportedOp as i32 }
+#[cfg(not(target_arch = "x86_64"))]
 extern "C" fn ksvc_dummy_map_mmio(_token: *const CapabilityToken, _out_virt: *mut u64) -> i32 { AbiStatus::UnsupportedOp as i32 }
+#[cfg(target_arch = "x86_64")]
+extern "sysv64" fn ksvc_dummy_register_irq(_t: *const CapabilityToken, _v: u32, _h: IrqHandlerFn, _c: *mut c_void) -> i32 { AbiStatus::UnsupportedOp as i32 }
+#[cfg(not(target_arch = "x86_64"))]
 extern "C" fn ksvc_dummy_register_irq(_t: *const CapabilityToken, _v: u32, _h: IrqHandlerFn, _c: *mut c_void) -> i32 { AbiStatus::UnsupportedOp as i32 }
+#[cfg(target_arch = "x86_64")]
+extern "sysv64" fn ksvc_dummy_sleep_ns(_ns: u64) -> i32 { AbiStatus::UnsupportedOp as i32 }
+#[cfg(not(target_arch = "x86_64"))]
 extern "C" fn ksvc_dummy_sleep_ns(_ns: u64) -> i32 { AbiStatus::UnsupportedOp as i32 }
+#[cfg(target_arch = "x86_64")]
+extern "sysv64" fn ksvc_dummy_klog(_lvl: u32, _ptr: *const u8, _len: usize) -> i32 { AbiStatus::UnsupportedOp as i32 }
+#[cfg(not(target_arch = "x86_64"))]
 extern "C" fn ksvc_dummy_klog(_lvl: u32, _ptr: *const u8, _len: usize) -> i32 { AbiStatus::UnsupportedOp as i32 }
+#[cfg(target_arch = "x86_64")]
+extern "sysv64" fn ksvc_dummy_register_subsystem(_k: SubsystemKind, _ops: *const c_void, _sz: u32) -> i32 { AbiStatus::UnsupportedOp as i32 }
+#[cfg(not(target_arch = "x86_64"))]
 extern "C" fn ksvc_dummy_register_subsystem(_k: SubsystemKind, _ops: *const c_void, _sz: u32) -> i32 { AbiStatus::UnsupportedOp as i32 }
 
 fn ensure_ksvc_vtable() -> *const KernelServiceVTable {
+    let sh = unsafe { &mut *USER_SHARED.0.get() };
     if !KSVC_VTABLE_READY.swap(true, Ordering::AcqRel) {
-        let vt = unsafe { &mut *KSVC_VTABLE_STORAGE.0.get() };
-        *vt = KernelServiceVTable {
+        ensure_user_stubs_initialized();
+        // SAFETY: `USER_STUB_PAGE` syscall stubs match the C/SysV ABI signature of each `KernelServiceVTable` field.
+        sh.ksvc_vtable = KernelServiceVTable {
             abi_version: ABANTO_ABI_VERSION,
             struct_size: core::mem::size_of::<KernelServiceVTable>() as u32,
-            alloc_dma: unsafe { core::mem::transmute(ksvc_alloc_dma as usize) },
-            free_dma: unsafe { core::mem::transmute(ksvc_free_dma as usize) },
-            map_mmio: unsafe { core::mem::transmute(ksvc_map_mmio as usize) },
-            register_irq: unsafe { core::mem::transmute(ksvc_register_irq as usize) },
-            sleep_ns: unsafe { core::mem::transmute(ksvc_sleep_ns as usize) },
-            klog: unsafe { core::mem::transmute(ksvc_klog as usize) },
-            register_subsystem: unsafe { core::mem::transmute(ksvc_register_subsystem as usize) },
+            alloc_dma: unsafe { core::mem::transmute(user_stub_addr(STUB_OFF_ALLOC_DMA) as usize) },
+            free_dma: unsafe { core::mem::transmute(user_stub_addr(STUB_OFF_FREE_DMA) as usize) },
+            map_mmio: unsafe { core::mem::transmute(user_stub_addr(STUB_OFF_MAP_MMIO) as usize) },
+            register_irq: unsafe { core::mem::transmute(user_stub_addr(STUB_OFF_REG_IRQ) as usize) },
+            sleep_ns: unsafe { core::mem::transmute(user_stub_addr(STUB_OFF_SLEEP_NS) as usize) },
+            klog: unsafe { core::mem::transmute(user_stub_addr(STUB_OFF_KLOG) as usize) },
+            register_subsystem: unsafe { core::mem::transmute(user_stub_addr(STUB_OFF_REG_SUBSYS) as usize) },
             _reserved: [UEFI_RESET_SYSTEM_PTR.load(Ordering::Acquire), 0, 0, 0],
         };
     } else {
-        let vt = unsafe { &mut *KSVC_VTABLE_STORAGE.0.get() };
         let reset_fn = UEFI_RESET_SYSTEM_PTR.load(Ordering::Acquire);
-        if vt._reserved[0] == 0 && reset_fn != 0 {
-            vt._reserved[0] = reset_fn;
+        if sh.ksvc_vtable._reserved[0] == 0 && reset_fn != 0 {
+            sh.ksvc_vtable._reserved[0] = reset_fn;
         }
     }
-    KSVC_VTABLE_STORAGE.0.get() as *const KernelServiceVTable
+    &sh.ksvc_vtable as *const KernelServiceVTable
 }
 
 fn record_critical_range(base: u64, size: u64) {
@@ -1378,15 +1931,6 @@ static SMP_RUNQUEUE_LOAD: StaticCell<[u32; MAX_SMP_CORES]> = StaticCell(UnsafeCe
 // Cross-Module Driver Block Bridge (OS -> Bootloader -> BlockDeviceOps / .adm)
 // ---------------------------------------------------------------------------
 
-#[cfg(target_arch = "x86_64")]
-extern "sysv64" fn block_read_bridge(tok: *const CapabilityToken, lba: u64, buf: *mut u8, len: usize) -> i32 {
-    block_read_bridge_impl(tok, lba, buf, len)
-}
-#[cfg(not(target_arch = "x86_64"))]
-extern "C" fn block_read_bridge(tok: *const CapabilityToken, lba: u64, buf: *mut u8, len: usize) -> i32 {
-    block_read_bridge_impl(tok, lba, buf, len)
-}
-
 fn block_read_bridge_impl(tok: *const CapabilityToken, lba: u64, buf: *mut u8, len: usize) -> i32 {
     if tok.is_null() || buf.is_null() || len == 0 {
         return -1;
@@ -1399,9 +1943,20 @@ fn block_read_bridge_impl(tok: *const CapabilityToken, lba: u64, buf: *mut u8, l
     if !blk_ptr.is_null() {
         let ops = unsafe { &*blk_ptr };
         if ops.validate_abi() == AbiStatus::Ok as i32 {
+            let tok_val = unsafe { *tok };
+            if tok_val.mmio_base != 0 {
+                let _ = map_device_mmio_universal(tok_val.mmio_base, tok_val.mmio_size.max(4096));
+            }
             let sectors = ((len + 511) / 512).max(1) as u32;
-            let read_fn: SysvBlockReadSectorsFn = unsafe { core::mem::transmute(ops.read_sectors as usize) };
-            let rc = read_fn(ops.ctx, lba, sectors, buf, len);
+            let rc = invoke_module_user_mode(
+                ops.read_sectors as usize as u64,
+                ops.ctx as usize as u64,
+                lba,
+                sectors as u64,
+                buf as usize as u64,
+                len as u64,
+                PERIPH_STORAGE,
+            );
             if elapsed_over_budget(t0, 50) {
                 PERIPH_QUARANTINED[PERIPH_STORAGE].store(true, Ordering::Release);
             }
@@ -1412,15 +1967,6 @@ fn block_read_bridge_impl(tok: *const CapabilityToken, lba: u64, buf: *mut u8, l
         }
     }
     -2
-}
-
-#[cfg(target_arch = "x86_64")]
-extern "sysv64" fn block_write_bridge(tok: *const CapabilityToken, lba: u64, buf: *const u8, len: usize) -> i32 {
-    block_write_bridge_impl(tok, lba, buf, len)
-}
-#[cfg(not(target_arch = "x86_64"))]
-extern "C" fn block_write_bridge(tok: *const CapabilityToken, lba: u64, buf: *const u8, len: usize) -> i32 {
-    block_write_bridge_impl(tok, lba, buf, len)
 }
 
 fn block_write_bridge_impl(tok: *const CapabilityToken, lba: u64, buf: *const u8, len: usize) -> i32 {
@@ -1435,9 +1981,20 @@ fn block_write_bridge_impl(tok: *const CapabilityToken, lba: u64, buf: *const u8
     if !blk_ptr.is_null() {
         let ops = unsafe { &*blk_ptr };
         if ops.validate_abi() == AbiStatus::Ok as i32 {
+            let tok_val = unsafe { *tok };
+            if tok_val.mmio_base != 0 {
+                let _ = map_device_mmio_universal(tok_val.mmio_base, tok_val.mmio_size.max(4096));
+            }
             let sectors = ((len + 511) / 512).max(1) as u32;
-            let write_fn: SysvBlockWriteSectorsFn = unsafe { core::mem::transmute(ops.write_sectors as usize) };
-            let rc = write_fn(ops.ctx, lba, sectors, buf, len);
+            let rc = invoke_module_user_mode(
+                ops.write_sectors as usize as u64,
+                ops.ctx as usize as u64,
+                lba,
+                sectors as u64,
+                buf as usize as u64,
+                len as u64,
+                PERIPH_STORAGE,
+            );
             if elapsed_over_budget(t0, 50) {
                 PERIPH_QUARANTINED[PERIPH_STORAGE].store(true, Ordering::Release);
             }
@@ -1451,30 +2008,36 @@ fn block_write_bridge_impl(tok: *const CapabilityToken, lba: u64, buf: *const u8
     if ctx.drv_entry_addr == 0 {
         return -2;
     }
-    let mut req = DriverAbiRequest {
+    let tok_val = unsafe { *tok };
+    if tok_val.mmio_base != 0 {
+        let _ = map_device_mmio_universal(tok_val.mmio_base, tok_val.mmio_size.max(4096));
+    }
+    let prof_ptr = sync_user_shared_profile(&ctx.profile);
+    let sh = unsafe { &mut *USER_SHARED.0.get() };
+    sh.drv_req = DriverAbiRequest {
         abi_version: GUI_ABI_VERSION,
         op: DriverAbiOp::BlockWrite as u32,
         result: 0,
         bound_count: 0,
         lba,
         buf_len: len as u64,
-        token: unsafe { *tok },
+        token: tok_val,
         hotplug: HotPlugEvent {
             kind: HotPlugKind::PcieHotPlug,
             attached: 1,
             port_id: 0,
             generation: ctx.profile.generation,
-            token: unsafe { *tok },
+            token: tok_val,
         },
-        profile_ptr: &ctx.profile,
-        hid_ring: &GUI_EVENT_RING,
+        profile_ptr: prof_ptr,
+        hid_ring: &sh.gui_event_ring as *const _,
         buf_ptr: buf,
         struct_size: core::mem::size_of::<DriverAbiRequest>() as u32,
         _reserved: 0,
         live_registry_ptr: live_registry_ptr(),
     };
-    let entry: ModDrvEntryFn = unsafe { core::mem::transmute(ctx.drv_entry_addr) };
-    entry(&mut req)
+    let req_addr = (&mut sh.drv_req as *mut DriverAbiRequest as usize) as u64;
+    invoke_module_user_mode(ctx.drv_entry_addr, req_addr, 0, 0, 0, 0, PERIPH_STORAGE)
 }
 
 // ---------------------------------------------------------------------------
@@ -1629,6 +2192,9 @@ enum MmuAttr {
     NormalWb,
     FramebufferNc,
     MmioDevice,
+    UserCodeData,
+    UserFramebufferNc,
+    UserMmio,
 }
 
 struct PtBumpAlloc {
@@ -1642,10 +2208,11 @@ impl PtBumpAlloc {
     fn from_pool() -> Option<Self> {
         let base = MMU_PT_POOL_BASE.load(Ordering::Acquire);
         let size = MMU_PT_POOL_SIZE.load(Ordering::Acquire);
-        if base == 0 || size < 4096 || (base & 0xFFF) != 0 {
+        let used = MMU_PT_POOL_USED.load(Ordering::Acquire);
+        if base == 0 || size < 4096 || (base & 0xFFF) != 0 || used > size {
             return None;
         }
-        Some(Self { base, size, used: 0 })
+        Some(Self { base, size, used })
     }
 
     #[inline]
@@ -1656,8 +2223,10 @@ impl PtBumpAlloc {
         }
         let addr = self.base.saturating_add(self.used);
         self.used = next;
-        // SAFETY: Pool was allocated as RW `EFI_LOADER_DATA` before ExitBootServices.
-        unsafe { write_bytes(addr as *mut u8, 0, 4096) };
+        MMU_PT_POOL_USED.store(next, Ordering::Release);
+        let va = hhdm_or_ident(addr);
+        // SAFETY: Pool was allocated as RW `EFI_LOADER_DATA` / static pool before ExitBootServices.
+        unsafe { write_bytes(va as *mut u8, 0, 4096) };
         Some(addr)
     }
 }
@@ -1693,8 +2262,8 @@ fn push_mmu_entry(out: &mut [MmuMapEntry; MAX_MMU_ENTRIES], cnt: &mut usize, bas
 
 /// Collects all UEFI memory map regions, exact GOP framebuffer (NC/WC), discovered MMIO BARs
 /// from `LiveDeviceRegistry`, ECAM/INTC/timer/serial/firmware windows, critical executable ranges,
-/// and the active stack window. Ordering places FB/MMIO entries *after* generic RAM regions so
-/// non-cacheable / device attributes strictly override WB on every page table entry.
+/// the active stack window, and user-mode sandbox buffers/modules. Ordering places FB/MMIO/User
+/// entries *after* generic RAM regions so non-cacheable / device / user attributes override WB cleanly.
 fn collect_mmu_map_entries(ctx: &SynthRuntimeCtx, cur_sp: u64, out: &mut [MmuMapEntry; MAX_MMU_ENTRIES]) -> usize {
     let mut cnt = 0usize;
 
@@ -1790,15 +2359,103 @@ fn collect_mmu_map_entries(ctx: &SynthRuntimeCtx, cur_sp: u64, out: &mut [MmuMap
         push_mmu_entry(out, &mut cnt, ctx.handoff.serial_base, 4096, MmuAttr::MmioDevice);
     }
 
+    // 8. User-mode sandbox stubs, stacks, shared ABI arena, app surfaces, DMA arena,
+    //    read-only LiveDeviceRegistry, loaded ELF64 PIE modules, and GOP framebuffer.
+    push_mmu_entry(out, &mut cnt, USER_STUB_PAGE.0.get() as u64, 4096, MmuAttr::UserCodeData);
+    push_mmu_entry(
+        out,
+        &mut cnt,
+        USER_SANDBOX_STACK.0.get() as u64,
+        USER_SANDBOX_STACK_BYTES as u64,
+        MmuAttr::UserCodeData,
+    );
+    push_mmu_entry(
+        out,
+        &mut cnt,
+        USER_SHARED.0.get() as u64,
+        core::mem::size_of::<UserSharedAbiArena>() as u64,
+        MmuAttr::UserCodeData,
+    );
+    push_mmu_entry(
+        out,
+        &mut cnt,
+        APP_SURF_TERM.0.get() as u64,
+        core::mem::size_of::<AppSurfaceBuf>() as u64,
+        MmuAttr::UserCodeData,
+    );
+    push_mmu_entry(
+        out,
+        &mut cnt,
+        APP_SURF_FF.0.get() as u64,
+        core::mem::size_of::<AppSurfaceBuf>() as u64,
+        MmuAttr::UserCodeData,
+    );
+    push_mmu_entry(
+        out,
+        &mut cnt,
+        APP_SURF_FM.0.get() as u64,
+        core::mem::size_of::<AppSurfaceBuf>() as u64,
+        MmuAttr::UserCodeData,
+    );
+    push_mmu_entry(
+        out,
+        &mut cnt,
+        KSVC_DMA_ARENA.0.get() as u64,
+        KSVC_DMA_ARENA_BYTES as u64,
+        MmuAttr::UserFramebufferNc,
+    );
+    if !reg_ptr.is_null() {
+        let reg_bytes = unsafe { (*reg_ptr).total_bytes as u64 }.max(4096);
+        push_mmu_entry(out, &mut cnt, reg_ptr as u64, reg_bytes, MmuAttr::UserCodeData);
+    }
+
+    let user_mods: [&StaticCell<LoadedModule>; 14] = [
+        &CORE_OS_MOD,
+        &CORE_DRV_MOD,
+        &CORE_GUI_MOD,
+        &DRV_HYBRID_INPUT_MOD,
+        &DRV_USB_MOD,
+        &DRV_PS2_MOD,
+        &DRV_I2C_MOD,
+        &DRV_STORAGE_MOD,
+        &DRV_NET_MOD,
+        &DRV_AUDIO_MOD,
+        &DRV_GPU_MOD,
+        &APP_TERM_MOD,
+        &APP_FF_MOD,
+        &APP_FM_MOD,
+    ];
+    let mut mi = 0usize;
+    while mi < user_mods.len() {
+        let m = unsafe { *user_mods[mi].0.get() };
+        if m.base != 0 && m.size != 0 {
+            push_mmu_entry(out, &mut cnt, m.base, m.size, MmuAttr::UserCodeData);
+        }
+        mi += 1;
+    }
+
+    if ctx.handoff.fb.phys_addr != 0 && ctx.handoff.fb.size_bytes != 0 {
+        push_mmu_entry(
+            out,
+            &mut cnt,
+            ctx.handoff.fb.phys_addr,
+            ctx.handoff.fb.size_bytes,
+            MmuAttr::UserFramebufferNc,
+        );
+    }
+
     cnt
 }
 
 #[cfg(target_arch = "x86_64")]
 fn x86_pte_flags(attr: MmuAttr) -> u64 {
     match attr {
-        MmuAttr::NormalWb => 0x003,      // Present | RW (WB)
-        MmuAttr::FramebufferNc => 0x01B, // Present | RW | PWT | PCD (NC/WC-safe)
-        MmuAttr::MmioDevice => 0x01B,    // Present | RW | PWT | PCD (Uncached Device)
+        MmuAttr::NormalWb => 0x003,          // Present | RW (Supervisor WB)
+        MmuAttr::FramebufferNc => 0x01B,     // Present | RW | PWT | PCD (Supervisor NC/WC)
+        MmuAttr::MmioDevice => 0x01B,        // Present | RW | PWT | PCD (Supervisor Uncached)
+        MmuAttr::UserCodeData => 0x007,      // Present | RW | US (User Code/Data WB)
+        MmuAttr::UserFramebufferNc => 0x01F, // Present | RW | US | PWT | PCD (User FB NC)
+        MmuAttr::UserMmio => 0x01F,          // Present | RW | US | PWT | PCD (User Uncached MMIO)
     }
 }
 
@@ -1806,21 +2463,27 @@ fn x86_pte_flags(attr: MmuAttr) -> u64 {
 unsafe fn x86_get_or_alloc_tbl(alloc: &mut PtBumpAlloc, entry_ptr: *mut u64, phys_mask: u64) -> Option<*mut u64> {
     let cur = unsafe { *entry_ptr };
     if (cur & 1) != 0 && (cur & 0x80) == 0 {
-        return Some((cur & phys_mask) as *mut u64);
+        if (cur & 0x04) == 0 {
+            unsafe { *entry_ptr = cur | 0x07 };
+        }
+        return Some(hhdm_or_ident(cur & phys_mask) as *mut u64);
     }
     let page = alloc.alloc_page()?;
-    unsafe { *entry_ptr = (page & phys_mask) | 0x03 };
-    Some(page as *mut u64)
+    unsafe { *entry_ptr = (page & phys_mask) | 0x07 };
+    Some(hhdm_or_ident(page) as *mut u64)
 }
 
 #[cfg(target_arch = "x86_64")]
 unsafe fn x86_split_pd_2m(alloc: &mut PtBumpAlloc, pd_entry_ptr: *mut u64, phys_mask: u64) -> Option<*mut u64> {
     let cur = unsafe { *pd_entry_ptr };
     if (cur & 1) != 0 && (cur & 0x80) == 0 {
-        return Some((cur & phys_mask) as *mut u64);
+        if (cur & 0x04) == 0 {
+            unsafe { *pd_entry_ptr = cur | 0x07 };
+        }
+        return Some(hhdm_or_ident(cur & phys_mask) as *mut u64);
     }
     let pt_phys = alloc.alloc_page()?;
-    let pt_ptr = pt_phys as *mut u64;
+    let pt_ptr = hhdm_or_ident(pt_phys) as *mut u64;
     if (cur & 1) != 0 && (cur & 0x80) != 0 {
         let old_base = cur & phys_mask & !0x1F_FFFF;
         let old_flags = cur & 0x01F; // preserve P|RW|US|PWT|PCD
@@ -1830,7 +2493,7 @@ unsafe fn x86_split_pd_2m(alloc: &mut PtBumpAlloc, pd_entry_ptr: *mut u64, phys_
             i += 1;
         }
     }
-    unsafe { *pd_entry_ptr = (pt_phys & phys_mask) | 0x03 };
+    unsafe { *pd_entry_ptr = (pt_phys & phys_mask) | 0x07 };
     Some(pt_ptr)
 }
 
@@ -1886,7 +2549,7 @@ unsafe fn x86_map_2m(
     let Some(pd) = (unsafe { x86_get_or_alloc_tbl(alloc, pdpt.add(i3), phys_mask) }) else { return false };
     let pd_ent = unsafe { *pd.add(i2) };
     if (pd_ent & 1) != 0 && (pd_ent & 0x80) == 0 {
-        let pt = (pd_ent & phys_mask) as *mut u64;
+        let pt = hhdm_or_ident(pd_ent & phys_mask) as *mut u64;
         let mut i = 0usize;
         while i < 512 {
             unsafe { *pt.add(i) = (phys & phys_mask).saturating_add((i as u64) * 4096) | flags };
@@ -1904,24 +2567,24 @@ unsafe fn x86_walk_valid(root: *const u64, la57: bool, virt: u64, phys_mask: u64
         let i5 = ((virt >> 48) & 0x1FF) as usize;
         let e5 = unsafe { *root.add(i5) };
         if (e5 & 1) == 0 { return false; }
-        (e5 & phys_mask) as *const u64
+        hhdm_or_ident(e5 & phys_mask) as *const u64
     } else {
         root
     };
     let i4 = ((virt >> 39) & 0x1FF) as usize;
     let e4 = unsafe { *pml4.add(i4) };
     if (e4 & 1) == 0 { return false; }
-    let pdpt = (e4 & phys_mask) as *const u64;
+    let pdpt = hhdm_or_ident(e4 & phys_mask) as *const u64;
     let i3 = ((virt >> 30) & 0x1FF) as usize;
     let e3 = unsafe { *pdpt.add(i3) };
     if (e3 & 1) == 0 { return false; }
     if (e3 & 0x80) != 0 { return true; }
-    let pd = (e3 & phys_mask) as *const u64;
+    let pd = hhdm_or_ident(e3 & phys_mask) as *const u64;
     let i2 = ((virt >> 21) & 0x1FF) as usize;
     let e2 = unsafe { *pd.add(i2) };
     if (e2 & 1) == 0 { return false; }
     if (e2 & 0x80) != 0 { return true; }
-    let pt = (e2 & phys_mask) as *const u64;
+    let pt = hhdm_or_ident(e2 & phys_mask) as *const u64;
     let i1 = ((virt >> 12) & 0x1FF) as usize;
     let e1 = unsafe { *pt.add(i1) };
     (e1 & 1) != 0
@@ -1933,8 +2596,15 @@ unsafe fn x86_install_universal_mmu(ctx: &SynthRuntimeCtx, caps: X86CpuCaps) -> 
     unsafe {
         core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
     }
+    // Clear CR4.SMEP (bit 20) & CR4.SMAP (bit 21) so Ring 0 kernel accesses to UserSharedAbiArena never #PF.
+    let clean_cr4 = cr4 & !((1u64 << 20) | (1u64 << 21));
+    if clean_cr4 != cr4 {
+        unsafe {
+            core::arch::asm!("mov cr4, {}", in(reg) clean_cr4, options(nomem, nostack, preserves_flags));
+        }
+    }
     // Dynamically support both 4-level paging (PML4) and 5-level paging (CR4.LA57 / PML5).
-    let la57 = (cr4 & (1 << 12)) != 0;
+    let la57 = (clean_cr4 & (1 << 12)) != 0;
     let hhdm_offset = if la57 { HHDM_OFFSET_57 } else { HHDM_OFFSET_48 };
     let max_phys = if la57 {
         1u64 << caps.phys_bits.min(52)
@@ -1942,6 +2612,8 @@ unsafe fn x86_install_universal_mmu(ctx: &SynthRuntimeCtx, caps: X86CpuCaps) -> 
         1u64 << caps.phys_bits.min(46)
     };
 
+    MMU_HHDM_ACTIVE.store(false, Ordering::Release);
+    MMU_PT_POOL_USED.store(0, Ordering::Release);
     let Some(mut alloc) = PtBumpAlloc::from_pool() else { return false };
     let Some(root_phys) = alloc.alloc_page() else { return false };
     let root = root_phys as *mut u64;
@@ -1988,7 +2660,7 @@ unsafe fn x86_install_universal_mmu(ctx: &SynthRuntimeCtx, caps: X86CpuCaps) -> 
     }
 
     // Safety invariant: verify EVERY critical runtime address walks valid before loading CR3.
-    let checks: [u64; 8] = [
+    let checks: [u64; 10] = [
         op_init_mmu_impl as usize as u64,
         cur_rsp,
         ctx as *const SynthRuntimeCtx as u64,
@@ -1997,6 +2669,8 @@ unsafe fn x86_install_universal_mmu(ctx: &SynthRuntimeCtx, caps: X86CpuCaps) -> 
         ctx.gui_entry_addr,
         ctx.os_entry_addr,
         hhdm_offset.saturating_add(ctx as *const SynthRuntimeCtx as u64),
+        USER_STUB_PAGE.0.get() as u64,
+        USER_SHARED.0.get() as u64,
     ];
     let mut ci = 0usize;
     while ci < checks.len() {
@@ -2027,10 +2701,16 @@ unsafe fn x86_install_universal_mmu(ctx: &SynthRuntimeCtx, caps: X86CpuCaps) -> 
 fn aa64_attr_bits(attr: MmuAttr, is_page: bool) -> u64 {
     let type_bit = if is_page { 0x3u64 } else { 0x1u64 }; // L3 page = 0b11, L2 block = 0b01
     let af_sh = (1u64 << 10) | (3u64 << 8); // AF=1, Inner Shareable
+    let ap_user = 1u64 << 6; // AP[2:1]=0b01 => EL1 RW + EL0 RW
+    let pxn = 1u64 << 53;
+    let uxn = 1u64 << 54;
     match attr {
-        MmuAttr::NormalWb => type_bit | af_sh | (0u64 << 2),
-        MmuAttr::FramebufferNc => type_bit | af_sh | (1u64 << 2) | (1u64 << 54), // Normal-NC, UXN
-        MmuAttr::MmioDevice => type_bit | af_sh | (2u64 << 2) | (1u64 << 54) | (1u64 << 53), // Device-nGnRE, UXN|PXN
+        MmuAttr::NormalWb => type_bit | af_sh | (0u64 << 2) | uxn,
+        MmuAttr::FramebufferNc => type_bit | af_sh | (1u64 << 2) | uxn | pxn,
+        MmuAttr::MmioDevice => type_bit | af_sh | (2u64 << 2) | uxn | pxn,
+        MmuAttr::UserCodeData => type_bit | af_sh | ap_user | (0u64 << 2) | pxn,
+        MmuAttr::UserFramebufferNc => type_bit | af_sh | ap_user | (1u64 << 2) | uxn | pxn,
+        MmuAttr::UserMmio => type_bit | af_sh | ap_user | (2u64 << 2) | uxn | pxn,
     }
 }
 
@@ -2039,11 +2719,11 @@ unsafe fn aa64_get_or_alloc_tbl(alloc: &mut PtBumpAlloc, ent_ptr: *mut u64) -> O
     const OA_MASK: u64 = 0x0000_FFFF_FFFF_F000;
     let cur = unsafe { *ent_ptr };
     if (cur & 0x3) == 0x3 {
-        return Some((cur & OA_MASK) as *mut u64);
+        return Some(hhdm_or_ident(cur & OA_MASK) as *mut u64);
     }
     let page = alloc.alloc_page()?;
     unsafe { *ent_ptr = (page & OA_MASK) | 0x3 };
-    Some(page as *mut u64)
+    Some(hhdm_or_ident(page) as *mut u64)
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -2051,10 +2731,10 @@ unsafe fn aa64_split_l2_block(alloc: &mut PtBumpAlloc, l2_ent_ptr: *mut u64) -> 
     const OA_MASK: u64 = 0x0000_FFFF_FFFF_F000;
     let cur = unsafe { *l2_ent_ptr };
     if (cur & 0x3) == 0x3 {
-        return Some((cur & OA_MASK) as *mut u64);
+        return Some(hhdm_or_ident(cur & OA_MASK) as *mut u64);
     }
     let l3_phys = alloc.alloc_page()?;
-    let l3_ptr = l3_phys as *mut u64;
+    let l3_ptr = hhdm_or_ident(l3_phys) as *mut u64;
     if (cur & 0x3) == 0x1 {
         let old_base = cur & OA_MASK & !0x1F_FFFF;
         let old_attrs = (cur & !OA_MASK) | 0x3; // promote L2 block (0b01) to L3 page (0b11)
@@ -2092,7 +2772,7 @@ unsafe fn aa64_map_2m(alloc: &mut PtBumpAlloc, root: *mut u64, va: u64, pa: u64,
     let Some(l2) = (unsafe { aa64_get_or_alloc_tbl(alloc, l1.add(i1)) }) else { return false };
     let cur = unsafe { *l2.add(i2) };
     if (cur & 0x3) == 0x3 {
-        let l3 = (cur & OA_MASK) as *mut u64;
+        let l3 = hhdm_or_ident(cur & OA_MASK) as *mut u64;
         let attrs = aa64_attr_bits(attr, true);
         let mut i = 0usize;
         while i < 512 {
@@ -2110,15 +2790,15 @@ unsafe fn aa64_walk_valid(root: *const u64, va: u64) -> bool {
     const OA_MASK: u64 = 0x0000_FFFF_FFFF_F000;
     let e0 = unsafe { *root.add(((va >> 39) & 0x1FF) as usize) };
     if (e0 & 0x3) != 0x3 { return false; }
-    let l1 = (e0 & OA_MASK) as *const u64;
+    let l1 = hhdm_or_ident(e0 & OA_MASK) as *const u64;
     let e1 = unsafe { *l1.add(((va >> 30) & 0x1FF) as usize) };
     if (e1 & 0x1) == 0 { return false; }
     if (e1 & 0x3) == 0x1 { return true; }
-    let l2 = (e1 & OA_MASK) as *const u64;
+    let l2 = hhdm_or_ident(e1 & OA_MASK) as *const u64;
     let e2 = unsafe { *l2.add(((va >> 21) & 0x1FF) as usize) };
     if (e2 & 0x1) == 0 { return false; }
     if (e2 & 0x3) == 0x1 { return true; }
-    let l3 = (e2 & OA_MASK) as *const u64;
+    let l3 = hhdm_or_ident(e2 & OA_MASK) as *const u64;
     let e3 = unsafe { *l3.add(((va >> 12) & 0x1FF) as usize) };
     (e3 & 0x3) == 0x3
 }
@@ -2138,14 +2818,11 @@ unsafe fn aa64_install_universal_mmu(ctx: &SynthRuntimeCtx, cur_el: u64) -> bool
     }
     let parange = (mmfr0 & 0xF).min(5);
 
+    MMU_HHDM_ACTIVE.store(false, Ordering::Release);
+    MMU_PT_POOL_USED.store(0, Ordering::Release);
     let Some(mut alloc) = PtBumpAlloc::from_pool() else { return false };
     let Some(ttbr0_phys) = alloc.alloc_page() else { return false };
-    let ttbr1_phys = if cur_el == 1 {
-        let Some(p) = alloc.alloc_page() else { return false };
-        p
-    } else {
-        0
-    };
+    let Some(ttbr1_phys) = alloc.alloc_page() else { return false };
     let ttbr0 = ttbr0_phys as *mut u64;
     let ttbr1 = ttbr1_phys as *mut u64;
 
@@ -2171,15 +2848,11 @@ unsafe fn aa64_install_universal_mmu(ctx: &SynthRuntimeCtx, cur_el: u64) -> bool
             } else {
                 unsafe { aa64_map_4k(&mut alloc, ttbr0, p, p, e.attr) }
             };
-            let ok1 = if cur_el == 1 {
-                let hh_va = HHDM_OFFSET_48.saturating_add(p);
-                if use_2m {
-                    unsafe { aa64_map_2m(&mut alloc, ttbr1, hh_va, p, e.attr) }
-                } else {
-                    unsafe { aa64_map_4k(&mut alloc, ttbr1, hh_va, p, e.attr) }
-                }
+            let hh_va = HHDM_OFFSET_48.saturating_add(p);
+            let ok1 = if use_2m {
+                unsafe { aa64_map_2m(&mut alloc, ttbr1, hh_va, p, e.attr) }
             } else {
-                true
+                unsafe { aa64_map_4k(&mut alloc, ttbr1, hh_va, p, e.attr) }
             };
             if !ok0 || !ok1 {
                 return false;
@@ -2189,7 +2862,7 @@ unsafe fn aa64_install_universal_mmu(ctx: &SynthRuntimeCtx, cur_el: u64) -> bool
         idx += 1;
     }
 
-    let checks0: [u64; 7] = [
+    let checks0: [u64; 9] = [
         op_init_mmu_impl as usize as u64,
         cur_sp,
         ctx as *const SynthRuntimeCtx as u64,
@@ -2197,6 +2870,8 @@ unsafe fn aa64_install_universal_mmu(ctx: &SynthRuntimeCtx, cur_el: u64) -> bool
         ctx.handoff.fb.phys_addr,
         ctx.gui_entry_addr,
         ctx.os_entry_addr,
+        USER_STUB_PAGE.0.get() as u64,
+        USER_SHARED.0.get() as u64,
     ];
     let mut ci = 0usize;
     while ci < checks0.len() {
@@ -2206,50 +2881,13 @@ unsafe fn aa64_install_universal_mmu(ctx: &SynthRuntimeCtx, cur_el: u64) -> bool
         }
         ci += 1;
     }
-
-    // Attr0=Normal-WB (0xFF), Attr1=Normal-NC (0x44 for FB), Attr2=Device-nGnRE (0x04 for MMIO)
-    let mair: u64 = 0x0000_0000_0004_44FF;
-    if cur_el == 2 {
-        // Configure HCR_EL2 (RW=1 for AArch64 EL1) and install stage-1 EL2 tables via TTBR0_EL2.
-        let tcr_el2: u64 = 16u64
-            | (1u64 << 8)
-            | (1u64 << 10)
-            | (3u64 << 12)
-            | (parange << 16)
-            | (1u64 << 23)
-            | (1u64 << 31);
-        unsafe {
-            let hcr: u64;
-            core::arch::asm!("mrs {}, hcr_el2", out(reg) hcr, options(nomem, nostack, preserves_flags));
-            let new_hcr = hcr | (1u64 << 31); // RW=1 (AArch64 EL1)
-            core::arch::asm!(
-                "dsb ishst",
-                "msr hcr_el2, {hcr}",
-                "msr mair_el2, {mair}",
-                "msr tcr_el2, {tcr}",
-                "msr ttbr0_el2, {t0}",
-                "isb",
-                "tlbi alle2",
-                "dsb ish",
-                "isb",
-                hcr = in(reg) new_hcr,
-                mair = in(reg) mair,
-                tcr = in(reg) tcr_el2,
-                t0 = in(reg) ttbr0_phys,
-                options(nostack, preserves_flags),
-            );
-        }
-        MMU_PAGE_TABLE_ROOT.store(ttbr0_phys, Ordering::Release);
-        MMU_HHDM_ROOT.store(0, Ordering::Release);
-        MMU_HHDM_OFFSET.store(0, Ordering::Release);
-        MMU_HHDM_ACTIVE.store(false, Ordering::Release);
-        return true;
-    }
-
     let ctx_hh = HHDM_OFFSET_48.saturating_add(ctx as *const SynthRuntimeCtx as u64);
     if !unsafe { aa64_walk_valid(ttbr1, ctx_hh) } {
         return false;
     }
+
+    // Attr0=Normal-WB (0xFF), Attr1=Normal-NC (0x44 for FB), Attr2=Device-nGnRE (0x04 for MMIO)
+    let mair: u64 = 0x0000_0000_0004_44FF;
     let tcr: u64 = 16u64
         | (1u64 << 8)
         | (1u64 << 10)
@@ -2261,24 +2899,83 @@ unsafe fn aa64_install_universal_mmu(ctx: &SynthRuntimeCtx, cur_el: u64) -> bool
         | (2u64 << 30)
         | (parange << 32);
 
-    unsafe {
-        core::arch::asm!(
-            "dsb ishst",
-            "msr mair_el1, {mair}",
-            "msr tcr_el1, {tcr}",
-            "msr ttbr0_el1, {t0}",
-            "msr ttbr1_el1, {t1}",
-            "isb",
-            "tlbi vmalle1",
-            "dsb ish",
-            "isb",
-            mair = in(reg) mair,
-            tcr = in(reg) tcr,
-            t0 = in(reg) ttbr0_phys,
-            t1 = in(reg) ttbr1_phys,
-            options(nostack, preserves_flags),
-        );
+    if cur_el == 2 {
+        // Drop cleanly from EL2 -> EL1h so EL0t user-mode sandboxing and TTBR0/TTBR1_EL1 work uniformly.
+        let sctlr_el1: u64 = 0x34D0_9805; // M=1, C=1, I=1, UCT=1, UCI=1, WXN=0, PAN=0
+        let cpacr: u64 = 3u64 << 20; // Enable FP/SIMD at EL1 & EL0
+        unsafe {
+            let hcr: u64;
+            let cnthctl: u64;
+            core::arch::asm!("mrs {}, hcr_el2", out(reg) hcr, options(nomem, nostack, preserves_flags));
+            core::arch::asm!("mrs {}, cnthctl_el2", out(reg) cnthctl, options(nomem, nostack, preserves_flags));
+            let new_hcr = (hcr & !(1u64 << 27)) | (1u64 << 31); // RW=1 (AArch64 EL1), TGE=0
+            let new_cnthctl = cnthctl | 0x3; // EL1PCTEN | EL1PCEN
+            let mut tmp: u64 = 0;
+            core::arch::asm!(
+                "dsb ishst",
+                "msr hcr_el2, {hcr}",
+                "msr cnthctl_el2, {cnthctl}",
+                "msr cntvoff_el2, xzr",
+                "msr cpacr_el1, {cpacr}",
+                "mrs {tmp}, vbar_el2",
+                "msr vbar_el1, {tmp}",
+                "msr mair_el1, {mair}",
+                "msr tcr_el1, {tcr}",
+                "msr ttbr0_el1, {t0}",
+                "msr ttbr1_el1, {t1}",
+                "isb",
+                "tlbi vmalle1",
+                "dsb ish",
+                "isb",
+                "mov {tmp}, sp",
+                "msr sp_el1, {tmp}",
+                "msr sctlr_el1, {sctlr}",
+                "isb",
+                "mov {tmp}, #0x3C5",
+                "msr spsr_el2, {tmp}",
+                "adr {tmp}, 2f",
+                "msr elr_el2, {tmp}",
+                "eret",
+                "2:",
+                "isb",
+                hcr = in(reg) new_hcr,
+                cnthctl = in(reg) new_cnthctl,
+                cpacr = in(reg) cpacr,
+                mair = in(reg) mair,
+                tcr = in(reg) tcr,
+                t0 = in(reg) ttbr0_phys,
+                t1 = in(reg) ttbr1_phys,
+                sctlr = in(reg) sctlr_el1,
+                tmp = inout(reg) tmp,
+                options(nostack),
+            );
+        }
+    } else {
+        unsafe {
+            let mut cpacr: u64;
+            core::arch::asm!("mrs {}, cpacr_el1", out(reg) cpacr, options(nomem, nostack, preserves_flags));
+            cpacr |= 3u64 << 20;
+            core::arch::asm!(
+                "dsb ishst",
+                "msr cpacr_el1, {cpacr}",
+                "msr mair_el1, {mair}",
+                "msr tcr_el1, {tcr}",
+                "msr ttbr0_el1, {t0}",
+                "msr ttbr1_el1, {t1}",
+                "isb",
+                "tlbi vmalle1",
+                "dsb ish",
+                "isb",
+                cpacr = in(reg) cpacr,
+                mair = in(reg) mair,
+                tcr = in(reg) tcr,
+                t0 = in(reg) ttbr0_phys,
+                t1 = in(reg) ttbr1_phys,
+                options(nostack, preserves_flags),
+            );
+        }
     }
+
     MMU_PAGE_TABLE_ROOT.store(ttbr0_phys, Ordering::Release);
     MMU_HHDM_ROOT.store(ttbr1_phys, Ordering::Release);
     MMU_HHDM_OFFSET.store(HHDM_OFFSET_48, Ordering::Release);
@@ -2290,21 +2987,23 @@ unsafe fn aa64_install_universal_mmu(ctx: &SynthRuntimeCtx, cur_el: u64) -> bool
 unsafe fn rv_get_or_alloc_tbl(alloc: &mut PtBumpAlloc, ent_ptr: *mut u64) -> Option<*mut u64> {
     let cur = unsafe { *ent_ptr };
     if (cur & 1) != 0 && (cur & 0x0E) == 0 {
-        return Some((((cur >> 10) & 0x0FFF_FFFF_FFFF) << 12) as *mut u64);
+        let pa = ((cur >> 10) & 0x0FFF_FFFF_FFFF) << 12;
+        return Some(hhdm_or_ident(pa) as *mut u64);
     }
     let page = alloc.alloc_page()?;
     unsafe { *ent_ptr = ((page >> 12) << 10) | 1 };
-    Some(page as *mut u64)
+    Some(hhdm_or_ident(page) as *mut u64)
 }
 
 #[cfg(target_arch = "riscv64")]
 unsafe fn rv_split_2m(alloc: &mut PtBumpAlloc, l1_ent_ptr: *mut u64) -> Option<*mut u64> {
     let cur = unsafe { *l1_ent_ptr };
     if (cur & 1) != 0 && (cur & 0x0E) == 0 {
-        return Some((((cur >> 10) & 0x0FFF_FFFF_FFFF) << 12) as *mut u64);
+        let pa = ((cur >> 10) & 0x0FFF_FFFF_FFFF) << 12;
+        return Some(hhdm_or_ident(pa) as *mut u64);
     }
     let l0_phys = alloc.alloc_page()?;
-    let l0_ptr = l0_phys as *mut u64;
+    let l0_ptr = hhdm_or_ident(l0_phys) as *mut u64;
     if (cur & 1) != 0 && (cur & 0x0E) != 0 {
         let old_base = (((cur >> 10) & 0x0FFF_FFFF_FFFF) << 12) & !0x1F_FFFF;
         let old_flags = cur & 0xFF;
@@ -2330,8 +3029,10 @@ unsafe fn rv_map(
     use_2m: bool,
 ) -> bool {
     let flags: u64 = match attr {
-        MmuAttr::NormalWb => 0xCF, // V|R|W|X|A|D
-        MmuAttr::FramebufferNc | MmuAttr::MmioDevice => 0xC7, // V|R|W|A|D
+        MmuAttr::NormalWb => 0xCF,                             // V|R|W|X|A|D
+        MmuAttr::FramebufferNc | MmuAttr::MmioDevice => 0xC7,    // V|R|W|A|D
+        MmuAttr::UserCodeData => 0xDF,                         // V|R|W|X|U|A|D
+        MmuAttr::UserFramebufferNc | MmuAttr::UserMmio => 0xD7,// V|R|W|U|A|D
     };
     let mut tbl = root;
     if levels >= 5 {
@@ -2350,7 +3051,8 @@ unsafe fn rv_map(
     if use_2m {
         let cur = unsafe { *l1.add(i1) };
         if (cur & 1) != 0 && (cur & 0x0E) == 0 {
-            let l0 = (((cur >> 10) & 0x0FFF_FFFF_FFFF) << 12) as *mut u64;
+            let l0_pa = ((cur >> 10) & 0x0FFF_FFFF_FFFF) << 12;
+            let l0 = hhdm_or_ident(l0_pa) as *mut u64;
             let mut i = 0usize;
             while i < 512 {
                 let p4 = (pa & !0x1F_FFFF).saturating_add((i as u64) * 4096);
@@ -2375,22 +3077,22 @@ unsafe fn rv_walk_valid(root: *const u64, levels: u8, va: u64) -> bool {
         let e4 = unsafe { *tbl.add(((va >> 48) & 0x1FF) as usize) };
         if (e4 & 1) == 0 { return false; }
         if (e4 & 0x0E) != 0 { return true; }
-        tbl = (((e4 >> 10) & 0x0FFF_FFFF_FFFF) << 12) as *const u64;
+        tbl = hhdm_or_ident(((e4 >> 10) & 0x0FFF_FFFF_FFFF) << 12) as *const u64;
     }
     if levels >= 4 {
         let e3 = unsafe { *tbl.add(((va >> 39) & 0x1FF) as usize) };
         if (e3 & 1) == 0 { return false; }
         if (e3 & 0x0E) != 0 { return true; }
-        tbl = (((e3 >> 10) & 0x0FFF_FFFF_FFFF) << 12) as *const u64;
+        tbl = hhdm_or_ident(((e3 >> 10) & 0x0FFF_FFFF_FFFF) << 12) as *const u64;
     }
     let e2 = unsafe { *tbl.add(((va >> 30) & 0x1FF) as usize) };
     if (e2 & 1) == 0 { return false; }
     if (e2 & 0x0E) != 0 { return true; }
-    let l1 = (((e2 >> 10) & 0x0FFF_FFFF_FFFF) << 12) as *const u64;
+    let l1 = hhdm_or_ident(((e2 >> 10) & 0x0FFF_FFFF_FFFF) << 12) as *const u64;
     let e1 = unsafe { *l1.add(((va >> 21) & 0x1FF) as usize) };
     if (e1 & 1) == 0 { return false; }
     if (e1 & 0x0E) != 0 { return true; }
-    let l0 = (((e1 >> 10) & 0x0FFF_FFFF_FFFF) << 12) as *const u64;
+    let l0 = hhdm_or_ident(((e1 >> 10) & 0x0FFF_FFFF_FFFF) << 12) as *const u64;
     let e0 = unsafe { *l0.add(((va >> 12) & 0x1FF) as usize) };
     (e0 & 1) != 0
 }
@@ -2404,6 +3106,8 @@ unsafe fn rv_install_universal_mmu(ctx: &SynthRuntimeCtx, active_satp: u64) -> b
         10 => (10, 5, HHDM_OFFSET_57, 1u64 << 52),
         _ => return false,
     };
+    MMU_HHDM_ACTIVE.store(false, Ordering::Release);
+    MMU_PT_POOL_USED.store(0, Ordering::Release);
     let Some(mut alloc) = PtBumpAlloc::from_pool() else { return false };
     let Some(root_phys) = alloc.alloc_page() else { return false };
     let root = root_phys as *mut u64;
@@ -2434,7 +3138,7 @@ unsafe fn rv_install_universal_mmu(ctx: &SynthRuntimeCtx, active_satp: u64) -> b
         idx += 1;
     }
 
-    let checks: [u64; 8] = [
+    let checks: [u64; 10] = [
         op_init_mmu_impl as usize as u64,
         cur_sp,
         ctx as *const SynthRuntimeCtx as u64,
@@ -2443,6 +3147,8 @@ unsafe fn rv_install_universal_mmu(ctx: &SynthRuntimeCtx, active_satp: u64) -> b
         ctx.gui_entry_addr,
         ctx.os_entry_addr,
         hhdm.saturating_add(ctx as *const SynthRuntimeCtx as u64),
+        USER_STUB_PAGE.0.get() as u64,
+        USER_SHARED.0.get() as u64,
     ];
     let mut ci = 0usize;
     while ci < checks.len() {
@@ -2454,13 +3160,16 @@ unsafe fn rv_install_universal_mmu(ctx: &SynthRuntimeCtx, active_satp: u64) -> b
     }
 
     let new_satp = (target_mode << 60) | (root_phys >> 12);
+    let sum_bit: usize = 1 << 18; // sstatus.SUM so S-mode kernel can read/write U=1 shared buffers
     unsafe {
         core::arch::asm!(
             "fence rw, rw",
-            "csrw satp, {}",
+            "csrw satp, {satp}",
+            "csrs sstatus, {sum}",
             "sfence.vma zero, zero",
             "fence.i",
-            in(reg) new_satp,
+            satp = in(reg) new_satp,
+            sum = in(reg) sum_bit,
             options(nostack, preserves_flags),
         );
     }
@@ -2468,6 +3177,162 @@ unsafe fn rv_install_universal_mmu(ctx: &SynthRuntimeCtx, active_satp: u64) -> b
     MMU_HHDM_ROOT.store(root_phys, Ordering::Release);
     MMU_HHDM_OFFSET.store(hhdm, Ordering::Release);
     MMU_HHDM_ACTIVE.store(true, Ordering::Release);
+    true
+}
+
+/// Dynamically maps a hardware physical MMIO BAR into the unified user virtual aperture
+/// `UNIVERSAL_MMIO_BASE` (`0x0000_1000_0000`) with `PAGE_USER | Uncached` flags across
+/// x86_64 (`PML4/PML5`), AArch64 (`TTBR0_EL1`), and RISC-V 64 (`Sv39/48/57`), plus HHDM
+/// supervisor access, flushing the MMU TLB immediately.
+pub fn map_device_mmio_universal(phys_addr: u64, size: u64) -> bool {
+    if phys_addr == 0 || size == 0 {
+        return false;
+    }
+    let aligned_phys = phys_addr & !0xFFF;
+    let offset_in_page = phys_addr & 0xFFF;
+    let total = offset_in_page
+        .saturating_add(size)
+        .saturating_add(0xFFF)
+        & !0xFFF;
+    let mapped_size = total.min(64 * 1024 * 1024);
+    if mapped_size == 0 {
+        return false;
+    }
+
+    if UNIVERSAL_MMIO_MAPPED_PHYS.load(Ordering::Acquire) == aligned_phys
+        && UNIVERSAL_MMIO_MAPPED_SIZE.load(Ordering::Acquire) >= mapped_size
+    {
+        return true;
+    }
+
+    let root_phys = MMU_PAGE_TABLE_ROOT.load(Ordering::Acquire);
+    if root_phys == 0 {
+        return false;
+    }
+    let Some(mut alloc) = PtBumpAlloc::from_pool() else {
+        return false;
+    };
+    let hhdm_off = MMU_HHDM_OFFSET.load(Ordering::Acquire);
+    let ubase = UNIVERSAL_MMIO_BASE as u64;
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        let caps = unsafe { x86_probe_cpu_caps() };
+        let cr4: u64;
+        unsafe {
+            core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+        }
+        let la57 = (cr4 & (1 << 12)) != 0;
+        let phys_mask = if caps.phys_bits >= 52 {
+            0x000F_FFFF_FFFF_F000
+        } else {
+            ((1u64 << caps.phys_bits) - 1) & !0xFFF
+        };
+        let root = hhdm_or_ident(root_phys) as *mut u64;
+        let uflags = x86_pte_flags(MmuAttr::UserMmio);
+        let kflags = x86_pte_flags(MmuAttr::MmioDevice);
+        let mut off = 0u64;
+        while off < mapped_size {
+            let pa = aligned_phys.saturating_add(off);
+            let va_u = ubase.saturating_add(off);
+            if !unsafe { x86_map_4k(&mut alloc, root, la57, va_u, pa, uflags, phys_mask) } {
+                return false;
+            }
+            if hhdm_off != 0 {
+                let va_h = hhdm_off.saturating_add(pa);
+                if !unsafe { x86_map_4k(&mut alloc, root, la57, va_h, pa, kflags, phys_mask) } {
+                    return false;
+                }
+            }
+            off = off.saturating_add(4096);
+        }
+        unsafe {
+            core::arch::asm!(
+                "mfence",
+                "mov cr3, {}",
+                "mfence",
+                in(reg) root_phys,
+                options(nostack, preserves_flags),
+            );
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        let ttbr0 = hhdm_or_ident(root_phys) as *mut u64;
+        let ttbr1_phys = MMU_HHDM_ROOT.load(Ordering::Acquire);
+        let ttbr1 = hhdm_or_ident(ttbr1_phys) as *mut u64;
+        let mut off = 0u64;
+        while off < mapped_size {
+            let pa = aligned_phys.saturating_add(off);
+            let va_u = ubase.saturating_add(off);
+            if !unsafe { aa64_map_4k(&mut alloc, ttbr0, va_u, pa, MmuAttr::UserMmio) } {
+                return false;
+            }
+            if ttbr1_phys != 0 && hhdm_off != 0 {
+                let va_h = hhdm_off.saturating_add(pa);
+                if !unsafe { aa64_map_4k(&mut alloc, ttbr1, va_h, pa, MmuAttr::MmioDevice) } {
+                    return false;
+                }
+            }
+            off = off.saturating_add(4096);
+        }
+        unsafe {
+            core::arch::asm!(
+                "dsb ishst",
+                "tlbi vmalle1",
+                "dsb ish",
+                "isb",
+                options(nostack, preserves_flags),
+            );
+        }
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    {
+        let satp: u64;
+        unsafe {
+            core::arch::asm!("csrr {}, satp", out(reg) satp, options(nomem, nostack, preserves_flags));
+        }
+        let levels: u8 = match satp >> 60 {
+            8 => 3,
+            9 => 4,
+            10 => 5,
+            _ => return false,
+        };
+        let root = hhdm_or_ident(root_phys) as *mut u64;
+        let mut off = 0u64;
+        while off < mapped_size {
+            let pa = aligned_phys.saturating_add(off);
+            let va_u = ubase.saturating_add(off);
+            if !unsafe { rv_map(&mut alloc, root, levels, va_u, pa, MmuAttr::UserMmio, false) } {
+                return false;
+            }
+            if hhdm_off != 0 {
+                let va_h = hhdm_off.saturating_add(pa);
+                if !unsafe { rv_map(&mut alloc, root, levels, va_h, pa, MmuAttr::MmioDevice, false) } {
+                    return false;
+                }
+            }
+            off = off.saturating_add(4096);
+        }
+        unsafe {
+            core::arch::asm!(
+                "fence rw, rw",
+                "sfence.vma zero, zero",
+                "fence.i",
+                options(nostack, preserves_flags),
+            );
+        }
+    }
+
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")))]
+    {
+        let _ = (alloc, hhdm_off, ubase);
+    }
+
+    UNIVERSAL_MMIO_MAPPED_PHYS.store(aligned_phys, Ordering::Release);
+    UNIVERSAL_MMIO_MAPPED_SIZE.store(mapped_size, Ordering::Release);
     true
 }
 
@@ -2482,6 +3347,7 @@ extern "C" fn op_init_mmu(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
 fn op_init_mmu_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
     let ctx = unsafe { &mut *ctx_ptr };
     ctx.steps_executed = ctx.steps_executed.saturating_add(1);
+    ensure_user_stubs_initialized();
 
     // Count active 4 KiB pages dynamically from the UEFI firmware memory map + GOP framebuffer.
     let mut mapped: u32 = 0;
@@ -2530,6 +3396,7 @@ fn op_init_mmu_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
         aa64_clean_dcache_poc(ctx_ptr as u64, core::mem::size_of::<SynthRuntimeCtx>());
         let _ = aa64_install_universal_mmu(ctx, cur_el);
         core::arch::asm!("dsb ish", "ic iallu", "dsb ish", "isb", options(nostack, preserves_flags));
+        trap::load_ap_traps();
 
         if !EARLY_GUI_SHOWN.load(Ordering::Acquire) {
             diag_bar(*DIAG_FB_BASE.0.get(), *DIAG_FB_STRIDE.0.get(), 1, DIAG_YELLOW);
@@ -2562,6 +3429,18 @@ fn op_init_mmu_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
     ctx.mmu_mapped_pages = mapped.max(1);
     if ctx.handoff.region_count > 0 {
         ctx.mmu_ready = 1;
+        // Single Universal Rule: immediately map the first discovered active ACPI/DTB MMIO BAR
+        // into the unified user virtual aperture UNIVERSAL_MMIO_BASE upon MMU activation.
+        let ncnt = (ctx.profile.node_count as usize).min(MAX_HARDWARE_NODES);
+        let mut ni = 0usize;
+        while ni < ncnt {
+            let bar = ctx.profile.nodes[ni].bars[0];
+            if bar.active != 0 && bar.is_io == 0 && bar.phys_addr != 0 {
+                let _ = map_device_mmio_universal(bar.phys_addr, bar.size.max(4096));
+                break;
+            }
+            ni += 1;
+        }
         // GUI-First invariant: bring up ASUTRA-GUI immediately using the boot-validated GOP
         // framebuffer BEFORE probing storage, USB, I2C, Network, or Audio controllers.
         if !EARLY_GUI_SHOWN.load(Ordering::Acquire) && ctx.gui_entry_addr != 0 && ctx.handoff.fb.phys_addr != 0 {
@@ -2590,7 +3469,7 @@ fn op_init_intc_timer_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
     let fb_base = unsafe { *DIAG_FB_BASE.0.get() }.max(ctx.handoff.fb.phys_addr);
     let fb_stride = unsafe { *DIAG_FB_STRIDE.0.get() }.max(ctx.handoff.fb.stride_pixels);
     if ctx.gui_frame_seq == 0 && !EARLY_GUI_SHOWN.load(Ordering::Acquire) {
-        unsafe { diag_segment(fb_base, fb_stride, 5, 0, 6, DIAG_ORANGE) };
+        unsafe { diag_segment(hhdm_or_ident(fb_base), fb_stride, 5, 0, 6, DIAG_ORANGE) };
     }
     let intc = ctx.profile.intc_base;
     let tmr = ctx.profile.timer_base;
@@ -2604,34 +3483,138 @@ fn op_init_intc_timer_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
         IsaKind::X86_64 => {
             #[cfg(target_arch = "x86_64")]
             unsafe {
+                if tmr != 0 && is_addr_in_handoff_map(tmr + 0x0010, &ctx.handoff) {
+                    let hpet_cfg_va = hhdm_or_ident(tmr + 0x0010);
+                    if let Some(cfg) = trap::safe_mmio_read_u32(hpet_cfg_va) {
+                        let _ = trap::safe_mmio_write_u32(hpet_cfg_va, cfg | 1);
+                    }
+                }
                 // Check IA32_APIC_BASE MSR (0x1B): bit 11 = global enable, bit 10 = x2APIC.
                 let apic_msr = x86_rdmsr(0x1B);
-                if (apic_msr & (1 << 11)) != 0 {
-                    if (apic_msr & (1 << 10)) != 0 {
-                        let svr = x86_rdmsr(0x80F) as u32;
-                        x86_wrmsr(0x80F, (svr | (1 << 8) | 0xFF) as u64);
-                    } else if intc != 0 && is_addr_in_handoff_map(intc + 0x00F0, &ctx.handoff) {
-                        if let Some(cur) = trap::safe_mmio_read_u32(intc + 0x00F0) {
-                            let _ = trap::safe_mmio_write_u32(intc + 0x00F0, cur | (1 << 8) | 0xFF);
+                let apic_phys = if intc != 0 { intc } else { apic_msr & !0xFFF };
+                let is_x2apic = (apic_msr & (1 << 10)) != 0;
+                let mut apic_10ms_ticks: u32 = 1_000_000;
+
+                if tmr != 0 && is_addr_in_handoff_map(tmr + 0x00F0, &ctx.handoff) {
+                    if let Some(cap_hi) = trap::safe_mmio_read_u32(hhdm_or_ident(tmr + 0x0004)) {
+                        let period_fs = cap_hi as u64;
+                        if period_fs > 0 && period_fs < 100_000_000 {
+                            let hpet_1ms = (1_000_000_000_000u64 / period_fs).max(1);
+                            let cnt_va = hhdm_or_ident(tmr + 0x00F0);
+                            if let Some(h0) = trap::safe_mmio_read_u32(cnt_va) {
+                                let target = h0.wrapping_add(hpet_1ms as u32);
+                                if (apic_msr & (1 << 11)) != 0 {
+                                    if is_x2apic {
+                                        x86_wrmsr(0x83E, 3);
+                                        x86_wrmsr(0x832, 0x0001_0020);
+                                        x86_wrmsr(0x838, 0xFFFF_FFFF);
+                                    } else if is_addr_in_handoff_map(apic_phys + 0x03E0, &ctx.handoff) {
+                                        let _ = trap::safe_mmio_write_u32(hhdm_or_ident(apic_phys + 0x03E0), 3);
+                                        let _ = trap::safe_mmio_write_u32(hhdm_or_ident(apic_phys + 0x0320), 0x0001_0020);
+                                        let _ = trap::safe_mmio_write_u32(hhdm_or_ident(apic_phys + 0x0380), 0xFFFF_FFFF);
+                                    }
+                                    let mut guard = 0u32;
+                                    while guard < 1_000_000 {
+                                        let cur = trap::safe_mmio_read_u32(cnt_va).unwrap_or(target);
+                                        if cur.wrapping_sub(h0) >= (hpet_1ms as u32) {
+                                            break;
+                                        }
+                                        core::hint::spin_loop();
+                                        guard += 1;
+                                    }
+                                    let ccr = if is_x2apic {
+                                        x86_rdmsr(0x839) as u32
+                                    } else {
+                                        trap::safe_mmio_read_u32(hhdm_or_ident(apic_phys + 0x0390)).unwrap_or(0xFFFF_FFFF)
+                                    };
+                                    let elapsed_1ms = 0xFFFF_FFFFu32.wrapping_sub(ccr);
+                                    if elapsed_1ms >= 1_000 {
+                                        apic_10ms_ticks = elapsed_1ms.saturating_mul(10).clamp(10_000, 50_000_000);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
-            }
-            if tmr != 0 && is_addr_in_handoff_map(tmr + 0x0010, &ctx.handoff) {
-                // Enable HPET main counter dynamically via non-faulting MMIO probe.
-                if let Some(cfg) = trap::safe_mmio_read_u32(tmr + 0x0010) {
-                    let _ = trap::safe_mmio_write_u32(tmr + 0x0010, cfg | 1);
+
+                if (apic_msr & (1 << 11)) != 0 {
+                    if is_x2apic {
+                        let svr = x86_rdmsr(0x80F) as u32;
+                        x86_wrmsr(0x80F, (svr | (1 << 8) | 0xFF) as u64);
+                        x86_wrmsr(0x83E, 3); // Divide by 16
+                        x86_wrmsr(0x832, 0x0002_0020); // Periodic mode, unmasked, vector 32
+                        x86_wrmsr(0x838, apic_10ms_ticks as u64);
+                        trap::configure_timer_state(apic_phys, true, apic_10ms_ticks as u64);
+                    } else if apic_phys != 0 && is_addr_in_handoff_map(apic_phys + 0x03E0, &ctx.handoff) {
+                        if let Some(cur) = trap::safe_mmio_read_u32(hhdm_or_ident(apic_phys + 0x00F0)) {
+                            let _ = trap::safe_mmio_write_u32(hhdm_or_ident(apic_phys + 0x00F0), cur | (1 << 8) | 0xFF);
+                        }
+                        let _ = trap::safe_mmio_write_u32(hhdm_or_ident(apic_phys + 0x03E0), 3);
+                        let _ = trap::safe_mmio_write_u32(hhdm_or_ident(apic_phys + 0x0320), 0x0002_0020);
+                        let _ = trap::safe_mmio_write_u32(hhdm_or_ident(apic_phys + 0x0380), apic_10ms_ticks);
+                        trap::configure_timer_state(apic_phys, false, apic_10ms_ticks as u64);
+                    }
+                    if trap::traps_active() {
+                        core::arch::asm!("sti", options(nomem, nostack));
+                    }
                 }
             }
         }
         IsaKind::AArch64 => {
             if intc != 0 && is_addr_in_handoff_map(intc, &ctx.handoff) {
-                let _ = trap::safe_mmio_write_u32(intc, 0x0000_0037);
+                let _ = trap::safe_mmio_write_u32(hhdm_or_ident(intc), 0x0000_0037);
+                if is_addr_in_handoff_map(intc + 0x0100, &ctx.handoff) {
+                    let _ = trap::safe_mmio_write_u32(hhdm_or_ident(intc + 0x0100), 1u32 << 27);
+                }
+                if is_addr_in_handoff_map(intc + 0x1004, &ctx.handoff) {
+                    let _ = trap::safe_mmio_write_u32(hhdm_or_ident(intc + 0x1004), 0xFF);
+                    let _ = trap::safe_mmio_write_u32(hhdm_or_ident(intc + 0x1000), 1);
+                }
+            }
+            #[cfg(target_arch = "aarch64")]
+            unsafe {
+                let freq: u64;
+                core::arch::asm!("mrs {}, cntfrq_el0", out(reg) freq, options(nomem, nostack, preserves_flags));
+                let ticks_10ms = (freq / 100).max(10_000);
+                trap::configure_timer_state(intc, false, ticks_10ms);
+                core::arch::asm!(
+                    "msr cntv_tval_el0, {tv}",
+                    "msr cntv_ctl_el0, {ctl}",
+                    "isb",
+                    tv = in(reg) ticks_10ms,
+                    ctl = in(reg) 1u64,
+                    options(nomem, nostack),
+                );
+                if trap::traps_active() {
+                    core::arch::asm!("msr daifclr, #0x2", options(nomem, nostack));
+                }
             }
         }
         IsaKind::RiscV64 => {
             if intc != 0 && is_addr_in_handoff_map(intc + 0x0020_0000, &ctx.handoff) {
-                let _ = trap::safe_mmio_write_u32(intc + 0x0020_0000, 0);
+                let _ = trap::safe_mmio_write_u32(hhdm_or_ident(intc + 0x0020_0000), 0);
+            }
+            #[cfg(target_arch = "riscv64")]
+            unsafe {
+                let now: u64;
+                core::arch::asm!("csrr {}, time", out(reg) now, options(nomem, nostack, preserves_flags));
+                let ticks_10ms: u64 = 100_000; // 10ms @ 10 MHz standard RISC-V timer
+                trap::configure_timer_state(intc, false, ticks_10ms);
+                trap::sbi_set_timer(now.saturating_add(ticks_10ms));
+                let stie: usize = 1 << 5; // sie.STIE
+                let sum_and_sie: usize = (1 << 18) | 0x2; // sstatus.SUM | sstatus.SIE
+                core::arch::asm!(
+                    "csrs sie, {stie}",
+                    stie = in(reg) stie,
+                    options(nomem, nostack),
+                );
+                if trap::traps_active() {
+                    core::arch::asm!(
+                        "csrs sstatus, {ss}",
+                        ss = in(reg) sum_and_sie,
+                        options(nomem, nostack),
+                    );
+                }
             }
         }
         IsaKind::Unknown => {}
@@ -2683,6 +3666,7 @@ fn op_init_smp_sched_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
         loads[core_id] = loads[core_id].saturating_add(1);
         t += 1;
     }
+    trap::set_preempt_task_count(tasks);
     ctx.active_tasks = tasks;
     0
 }
@@ -2748,21 +3732,52 @@ fn op_mint_caps_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
     0
 }
 
+fn pci_class_for_sandbox_slot(periph_class: usize) -> u8 {
+    match periph_class {
+        PERIPH_STORAGE => PciClass::MASS_STORAGE,
+        PERIPH_NETWORK => PciClass::NETWORK,
+        PERIPH_AUDIO => PciClass::MULTIMEDIA,
+        PERIPH_GPU => PciClass::DISPLAY,
+        PERIPH_USB | PERIPH_I2C => PciClass::SERIAL_BUS,
+        PERIPH_PS2 => PciClass::INPUT,
+        _ => 0xFF,
+    }
+}
+
 fn bind_extra_driver_guarded(
     periph_class: usize,
     mod_entry: u64,
+    handoff: &BootHandoff,
     prof: &SavedHardwareProfile,
     ring: &SpscRing<IpcMessage, 64>,
 ) -> u32 {
     if mod_entry == 0 {
         return 0;
     }
-    if periph_class < MAX_PERIPH_CLASSES && PERIPH_QUARANTINED[periph_class].load(Ordering::Acquire) {
+    if periph_class < trap::TOTAL_QUARANTINE_SLOTS && PERIPH_QUARANTINED[periph_class].load(Ordering::Acquire) {
         return 0;
+    }
+    scan::normalize_device_hardware_for_class(handoff, prof, pci_class_for_sandbox_slot(periph_class));
+    let ncnt = (prof.node_count as usize).min(MAX_HARDWARE_NODES);
+    let mut ni = 0usize;
+    while ni < ncnt {
+        let node = prof.nodes[ni];
+        if node.cap.active != 0
+            && sandbox_slot_for_pci_class(node.class_code, node.subclass, node.prog_if) == periph_class
+            && node.bars[0].active != 0
+            && node.bars[0].is_io == 0
+            && node.bars[0].phys_addr != 0
+        {
+            let _ = map_device_mmio_universal(node.bars[0].phys_addr, node.bars[0].size.max(4096));
+            break;
+        }
+        ni += 1;
     }
     let t0 = boot_counter_now();
     let svc_ptr = ensure_ksvc_vtable();
-    let mut init_req = DriverAbiRequest {
+    let prof_ptr = sync_user_shared_profile(prof);
+    let sh = unsafe { &mut *USER_SHARED.0.get() };
+    sh.drv_req = DriverAbiRequest {
         abi_version: GUI_ABI_VERSION,
         op: DriverAbiOp::InitWithServices as u32,
         result: 0,
@@ -2777,34 +3792,33 @@ fn bind_extra_driver_guarded(
             generation: prof.generation,
             token: CapabilityToken::empty(),
         },
-        profile_ptr: prof,
-        hid_ring: ring,
+        profile_ptr: prof_ptr,
+        hid_ring: ring as *const _,
         buf_ptr: svc_ptr.cast::<u8>(),
         struct_size: core::mem::size_of::<DriverAbiRequest>() as u32,
         _reserved: 0,
         live_registry_ptr: live_registry_ptr(),
     };
-    let entry: ModDrvEntryFn = unsafe { core::mem::transmute(mod_entry) };
-    let rc = entry(&mut init_req);
-    if elapsed_over_budget(t0, 50) && periph_class < MAX_PERIPH_CLASSES {
+    let req_addr = (&mut sh.drv_req as *mut DriverAbiRequest as usize) as u64;
+    let rc = invoke_module_user_mode(mod_entry, req_addr, 0, 0, 0, 0, periph_class);
+    if elapsed_over_budget(t0, 50) && periph_class < trap::TOTAL_QUARANTINE_SLOTS {
         PERIPH_QUARANTINED[periph_class].store(true, Ordering::Release);
     }
-    if rc == AbiStatus::Ok as i32 && init_req.result == AbiStatus::Ok as i32 {
-        return init_req.bound_count;
+    if rc == AbiStatus::Ok as i32 && sh.drv_req.result == AbiStatus::Ok as i32 {
+        return sh.drv_req.bound_count;
     }
-    if rc < 0 && periph_class < MAX_PERIPH_CLASSES {
+    if rc < 0 && periph_class < trap::TOTAL_QUARANTINE_SLOTS {
         PERIPH_QUARANTINED[periph_class].store(true, Ordering::Release);
         return 0;
     }
-    let mut req = init_req;
-    req.op = DriverAbiOp::BindAll as u32;
-    req.buf_len = 16;
-    req.buf_ptr = hid_report_buf_ptr() as *const u8;
-    let brc = entry(&mut req);
-    if (brc < 0 || elapsed_over_budget(t0, 50)) && periph_class < MAX_PERIPH_CLASSES {
+    sh.drv_req.op = DriverAbiOp::BindAll as u32;
+    sh.drv_req.buf_len = 16;
+    sh.drv_req.buf_ptr = hid_report_buf_ptr() as *const u8;
+    let brc = invoke_module_user_mode(mod_entry, req_addr, 0, 0, 0, 0, periph_class);
+    if (brc < 0 || elapsed_over_budget(t0, 50)) && periph_class < trap::TOTAL_QUARANTINE_SLOTS {
         PERIPH_QUARANTINED[periph_class].store(true, Ordering::Release);
     }
-    req.bound_count
+    sh.drv_req.bound_count
 }
 
 fn dispatch_app_op(
@@ -2840,7 +3854,8 @@ fn dispatch_app_op(
         irq_vector: 0,
         nonce: 0xAE99_0000 ^ (pid as u32),
     };
-    let mut req = AppAbiRequest {
+    let sh = unsafe { &mut *USER_SHARED.0.get() };
+    sh.app_req = AppAbiRequest {
         abi_version: GUI_ABI_VERSION,
         op: op as u32,
         result: 0,
@@ -2864,17 +3879,17 @@ fn dispatch_app_op(
             stride_px: APP_SURF_W,
             pixels_ptr: surf_ptr,
             pixel_count: APP_SURF_PIXELS,
-            tx_ring: &APP_TX_RING as *const _,
+            tx_ring: &sh.app_tx_ring as *const _,
         },
-        telemetry: LAST_TELEMETRY.0.get() as *const KernelTelemetryView,
-        vfs: VFS_SNAPSHOT.0.get() as *const VfsDirSnapshot,
+        telemetry: &sh.last_telemetry as *const KernelTelemetryView,
+        vfs: &sh.vfs_snapshot as *const VfsDirSnapshot,
         struct_size: core::mem::size_of::<AppAbiRequest>() as u32,
         _reserved: 0,
         ext_keycode,
         _ext_pad: [0; 6],
     };
-    let entry: ModAppEntryFn = unsafe { core::mem::transmute(mod_info.entry) };
-    let _ = entry(&mut req);
+    let req_addr = (&mut sh.app_req as *mut AppAbiRequest as usize) as u64;
+    let _ = invoke_module_user_mode(mod_info.entry, req_addr, 0, 0, 0, 0, PERIPH_APP);
 }
 
 fn push_attach_app_surface(pid: u16, workspace: u8, surf_ptr: *const u32, generation: u32) {
@@ -2900,7 +3915,7 @@ fn push_attach_app_surface(pid: u16, workspace: u8, surf_ptr: *const u32, genera
     msg.payload[0] = ((APP_SURF_W as u64) << 32) | (APP_SURF_H as u64);
     msg.payload[1] = APP_SURF_W as u64;
     msg.payload[2] = workspace as u64;
-    let _ = GUI_EVENT_RING.push(msg);
+    let _ = user_gui_event_ring().push(msg);
 }
 
 fn dispatch_app_hotplug_op(
@@ -2932,7 +3947,8 @@ fn dispatch_app_hotplug_op(
         irq_vector: 0,
         nonce: 0xAE99_0000 ^ (pid as u32),
     };
-    let mut req = AppAbiRequest {
+    let sh = unsafe { &mut *USER_SHARED.0.get() };
+    sh.app_req = AppAbiRequest {
         abi_version: GUI_ABI_VERSION,
         op: AppAbiOp::DeviceHotPlug as u32,
         result: 0,
@@ -2956,18 +3972,18 @@ fn dispatch_app_hotplug_op(
             stride_px: APP_SURF_W,
             pixels_ptr: surf_ptr,
             pixel_count: APP_SURF_PIXELS,
-            tx_ring: &APP_TX_RING as *const _,
+            tx_ring: &sh.app_tx_ring as *const _,
         },
-        telemetry: LAST_TELEMETRY.0.get() as *const KernelTelemetryView,
-        vfs: VFS_SNAPSHOT.0.get() as *const VfsDirSnapshot,
+        telemetry: &sh.last_telemetry as *const KernelTelemetryView,
+        vfs: &sh.vfs_snapshot as *const VfsDirSnapshot,
         struct_size: core::mem::size_of::<AppAbiRequest>() as u32,
         _reserved: 0,
         ext_keycode: 0,
         _ext_pad: [0; 6],
     };
-    let entry: ModAppEntryFn = unsafe { core::mem::transmute(mod_info.entry) };
-    let rc = entry(&mut req);
-    if rc < 0 { rc } else { req.result }
+    let req_addr = (&mut sh.app_req as *mut AppAbiRequest as usize) as u64;
+    let rc = invoke_module_user_mode(mod_info.entry, req_addr, 0, 0, 0, 0, PERIPH_APP);
+    if rc < 0 { rc } else { sh.app_req.result }
 }
 
 fn notify_os_and_apps_hotplug(
@@ -2977,7 +3993,7 @@ fn notify_os_and_apps_hotplug(
     event: DeviceEvent,
     token: CapabilityToken,
 ) {
-    let _ = GUI_EVENT_RING.push(event.to_ipc_message(token));
+    let _ = user_gui_event_ring().push(event.to_ipc_message(token));
     let (driver_id, attached, class_code) = match event {
         DeviceEvent::Added { driver_id, class_code } => (driver_id, 1u8, class_code),
         DeviceEvent::Removed { driver_id } => (driver_id, 0u8, 0u8),
@@ -2988,7 +4004,14 @@ fn notify_os_and_apps_hotplug(
         } else {
             1
         };
-        let mut os_req = OsAbiRequest {
+        let uprof = if !profile_ptr.is_null() {
+            sync_user_shared_profile(unsafe { &*profile_ptr })
+        } else {
+            core::ptr::null()
+        };
+        let ucache = sync_user_shared_cache();
+        let sh = unsafe { &mut *USER_SHARED.0.get() };
+        sh.os_req = OsAbiRequest {
             abi_version: GUI_ABI_VERSION,
             op: OsAbiOp::HotPlugNotify as u32,
             smp_cpu_count: smp_cpus,
@@ -2997,21 +4020,21 @@ fn notify_os_and_apps_hotplug(
             afs24_generation: driver_id,
             active_procs: ((attached as u32) << 8) | (class_code as u32),
             storage_cap: token,
-            profile_ptr,
-            cache_ptr: unsafe { &*NATIVE_CACHE_HDR.0.get() },
+            profile_ptr: uprof,
+            cache_ptr: ucache,
             block_write_addr: 0,
             struct_size: core::mem::size_of::<OsAbiRequest>() as u32,
             _reserved: 0,
         };
-        let os_fn: ModOsEntryFn = unsafe { core::mem::transmute(os_entry_addr) };
-        let _ = os_fn(&mut os_req);
+        let req_addr = (&mut sh.os_req as *mut OsAbiRequest as usize) as u64;
+        let _ = invoke_module_user_mode(os_entry_addr, req_addr, 0, 0, 0, 0, PERIPH_OS);
     }
     let term_mod = unsafe { *APP_TERM_MOD.0.get() };
     let ff_mod = unsafe { *APP_FF_MOD.0.get() };
     let fm_mod = unsafe { *APP_FM_MOD.0.get() };
-    let term_surf = unsafe { (*APP_SURF_TERM.0.get()).as_mut_ptr() };
-    let ff_surf = unsafe { (*APP_SURF_FF.0.get()).as_mut_ptr() };
-    let fm_surf = unsafe { (*APP_SURF_FM.0.get()).as_mut_ptr() };
+    let term_surf = unsafe { (*APP_SURF_TERM.0.get()).0.as_mut_ptr() };
+    let ff_surf = unsafe { (*APP_SURF_FF.0.get()).0.as_mut_ptr() };
+    let fm_surf = unsafe { (*APP_SURF_FM.0.get()).0.as_mut_ptr() };
     let _ = dispatch_app_hotplug_op(term_mod, 5, term_surf, driver_id, attached, class_code, generation);
     let _ = dispatch_app_hotplug_op(ff_mod, 4, ff_surf, driver_id, attached, class_code, generation);
     let _ = dispatch_app_hotplug_op(fm_mod, 6, fm_surf, driver_id, attached, class_code, generation);
@@ -3045,6 +4068,27 @@ fn hotplug_resolve_device(driver_id: u32) -> Result<DriverSlotInfo, AbiStatus> {
     }
 }
 
+#[inline]
+fn sandbox_slot_for_pci_class(class_code: u8, subclass: u8, prog_if: u8) -> usize {
+    match class_code {
+        PciClass::MASS_STORAGE => PERIPH_STORAGE,
+        PciClass::NETWORK => PERIPH_NETWORK,
+        PciClass::MULTIMEDIA => PERIPH_AUDIO,
+        PciClass::DISPLAY => PERIPH_GPU,
+        PciClass::SERIAL_BUS => {
+            if subclass == PciClass::SERIAL_USB_SUB || prog_if == PciClass::USB_XHCI_PIF {
+                PERIPH_USB
+            } else if subclass == PciClass::SERIAL_I2C_SUB {
+                PERIPH_I2C
+            } else {
+                PERIPH_HYBRID_INPUT
+            }
+        }
+        PciClass::INPUT => PERIPH_PS2,
+        _ => PERIPH_HYBRID_INPUT,
+    }
+}
+
 fn hotplug_attach_device(
     os_entry_addr: u64,
     profile_ptr: *const SavedHardwareProfile,
@@ -3067,7 +4111,21 @@ fn hotplug_attach_device(
         token,
     )?;
     if mod_entry != 0 {
-        let mut req = DriverAbiRequest {
+        if !profile_ptr.is_null() {
+            let sctx = unsafe { &*SYNTH_CTX.0.get() };
+            scan::normalize_device_hardware_for_class(&sctx.handoff, unsafe { &*profile_ptr }, class_code);
+        }
+        if token.mmio_base != 0 {
+            let _ = map_device_mmio_universal(token.mmio_base, token.mmio_size.max(4096));
+        }
+        let slot = sandbox_slot_for_pci_class(class_code, subclass, prog_if);
+        let uprof = if !profile_ptr.is_null() {
+            sync_user_shared_profile(unsafe { &*profile_ptr })
+        } else {
+            core::ptr::null()
+        };
+        let sh = unsafe { &mut *USER_SHARED.0.get() };
+        sh.drv_req = DriverAbiRequest {
             abi_version: GUI_ABI_VERSION,
             op: DriverAbiOp::HotPlug as u32,
             result: 0,
@@ -3082,16 +4140,16 @@ fn hotplug_attach_device(
                 generation,
                 token,
             },
-            profile_ptr,
-            hid_ring: &DRV_RING_HYBRID,
+            profile_ptr: uprof,
+            hid_ring: &sh.drv_ring_hybrid as *const _,
             buf_ptr: hid_report_buf_ptr() as *const u8,
             struct_size: core::mem::size_of::<DriverAbiRequest>() as u32,
             _reserved: 0,
             live_registry_ptr: live_registry_ptr(),
         };
-        let entry: ModDrvEntryFn = unsafe { core::mem::transmute(mod_entry) };
-        let rc = entry(&mut req);
-        if rc < 0 || req.result < 0 {
+        let req_addr = (&mut sh.drv_req as *mut DriverAbiRequest as usize) as u64;
+        let rc = invoke_module_user_mode(mod_entry, req_addr, 0, 0, 0, 0, slot);
+        if rc < 0 || sh.drv_req.result < 0 {
             let _ = DRIVER_SLOTS.detach(handle);
             return Err(AbiStatus::MissingProfileOrCap);
         }
@@ -3120,7 +4178,14 @@ fn hotplug_detach_device(
     };
     let info = DRIVER_SLOTS.detach(handle)?;
     if info.mod_entry != 0 {
-        let mut req = DriverAbiRequest {
+        let slot = sandbox_slot_for_pci_class(info.class_code, info.subclass, info.prog_if);
+        let uprof = if !profile_ptr.is_null() {
+            sync_user_shared_profile(unsafe { &*profile_ptr })
+        } else {
+            core::ptr::null()
+        };
+        let sh = unsafe { &mut *USER_SHARED.0.get() };
+        sh.drv_req = DriverAbiRequest {
             abi_version: GUI_ABI_VERSION,
             op: DriverAbiOp::Detach as u32,
             result: 0,
@@ -3135,15 +4200,15 @@ fn hotplug_detach_device(
                 generation,
                 token: info.token,
             },
-            profile_ptr,
-            hid_ring: &DRV_RING_HYBRID,
+            profile_ptr: uprof,
+            hid_ring: &sh.drv_ring_hybrid as *const _,
             buf_ptr: hid_report_buf_ptr() as *const u8,
             struct_size: core::mem::size_of::<DriverAbiRequest>() as u32,
             _reserved: 0,
             live_registry_ptr: live_registry_ptr(),
         };
-        let entry: ModDrvEntryFn = unsafe { core::mem::transmute(info.mod_entry) };
-        let _ = entry(&mut req);
+        let req_addr = (&mut sh.drv_req as *mut DriverAbiRequest as usize) as u64;
+        let _ = invoke_module_user_mode(info.mod_entry, req_addr, 0, 0, 0, 0, slot);
     }
     notify_os_and_apps_hotplug(
         os_entry_addr,
@@ -3163,7 +4228,12 @@ fn poll_extra_driver_ring(
     generation: u32,
 ) -> (u32, u32, u32, CapabilityToken) {
     if mod_entry != 0 {
-        let mut req = DriverAbiRequest {
+        if tok.mmio_base != 0 {
+            let _ = map_device_mmio_universal(tok.mmio_base, tok.mmio_size.max(4096));
+        }
+        let uprof = sync_user_shared_profile(prof);
+        let sh = unsafe { &mut *USER_SHARED.0.get() };
+        sh.drv_req = DriverAbiRequest {
             abi_version: GUI_ABI_VERSION,
             op: DriverAbiOp::PollHid as u32,
             result: 0,
@@ -3178,15 +4248,15 @@ fn poll_extra_driver_ring(
                 generation,
                 token: tok,
             },
-            profile_ptr: prof,
-            hid_ring: ring,
+            profile_ptr: uprof,
+            hid_ring: ring as *const _,
             buf_ptr: hid_report_buf_ptr() as *const u8,
             struct_size: core::mem::size_of::<DriverAbiRequest>() as u32,
             _reserved: 0,
             live_registry_ptr: live_registry_ptr(),
         };
-        let entry: ModDrvEntryFn = unsafe { core::mem::transmute(mod_entry) };
-        let _ = entry(&mut req);
+        let req_addr = (&mut sh.drv_req as *mut DriverAbiRequest as usize) as u64;
+        let _ = invoke_module_user_mode(mod_entry, req_addr, 0, 0, 0, 0, PERIPH_HYBRID_INPUT);
     }
     let mut forwarded = 0u32;
     let mut hp_changed = 0u32;
@@ -3195,9 +4265,9 @@ fn poll_extra_driver_ring(
     let term_mod = unsafe { *APP_TERM_MOD.0.get() };
     let ff_mod = unsafe { *APP_FF_MOD.0.get() };
     let fm_mod = unsafe { *APP_FM_MOD.0.get() };
-    let term_surf = unsafe { (*APP_SURF_TERM.0.get()).as_mut_ptr() };
-    let ff_surf = unsafe { (*APP_SURF_FF.0.get()).as_mut_ptr() };
-    let fm_surf = unsafe { (*APP_SURF_FM.0.get()).as_mut_ptr() };
+    let term_surf = unsafe { (*APP_SURF_TERM.0.get()).0.as_mut_ptr() };
+    let ff_surf = unsafe { (*APP_SURF_FF.0.get()).0.as_mut_ptr() };
+    let fm_surf = unsafe { (*APP_SURF_FM.0.get()).0.as_mut_ptr() };
 
     while let Some(msg) = ring.pop() {
         if msg.opcode == HID_OP_KEY {
@@ -3314,7 +4384,7 @@ fn poll_extra_driver_ring(
                 hp_tok = msg.token;
             }
         }
-        let _ = GUI_EVENT_RING.push(msg);
+        let _ = user_gui_event_ring().push(msg);
         forwarded = forwarded.saturating_add(1);
     }
     (forwarded, hp_changed, hp_conn, hp_tok)
@@ -3378,7 +4448,7 @@ fn op_bind_drivers_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
     let fb_base = unsafe { *DIAG_FB_BASE.0.get() }.max(ctx.handoff.fb.phys_addr);
     let fb_stride = unsafe { *DIAG_FB_STRIDE.0.get() }.max(ctx.handoff.fb.stride_pixels);
     if ctx.gui_frame_seq == 0 && !EARLY_GUI_SHOWN.load(Ordering::Acquire) {
-        unsafe { diag_segment(fb_base, fb_stride, 5, 1, 6, DIAG_AMBER) };
+        unsafe { diag_segment(hhdm_or_ident(fb_base), fb_stride, 5, 1, 6, DIAG_AMBER) };
     }
     let hybrid_entry = unsafe { (*DRV_HYBRID_INPUT_MOD.0.get()).entry };
     let usb_entry = unsafe { (*DRV_USB_MOD.0.get()).entry };
@@ -3389,23 +4459,26 @@ fn op_bind_drivers_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
     let audio_entry = unsafe { (*DRV_AUDIO_MOD.0.get()).entry };
     let gpu_entry = unsafe { (*DRV_GPU_MOD.0.get()).entry };
     let mut extra_bound = 0u32;
-    extra_bound = extra_bound.saturating_add(bind_extra_driver_guarded(PERIPH_STORAGE, stor_entry, &ctx.profile, &GUI_EVENT_RING));
-    extra_bound = extra_bound.saturating_add(bind_extra_driver_guarded(PERIPH_NETWORK, net_entry, &ctx.profile, &GUI_EVENT_RING));
-    extra_bound = extra_bound.saturating_add(bind_extra_driver_guarded(PERIPH_AUDIO, audio_entry, &ctx.profile, &GUI_EVENT_RING));
-    extra_bound = extra_bound.saturating_add(bind_extra_driver_guarded(PERIPH_GPU, gpu_entry, &ctx.profile, &GUI_EVENT_RING));
+    extra_bound = extra_bound.saturating_add(bind_extra_driver_guarded(PERIPH_STORAGE, stor_entry, &ctx.handoff, &ctx.profile, user_gui_event_ring()));
+    extra_bound = extra_bound.saturating_add(bind_extra_driver_guarded(PERIPH_NETWORK, net_entry, &ctx.handoff, &ctx.profile, user_gui_event_ring()));
+    extra_bound = extra_bound.saturating_add(bind_extra_driver_guarded(PERIPH_AUDIO, audio_entry, &ctx.handoff, &ctx.profile, user_gui_event_ring()));
+    extra_bound = extra_bound.saturating_add(bind_extra_driver_guarded(PERIPH_GPU, gpu_entry, &ctx.handoff, &ctx.profile, user_gui_event_ring()));
     if hybrid_entry != 0 {
-        extra_bound = extra_bound.saturating_add(bind_extra_driver_guarded(PERIPH_HYBRID_INPUT, hybrid_entry, &ctx.profile, &DRV_RING_HYBRID));
+        extra_bound = extra_bound.saturating_add(bind_extra_driver_guarded(PERIPH_HYBRID_INPUT, hybrid_entry, &ctx.handoff, &ctx.profile, user_drv_ring_hybrid()));
     } else {
-        extra_bound = extra_bound.saturating_add(bind_extra_driver_guarded(PERIPH_USB, usb_entry, &ctx.profile, &DRV_RING_XHCI));
-        extra_bound = extra_bound.saturating_add(bind_extra_driver_guarded(PERIPH_PS2, ps2_entry, &ctx.profile, &DRV_RING_PS2));
-        extra_bound = extra_bound.saturating_add(bind_extra_driver_guarded(PERIPH_I2C, i2c_entry, &ctx.profile, &DRV_RING_I2C));
+        extra_bound = extra_bound.saturating_add(bind_extra_driver_guarded(PERIPH_USB, usb_entry, &ctx.handoff, &ctx.profile, user_drv_ring_xhci()));
+        extra_bound = extra_bound.saturating_add(bind_extra_driver_guarded(PERIPH_PS2, ps2_entry, &ctx.handoff, &ctx.profile, user_drv_ring_ps2()));
+        extra_bound = extra_bound.saturating_add(bind_extra_driver_guarded(PERIPH_I2C, i2c_entry, &ctx.handoff, &ctx.profile, user_drv_ring_i2c()));
     }
 
     let mut drv_rc = 0i32;
     let mut base_bound = ctx.profile.node_count;
     if ctx.drv_entry_addr != 0 {
+        scan::normalize_device_hardware_for_class(&ctx.handoff, &ctx.profile, 0xFF);
         let svc_ptr = ensure_ksvc_vtable();
-        let mut svc_req = DriverAbiRequest {
+        let uprof = sync_user_shared_profile(&ctx.profile);
+        let sh = unsafe { &mut *USER_SHARED.0.get() };
+        sh.drv_req = DriverAbiRequest {
             abi_version: GUI_ABI_VERSION,
             op: DriverAbiOp::InitWithServices as u32,
             result: 0,
@@ -3420,25 +4493,24 @@ fn op_bind_drivers_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
                 generation: ctx.profile.generation,
                 token: CapabilityToken::empty(),
             },
-            profile_ptr: &ctx.profile,
-            hid_ring: &DRV_RING_HYBRID,
+            profile_ptr: uprof,
+            hid_ring: &sh.drv_ring_hybrid as *const _,
             buf_ptr: svc_ptr.cast::<u8>(),
             struct_size: core::mem::size_of::<DriverAbiRequest>() as u32,
             _reserved: 0,
             live_registry_ptr: live_registry_ptr(),
         };
-        let entry: ModDrvEntryFn = unsafe { core::mem::transmute(ctx.drv_entry_addr) };
-        let init_rc = entry(&mut svc_req);
-        if init_rc == AbiStatus::Ok as i32 && svc_req.result == AbiStatus::Ok as i32 {
-            base_bound = svc_req.bound_count;
+        let req_addr = (&mut sh.drv_req as *mut DriverAbiRequest as usize) as u64;
+        let init_rc = invoke_module_user_mode(ctx.drv_entry_addr, req_addr, 0, 0, 0, 0, PERIPH_HYBRID_INPUT);
+        if init_rc == AbiStatus::Ok as i32 && sh.drv_req.result == AbiStatus::Ok as i32 {
+            base_bound = sh.drv_req.bound_count;
             drv_rc = init_rc;
         } else {
-            let mut req = svc_req;
-            req.op = DriverAbiOp::BindAll as u32;
-            req.buf_len = 16;
-            req.buf_ptr = hid_report_buf_ptr() as *const u8;
-            drv_rc = entry(&mut req);
-            base_bound = req.bound_count;
+            sh.drv_req.op = DriverAbiOp::BindAll as u32;
+            sh.drv_req.buf_len = 16;
+            sh.drv_req.buf_ptr = hid_report_buf_ptr() as *const u8;
+            drv_rc = invoke_module_user_mode(ctx.drv_entry_addr, req_addr, 0, 0, 0, 0, PERIPH_HYBRID_INPUT);
+            base_bound = sh.drv_req.bound_count;
         }
     }
 
@@ -3451,6 +4523,9 @@ fn op_bind_drivers_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
     while i < ncnt {
         let node = ctx.profile.nodes[i];
         if node.cap.active != 0 && NODE_DRIVER_HANDLES[i].load(Ordering::Acquire) == INVALID_DRIVER_ID {
+            if node.bars[0].active != 0 && node.bars[0].is_io == 0 && node.bars[0].phys_addr != 0 {
+                let _ = map_device_mmio_universal(node.bars[0].phys_addr, node.bars[0].size.max(4096));
+            }
             let target_entry = mod_entry_for_class(node.class_code, node.subclass, node.prog_if, fallback_drv);
             let res = hotplug_attach_device(
                 os_entry,
@@ -3507,7 +4582,7 @@ fn op_hotplug_daemon_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
     let fb_base = unsafe { *DIAG_FB_BASE.0.get() }.max(ctx.handoff.fb.phys_addr);
     let fb_stride = unsafe { *DIAG_FB_STRIDE.0.get() }.max(ctx.handoff.fb.stride_pixels);
     if ctx.gui_frame_seq == 0 && !EARLY_GUI_SHOWN.load(Ordering::Acquire) {
-        unsafe { diag_segment(fb_base, fb_stride, 5, 2, 6, DIAG_TEAL) };
+        unsafe { diag_segment(hhdm_or_ident(fb_base), fb_stride, 5, 2, 6, DIAG_TEAL) };
     }
 
     let hybrid_tok = find_live_hid_capability(&ctx.handoff, &ctx.profile);
@@ -3522,7 +4597,7 @@ fn op_hotplug_daemon_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
         active_input_entry,
         hybrid_tok,
         &ctx.profile,
-        &DRV_RING_HYBRID,
+        user_drv_ring_hybrid(),
         gen,
     );
 
@@ -3569,7 +4644,7 @@ fn op_hotplug_daemon_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
         total_events = total_events.saturating_add(1);
     }
 
-    while let Some(app_msg) = APP_TX_RING.pop() {
+    while let Some(app_msg) = user_app_tx_ring().pop() {
         if app_msg.opcode == GUI_IPC_OP_POWER_EVENT || app_msg.opcode == ABI_OP_POWER_STATE {
             let mut pwr_ioctl = DevIoctlRequest::empty();
             pwr_ioctl.ioctl_cmd = DEV_IOCTL_POWER;
@@ -3584,8 +4659,81 @@ fn op_hotplug_daemon_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
             pwr_ioctl.flags = app_msg.payload_crc;
             pwr_ioctl.token = app_msg.token;
             let _ = dispatch_power_ioctl(ctx.os_entry_addr, &mut pwr_ioctl);
-        } else if app_msg.opcode == APP_IPC_OP_VFS_SYNC && ctx.os_entry_addr != 0 {
-            let mut vfs_req = OsAbiRequest {
+        } else if (app_msg.opcode == APP_IPC_OP_VFS_SYNC
+            || app_msg.opcode == APM_IPC_OP_INSTALL
+            || app_msg.opcode == APM_IPC_OP_REMOVE
+            || app_msg.opcode == APM_IPC_OP_LIST
+            || app_msg.opcode == APM_IPC_OP_INFO
+            || app_msg.opcode == APM_IPC_OP_SHORTCUT_UPDATE)
+            && ctx.os_entry_addr != 0
+        {
+            let uprof = sync_user_shared_profile(&ctx.profile);
+            let sh = unsafe { &mut *USER_SHARED.0.get() };
+            if app_msg.opcode != APP_IPC_OP_VFS_SYNC {
+                let (name_buf, name_len) = apm_unpack_name24(app_msg.payload);
+                sh.apm_req = ApmControlRequest::empty();
+                sh.apm_req.flags = (app_msg.arg0 & 0xFFFF_FFFF) as u32;
+                sh.apm_req.size_bytes = ((app_msg.arg0 >> 32) & 0xFFFF_FFFF) as u32;
+                sh.apm_req.required_caps = (app_msg.arg1 & 0xFFFF_FFFF) as u32;
+                sh.apm_req.class_code = if (sh.apm_req.flags & APM_FLAG_DRIVER) != 0 { 1 } else { 0 };
+                sh.apm_req.set_name(&name_buf[..name_len]);
+                sh.apm_req.op = match app_msg.opcode {
+                    APM_IPC_OP_INSTALL => ApmOp::Install as u32,
+                    APM_IPC_OP_REMOVE => ApmOp::Remove as u32,
+                    APM_IPC_OP_LIST => ApmOp::List as u32,
+                    APM_IPC_OP_INFO => ApmOp::Info as u32,
+                    _ => {
+                        if (sh.apm_req.flags & APM_FLAG_SHORTCUT_REMOVE) != 0 {
+                            ApmOp::ShortcutRemove as u32
+                        } else {
+                            ApmOp::ShortcutSet as u32
+                        }
+                    }
+                };
+                sh.os_req = OsAbiRequest {
+                    abi_version: GUI_ABI_VERSION,
+                    op: OsAbiOp::ApmControl as u32,
+                    smp_cpu_count: ctx.profile.smp_cpu_count,
+                    _pad: [0; 3],
+                    result: 0,
+                    afs24_generation: 0,
+                    active_procs: 0,
+                    storage_cap: sh.storage_cap_copy,
+                    profile_ptr: uprof,
+                    cache_ptr: core::ptr::null(),
+                    block_write_addr: (&mut sh.apm_req as *mut ApmControlRequest as usize) as u64,
+                    struct_size: core::mem::size_of::<OsAbiRequest>() as u32,
+                    _reserved: 0,
+                };
+                let req_addr = (&mut sh.os_req as *mut OsAbiRequest as usize) as u64;
+                let _ = invoke_module_user_mode(ctx.os_entry_addr, req_addr, 0, 0, 0, 0, PERIPH_OS);
+
+                // Live unload dynamic module slot on `apm remove` without reboot.
+                if app_msg.opcode == APM_IPC_OP_REMOVE && name_len > 0 {
+                    let store = unsafe { &mut *DYNAMIC_MODULE_STORE.0.get() };
+                    let mut si = 0usize;
+                    while si < APM_MAX_PACKAGES {
+                        let sl = &mut store[si];
+                        if sl.active != 0 && sl.name_len as usize == name_len {
+                            let mut eq = true;
+                            let mut bi = 0usize;
+                            while bi < name_len {
+                                if sl.name[bi].to_ascii_lowercase() != name_buf[bi].to_ascii_lowercase() {
+                                    eq = false;
+                                    break;
+                                }
+                                bi += 1;
+                            }
+                            if eq {
+                                sl.active = 0;
+                                sl.module = LoadedModule::empty();
+                            }
+                        }
+                        si += 1;
+                    }
+                }
+            }
+            sh.os_req = OsAbiRequest {
                 abi_version: GUI_ABI_VERSION,
                 op: OsAbiOp::ListVfs as u32,
                 smp_cpu_count: ctx.profile.smp_cpu_count,
@@ -3594,16 +4742,16 @@ fn op_hotplug_daemon_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
                 afs24_generation: 0,
                 active_procs: 0,
                 storage_cap: CapabilityToken::empty(),
-                profile_ptr: &ctx.profile,
+                profile_ptr: uprof,
                 cache_ptr: core::ptr::null(),
-                block_write_addr: (VFS_SNAPSHOT.0.get() as usize) as u64,
+                block_write_addr: (&sh.vfs_snapshot as *const VfsDirSnapshot as usize) as u64,
                 struct_size: core::mem::size_of::<OsAbiRequest>() as u32,
                 _reserved: 0,
             };
-            let os_fn: ModOsEntryFn = unsafe { core::mem::transmute(ctx.os_entry_addr) };
-            let _ = os_fn(&mut vfs_req);
+            let req_addr = (&mut sh.os_req as *mut OsAbiRequest as usize) as u64;
+            let _ = invoke_module_user_mode(ctx.os_entry_addr, req_addr, 0, 0, 0, 0, PERIPH_OS);
             let fm_mod = unsafe { *APP_FM_MOD.0.get() };
-            let fm_surf = unsafe { (*APP_SURF_FM.0.get()).as_mut_ptr() };
+            let fm_surf = unsafe { (*APP_SURF_FM.0.get()).0.as_mut_ptr() };
             dispatch_app_op(
                 fm_mod,
                 6,
@@ -3618,7 +4766,7 @@ fn op_hotplug_daemon_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
                 ctx.profile.generation,
             );
         }
-        let _ = GUI_EVENT_RING.push(app_msg);
+        let _ = user_gui_event_ring().push(app_msg);
     }
 
     ctx.hotplug_events = total_events;
@@ -3637,9 +4785,8 @@ extern "C" fn op_emit_serial(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
 fn op_emit_serial_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
     let ctx = unsafe { &mut *ctx_ptr };
     ctx.steps_executed = ctx.steps_executed.saturating_add(1);
-    scan::emit_dynamic_serial(
-        ctx.handoff.serial_addr_space,
-        ctx.handoff.serial_base,
+    emit_kernel_serial(
+        &ctx.handoff,
         b"[ABANTO-KERNEL v9.0] AKB9-IR synthesized native OS (MMU+INTC+SMP+ADM+AFS24) active.\r\n",
     );
     0
@@ -3659,13 +4806,17 @@ fn op_handoff_os_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
     let fb_base = unsafe { *DIAG_FB_BASE.0.get() }.max(ctx.handoff.fb.phys_addr);
     let fb_stride = unsafe { *DIAG_FB_STRIDE.0.get() }.max(ctx.handoff.fb.stride_pixels);
     if ctx.gui_frame_seq == 0 && !EARLY_GUI_SHOWN.load(Ordering::Acquire) {
-        unsafe { diag_segment(fb_base, fb_stride, 5, 3, 6, DIAG_SKY) };
+        unsafe { diag_segment(hhdm_or_ident(fb_base), fb_stride, 5, 3, 6, DIAG_SKY) };
     }
     if ctx.os_entry_addr != 0 {
         let storage_cap = unsafe { *STORAGE_CAP.0.get() };
-        let entry: ModOsEntryFn = unsafe { core::mem::transmute(ctx.os_entry_addr) };
-
-        let mut init_req = OsAbiRequest {
+        let uprof = sync_user_shared_profile(&ctx.profile);
+        let ucache = sync_user_shared_cache();
+        let blk_write_stub = user_stub_addr(STUB_OFF_BLK_WRITE);
+        let blk_read_stub = user_stub_addr(STUB_OFF_BLK_READ);
+        let sh = unsafe { &mut *USER_SHARED.0.get() };
+        sh.storage_cap_copy = storage_cap;
+        sh.os_req = OsAbiRequest {
             abi_version: GUI_ABI_VERSION,
             op: OsAbiOp::InitSmp as u32,
             smp_cpu_count: ctx.profile.smp_cpu_count,
@@ -3674,64 +4825,61 @@ fn op_handoff_os_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
             afs24_generation: 0,
             active_procs: 0,
             storage_cap,
-            profile_ptr: &ctx.profile,
-            cache_ptr: unsafe { &*NATIVE_CACHE_HDR.0.get() },
-            block_write_addr: block_write_bridge as usize as u64,
+            profile_ptr: uprof,
+            cache_ptr: ucache,
+            block_write_addr: blk_write_stub,
             struct_size: core::mem::size_of::<OsAbiRequest>() as u32,
             _reserved: 0,
         };
-        let _ = entry(&mut init_req);
+        let req_addr = (&mut sh.os_req as *mut OsAbiRequest as usize) as u64;
+        let _ = invoke_module_user_mode(ctx.os_entry_addr, req_addr, 0, 0, 0, 0, PERIPH_OS);
 
         // Non-blocking AFS24 cold-boot load/persist: if storage is absent or quarantined,
         // perform an in-memory AFS24 commit (`block_write_addr = 0`) so VFS/generation still come up.
-        let mut spawn_req;
         let storage_live = storage_cap.active != 0
             && !SUBSYS_BLOCK_OPS.load(Ordering::Acquire).is_null()
             && !PERIPH_QUARANTINED[PERIPH_STORAGE].load(Ordering::Acquire);
         if storage_live {
-            let mut load_req = init_req;
-            load_req.op = OsAbiOp::Afs24Persist as u32;
-            load_req.block_write_addr = block_read_bridge as usize as u64;
-            load_req._reserved = 1;
-            let _ = entry(&mut load_req);
+            sh.os_req.op = OsAbiOp::Afs24Persist as u32;
+            sh.os_req.block_write_addr = blk_read_stub;
+            sh.os_req._reserved = 1;
+            let _ = invoke_module_user_mode(ctx.os_entry_addr, req_addr, 0, 0, 0, 0, PERIPH_OS);
         }
-        let mut persist_req = init_req;
-        persist_req.op = OsAbiOp::Afs24Persist as u32;
-        persist_req.block_write_addr = if storage_live
+        sh.os_req.op = OsAbiOp::Afs24Persist as u32;
+        sh.os_req.block_write_addr = if storage_live
             && !PERIPH_QUARANTINED[PERIPH_STORAGE].load(Ordering::Acquire)
         {
-            block_write_bridge as usize as u64
+            blk_write_stub
         } else {
             0
         };
-        let _ = entry(&mut persist_req);
-        spawn_req = persist_req;
+        sh.os_req._reserved = 0;
+        let _ = invoke_module_user_mode(ctx.os_entry_addr, req_addr, 0, 0, 0, 0, PERIPH_OS);
 
-        spawn_req.op = OsAbiOp::SpawnAep as u32;
-        let _ = entry(&mut spawn_req);
+        sh.os_req.op = OsAbiOp::SpawnAep as u32;
+        sh.os_req.block_write_addr = 0;
+        let _ = invoke_module_user_mode(ctx.os_entry_addr, req_addr, 0, 0, 0, 0, PERIPH_OS);
 
-        let mut vfs_req = spawn_req;
-        vfs_req.op = OsAbiOp::ListVfs as u32;
-        vfs_req.block_write_addr = (VFS_SNAPSHOT.0.get() as usize) as u64;
-        let _ = entry(&mut vfs_req);
-
-        ctx.afs24_generation = spawn_req.afs24_generation;
-        if spawn_req.active_procs > ctx.active_tasks {
-            ctx.active_tasks = spawn_req.active_procs;
+        ctx.afs24_generation = sh.os_req.afs24_generation;
+        if sh.os_req.active_procs > ctx.active_tasks {
+            ctx.active_tasks = sh.os_req.active_procs;
         }
+
+        sh.os_req.op = OsAbiOp::ListVfs as u32;
+        sh.os_req.block_write_addr = (&sh.vfs_snapshot as *const VfsDirSnapshot as usize) as u64;
+        let _ = invoke_module_user_mode(ctx.os_entry_addr, req_addr, 0, 0, 0, 0, PERIPH_OS);
 
         let mut s = 0usize;
         while s < MAX_HARDWARE_NODES {
             let did = NODE_DRIVER_HANDLES[s].load(Ordering::Acquire);
             if did != INVALID_DRIVER_ID {
                 if let Ok(info) = hotplug_resolve_device(did) {
-                    let mut hp_req = vfs_req;
-                    hp_req.op = OsAbiOp::HotPlugNotify as u32;
-                    hp_req.afs24_generation = did;
-                    hp_req.active_procs = (1u32 << 8) | (info.class_code as u32);
-                    hp_req.storage_cap = info.token;
-                    hp_req.block_write_addr = 0;
-                    let _ = entry(&mut hp_req);
+                    sh.os_req.op = OsAbiOp::HotPlugNotify as u32;
+                    sh.os_req.afs24_generation = did;
+                    sh.os_req.active_procs = (1u32 << 8) | (info.class_code as u32);
+                    sh.os_req.storage_cap = info.token;
+                    sh.os_req.block_write_addr = 0;
+                    let _ = invoke_module_user_mode(ctx.os_entry_addr, req_addr, 0, 0, 0, 0, PERIPH_OS);
                 }
             }
             s += 1;
@@ -3753,18 +4901,17 @@ fn render_gui_frame(ctx: &mut SynthRuntimeCtx, early_mode: bool) -> i32 {
     let fb_base = unsafe { *DIAG_FB_BASE.0.get() }.max(ctx.handoff.fb.phys_addr);
     let fb_stride = unsafe { *DIAG_FB_STRIDE.0.get() }.max(ctx.handoff.fb.stride_pixels);
     if !early_mode && ctx.gui_frame_seq == 0 && !EARLY_GUI_SHOWN.load(Ordering::Acquire) {
-        unsafe { diag_segment(fb_base, fb_stride, 5, 4, 6, DIAG_VIOLET) };
+        unsafe { diag_segment(hhdm_or_ident(fb_base), fb_stride, 5, 4, 6, DIAG_VIOLET) };
     }
     if ctx.gui_entry_addr == 0 {
-        unsafe { diag_bar(fb_base, fb_stride, 4, DIAG_RED) };
+        unsafe { diag_bar(hhdm_or_ident(fb_base), fb_stride, 4, DIAG_RED) };
         ctx.gui_rc = -10;
         return -10;
     }
     if ctx.handoff.fb.phys_addr == 0 || ctx.handoff.fb.width == 0 || ctx.handoff.fb.height == 0 {
         if !HEADLESS_SERIAL_LOGGED.swap(true, Ordering::AcqRel) {
-            scan::emit_dynamic_serial(
-                ctx.handoff.serial_addr_space,
-                ctx.handoff.serial_base,
+            emit_kernel_serial(
+                &ctx.handoff,
                 b"[AK v9.0] Headless/Serial mode: no framebuffer in boot context; drivers, OS & telemetry active.\r\n",
             );
             let reg = unsafe { &mut *live_registry_mut_ptr() };
@@ -3801,7 +4948,7 @@ fn render_gui_frame(ctx: &mut SynthRuntimeCtx, early_mode: bool) -> i32 {
     tel.mmu_mapped_pages = ctx.mmu_mapped_pages;
     tel.irq_vectors_configured = ctx.irq_vectors_configured;
     tel.active_tasks = ctx.active_tasks.max(5);
-    tel.hid_events_queued = GUI_EVENT_RING.len() as u32;
+    tel.hid_events_queued = user_gui_event_ring().len() as u32;
     tel.total_ram_mb = total_ram_bytes / (1024 * 1024);
     tel.rsdp_or_dtb_phys = if ctx.handoff.rsdp_phys != 0 {
         ctx.handoff.rsdp_phys
@@ -3845,20 +4992,20 @@ fn render_gui_frame(ctx: &mut SynthRuntimeCtx, early_mode: bool) -> i32 {
     };
 
     if !fb_cap.has_perm(CapPerm::FB_PRESENT) {
-        unsafe { diag_bar(fb_base, fb_stride, 4, DIAG_RED) };
+        unsafe { diag_bar(hhdm_or_ident(fb_base), fb_stride, 4, DIAG_RED) };
         ctx.gui_rc = -3;
         return -3;
     }
 
-    unsafe { *LAST_TELEMETRY.0.get() = tel };
+    unsafe { (*USER_SHARED.0.get()).last_telemetry = tel };
 
     if !early_mode && unsafe { *APP_SURFACES_SENT.0.get() } == 0 {
         let term_mod = unsafe { *APP_TERM_MOD.0.get() };
         let ff_mod = unsafe { *APP_FF_MOD.0.get() };
         let fm_mod = unsafe { *APP_FM_MOD.0.get() };
-        let term_surf = unsafe { (*APP_SURF_TERM.0.get()).as_mut_ptr() };
-        let ff_surf = unsafe { (*APP_SURF_FF.0.get()).as_mut_ptr() };
-        let fm_surf = unsafe { (*APP_SURF_FM.0.get()).as_mut_ptr() };
+        let term_surf = unsafe { (*APP_SURF_TERM.0.get()).0.as_mut_ptr() };
+        let ff_surf = unsafe { (*APP_SURF_FF.0.get()).0.as_mut_ptr() };
+        let fm_surf = unsafe { (*APP_SURF_FM.0.get()).0.as_mut_ptr() };
 
         dispatch_app_op(term_mod, 5, VfsDirKind::System as u8, term_surf, AppAbiOp::Init, 0, 0, 0, 0, 0, ctx.profile.generation);
         dispatch_app_op(ff_mod, 4, VfsDirKind::System as u8, ff_surf, AppAbiOp::Init, 0, 0, 0, 0, 0, ctx.profile.generation);
@@ -3889,9 +5036,10 @@ fn render_gui_frame(ctx: &mut SynthRuntimeCtx, early_mode: bool) -> i32 {
         unsafe { *APP_SURFACES_SENT.0.get() = 1 };
     }
 
-    let hs_ptr = GUI_HANDSHAKE.0.get();
+    let sh = unsafe { &mut *USER_SHARED.0.get() };
+    let hs_ptr = &mut sh.gui_handshake as *mut GuiAbiHandshake;
     if ((hs_ptr as usize) & 0xF) != 0 {
-        unsafe { diag_bar(fb_base, fb_stride, 4, DIAG_RED) };
+        unsafe { diag_bar(hhdm_or_ident(fb_base), fb_stride, 4, DIAG_RED) };
         ctx.gui_rc = -11;
         return -11;
     }
@@ -3904,23 +5052,28 @@ fn render_gui_frame(ctx: &mut SynthRuntimeCtx, early_mode: bool) -> i32 {
     } else {
         ctx.gui_frame_seq
     };
-    unsafe {
-        *hs_ptr = GuiAbiHandshake {
-            abi_version: GUI_ABI_VERSION,
-            frame_seq: effective_seq,
-            surface: GuiSurfaceGrant {
-                cap: fb_cap,
-                fb: ctx.handoff.fb,
-                hid_event_ring: &GUI_EVENT_RING as *const _,
-            },
-            telemetry: tel,
-        };
-    }
+    sh.gui_handshake = GuiAbiHandshake {
+        abi_version: GUI_ABI_VERSION,
+        frame_seq: effective_seq,
+        surface: GuiSurfaceGrant {
+            cap: fb_cap,
+            fb: ctx.handoff.fb,
+            hid_event_ring: &sh.gui_event_ring as *const _,
+        },
+        telemetry: tel,
+    };
 
-    let entry: ModGuiEntryFn = unsafe { core::mem::transmute(ctx.gui_entry_addr) };
-    let rc = entry(hs_ptr as *const GuiAbiHandshake);
+    let rc = invoke_module_user_mode(
+        ctx.gui_entry_addr,
+        (hs_ptr as usize) as u64,
+        0,
+        0,
+        0,
+        0,
+        PERIPH_GUI,
+    );
     if rc < 0 {
-        unsafe { diag_bar(fb_base, fb_stride, 4, DIAG_RED) };
+        unsafe { diag_bar(hhdm_or_ident(fb_base), fb_stride, 4, DIAG_RED) };
     } else if effective_seq == 0 || (!early_mode && ctx.gui_frame_seq == 0) {
         let reg = unsafe { &mut *live_registry_mut_ptr() };
         reg.boot_attempts = 0;
@@ -3951,7 +5104,7 @@ fn op_enter_idle_tick_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
     ctx.gui_frame_seq = ctx.gui_frame_seq.wrapping_add(1).max(1);
     if (ctx.gui_frame_seq % 30) == 0 {
         let term_mod = unsafe { *APP_TERM_MOD.0.get() };
-        let term_surf = unsafe { (*APP_SURF_TERM.0.get()).as_mut_ptr() };
+        let term_surf = unsafe { (*APP_SURF_TERM.0.get()).0.as_mut_ptr() };
         dispatch_app_op(
             term_mod,
             5,
@@ -4322,6 +5475,112 @@ fn preload_fat_module(
     loaded
 }
 
+fn ends_with_u16_ci(name: &[u16], suffix: &[u8]) -> bool {
+    if name.len() < suffix.len() {
+        return false;
+    }
+    let off = name.len() - suffix.len();
+    let mut i = 0usize;
+    while i < suffix.len() {
+        let ch = (name[off + i] & 0xFF) as u8;
+        if ch.to_ascii_lowercase() != suffix[i].to_ascii_lowercase() {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Dynamically scans an ESP directory (`\driver` or `\app`) via UEFI `EfiFileProtocol::read`,
+/// verifies `ADM9`/`AEP9` magic + CRC32 (`unwrap_fat_slice`), and loads any discovered module
+/// into `DYNAMIC_MODULE_STORE` without hardcoded filenames.
+fn scan_esp_dynamic_modules(
+    bs: *mut EfiBootServices,
+    root: *mut EfiFileProtocol,
+    dir_u16: *const u16,
+    is_driver: bool,
+    magic: [u8; 4],
+    isa_id: u32,
+) -> usize {
+    if bs.is_null() || root.is_null() || dir_u16.is_null() {
+        return 0;
+    }
+    let mut dir: *mut EfiFileProtocol = null_mut();
+    if unsafe { ((*root).open)(root, &mut dir, dir_u16, EFI_FILE_MODE_READ, 0) } != EFI_SUCCESS
+        || dir.is_null()
+    {
+        return 0;
+    }
+    let ext: &[u8] = if is_driver { b".adm" } else { b".aep" };
+    let mut loaded_cnt = 0usize;
+    let mut info_buf = EfiFileInfo {
+        size: 0,
+        file_size: 0,
+        physical_size: 0,
+        _times: [0u8; 48],
+        attribute: 0,
+        file_name: [0u16; 128],
+    };
+    loop {
+        let mut sz = core::mem::size_of::<EfiFileInfo>();
+        let st = unsafe {
+            ((*dir).read)(dir, &mut sz, (&mut info_buf as *mut EfiFileInfo).cast::<u8>())
+        };
+        if st != EFI_SUCCESS || sz == 0 {
+            break;
+        }
+        let mut nlen = 0usize;
+        while nlen < 127 && info_buf.file_name[nlen] != 0 {
+            nlen += 1;
+        }
+        let fname = &info_buf.file_name[..nlen];
+        if nlen > 4 && ends_with_u16_ci(fname, ext) {
+            let store = unsafe { &mut *DYNAMIC_MODULE_STORE.0.get() };
+            let mut slot_opt = None;
+            let mut si = 0usize;
+            while si < APM_MAX_PACKAGES {
+                if store[si].active == 0 {
+                    slot_opt = Some(si);
+                    break;
+                }
+                si += 1;
+            }
+            if let Some(slot_idx) = slot_opt {
+                let mut fpath = [0u16; 140];
+                let mut pi = 0usize;
+                while pi < nlen && pi < 139 {
+                    fpath[pi] = fname[pi];
+                    pi += 1;
+                }
+                fpath[pi] = 0;
+                let m = preload_fat_module(bs, dir, fpath.as_ptr(), magic, isa_id);
+                if m.base != 0 && m.entry != 0 {
+                    record_critical_range(m.base, m.size);
+                    let mut ascii = [0u8; 24];
+                    let alen = nlen.min(24);
+                    let mut ai = 0usize;
+                    while ai < alen {
+                        ascii[ai] = (fname[ai] & 0x7F) as u8;
+                        ai += 1;
+                    }
+                    store[slot_idx] = DynamicModuleSlot {
+                        active: 1,
+                        is_driver: if is_driver { 1 } else { 0 },
+                        name_len: alen as u8,
+                        _pad: 0,
+                        name: ascii,
+                        module: m,
+                    };
+                    loaded_cnt += 1;
+                }
+            }
+        }
+    }
+    unsafe { let _ = ((*dir).close)(dir); }
+    let _ = (APM_FLAG_APP, APM_FLAG_CREATE_SHORTCUT, APM_FLAG_DYNAMIC_LOAD);
+    loaded_cnt
+}
+
 fn preload_bundle_module(bundle: &[u8], path: &[u8], magic: [u8; 4], isa_id: u32) -> LoadedModule {
     let mut loaded = LoadedModule::empty();
     if let Some(bytes) = akbd9_find_entry(bundle, path) {
@@ -4406,12 +5665,59 @@ core::arch::global_asm!(
     ".text",
 );
 
+// Multiboot2 header (`0xE85250D6`) + position-independent 64-bit entry stub for x86_64
+// so GRUB2 / QEMU `-kernel` / BIOS-CSM bootloaders hand off cleanly to `abanto_multiboot2_entry`.
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    ".section .multiboot2, \"a\"",
+    ".align 8",
+    ".global _abanto_multiboot2_header",
+    "_abanto_multiboot2_header:",
+    ".long 0xE85250D6",                                    // Multiboot2 magic
+    ".long 0",                                             // Architecture: i386/x86_64
+    ".long 24",                                            // Header length
+    ".long -(0xE85250D6 + 0 + 24) & 0xFFFFFFFF",           // Checksum
+    // End tag (type=0, flags=0, size=8)
+    ".short 0",
+    ".short 0",
+    ".long 8",
+    ".section .text.head, \"ax\"",
+    ".align 16",
+    ".global _abanto_multiboot2_entry",
+    "_abanto_multiboot2_entry:",
+    "cli",
+    "cld",
+    // Preserve (eax = magic, ebx = mbi_phys) -> SysV (rdi, rsi) using PIE RIP-relative call.
+    "mov edi, eax",
+    "mov esi, ebx",
+    "lea r11, [rip + abanto_multiboot2_entry]",
+    "and rsp, -16",
+    "call r11",
+    "1: hlt",
+    "jmp 1b",
+    ".text",
+);
+
+// Position-independent OpenSBI entry trampoline in `.text.head` for RISC-V 64
+// preserving `a0 = hart_id` and `a1 = dtb_phys` across arbitrary relocation bases.
+#[cfg(target_arch = "riscv64")]
+core::arch::global_asm!(
+    ".section .text.head, \"ax\"",
+    ".align 4",
+    ".global _abanto_opensbi_head",
+    "_abanto_opensbi_head:",
+    "la t0, abanto_opensbi_entry",
+    "jr t0",
+    ".text",
+);
+
 #[repr(u32)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BootProtocol {
     Uefi = 0,
     DirectDtb = 1,
     OpenSbi = 2,
+    Multiboot2 = 3,
 }
 
 #[derive(Clone, Copy)]
@@ -4885,6 +6191,9 @@ fn abanto_boot_direct_normalized(uboot: UnifiedBootContext) -> ! {
                     record_critical_range(fm_mod.base, fm_mod.size);
 
                     unsafe {
+                        *CORE_OS_MOD.0.get() = os_mod;
+                        *CORE_DRV_MOD.0.get() = drv_mod;
+                        *CORE_GUI_MOD.0.get() = gui_mod;
                         *DRV_HYBRID_INPUT_MOD.0.get() = hybrid_mod;
                         *DRV_USB_MOD.0.get() = usb_mod;
                         *DRV_PS2_MOD.0.get() = ps2_mod;
@@ -4955,9 +6264,8 @@ fn abanto_boot_direct_normalized(uboot: UnifiedBootContext) -> ! {
     let _ = op_init_smp_sched_impl(ctx as *mut SynthRuntimeCtx);
     let _ = op_mint_caps_impl(ctx as *mut SynthRuntimeCtx);
 
-    scan::emit_dynamic_serial(
-        ctx.handoff.serial_addr_space,
-        ctx.handoff.serial_base,
+    emit_kernel_serial(
+        &ctx.handoff,
         b"[AK v9.0] Direct boot fallback telemetry active (no AKBD9 bundle).\r\n",
     );
 
@@ -4998,6 +6306,64 @@ pub extern "C" fn abanto_opensbi_entry(hart_id: usize, dtb_phys: usize) -> ! {
         dtb_phys: dtb_phys as u64,
         rsdp_phys: 0,
         fb: FbInfo::empty(),
+        kaslr_active: 0,
+    })
+}
+
+/// Non-UEFI Multiboot2 Boot Entry (`mb2_magic = 0x36D7_6289`, `mb2_info_phys`).
+/// Parses Multiboot2 tags (Framebuffer=8, ACPI RSDP v1=14, ACPI RSDP v2=15) without heap allocation.
+#[no_mangle]
+pub extern "C" fn abanto_multiboot2_entry(mb2_magic: u32, mb2_info_phys: usize) -> ! {
+    let (isa, _isa_id) = active_isa();
+    let mut rsdp_phys: u64 = 0;
+    let mut fb = FbInfo::empty();
+    if mb2_magic == 0x36D7_6289 && mb2_info_phys >= 8 {
+        // SAFETY: Bootloader passes an 8-byte aligned Multiboot2 boot information structure.
+        let total_size = unsafe { core::ptr::read_unaligned(mb2_info_phys as *const u32) } as usize;
+        if total_size >= 16 && total_size <= 16 * 1024 * 1024 {
+            let mut off = 8usize;
+            while off.saturating_add(8) <= total_size {
+                let tag_ptr = mb2_info_phys.saturating_add(off);
+                let tag_type = unsafe { core::ptr::read_unaligned(tag_ptr as *const u32) };
+                let tag_size = unsafe { core::ptr::read_unaligned((tag_ptr + 4) as *const u32) } as usize;
+                if tag_type == 0 || tag_size < 8 || off.saturating_add(tag_size) > total_size {
+                    break;
+                }
+                if tag_type == 14 && tag_size >= 28 && rsdp_phys == 0 {
+                    // ACPI old RSDP payload starts at +8
+                    rsdp_phys = (tag_ptr + 8) as u64;
+                } else if tag_type == 15 && tag_size >= 44 {
+                    // ACPI new XSDP payload starts at +8 (preferred over v1)
+                    rsdp_phys = (tag_ptr + 8) as u64;
+                } else if tag_type == 8 && tag_size >= 32 {
+                    let fb_addr = unsafe { core::ptr::read_unaligned((tag_ptr + 8) as *const u64) };
+                    let fb_pitch = unsafe { core::ptr::read_unaligned((tag_ptr + 16) as *const u32) };
+                    let fb_w = unsafe { core::ptr::read_unaligned((tag_ptr + 20) as *const u32) };
+                    let fb_h = unsafe { core::ptr::read_unaligned((tag_ptr + 24) as *const u32) };
+                    let fb_bpp = unsafe { core::ptr::read_unaligned((tag_ptr + 28) as *const u8) };
+                    if fb_addr != 0 && fb_w > 0 && fb_h > 0 && fb_bpp >= 24 {
+                        fb = FbInfo {
+                            base: fb_addr,
+                            size: (fb_pitch as u64).saturating_mul(fb_h as u64),
+                            width: fb_w,
+                            height: fb_h,
+                            stride_px: fb_pitch / 4,
+                            bgr: 1,
+                        };
+                    }
+                }
+                let aligned = (tag_size + 7) & !7;
+                off = off.saturating_add(aligned);
+            }
+        }
+    }
+    abanto_boot_direct_normalized(UnifiedBootContext {
+        protocol: BootProtocol::Multiboot2,
+        isa,
+        bsp_hart_id: detect_bsp_hw_cpu_id(),
+        dtb_phys: 0,
+        rsdp_phys,
+        fb,
         kaslr_active: 0,
     })
 }
@@ -5506,8 +6872,17 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
     record_critical_range(ff_mod.base, ff_mod.size);
     record_critical_range(fm_mod.base, fm_mod.size);
 
+    // Dynamically discover and verify any third-party \driver\*.adm and \app\*.aep packages.
+    const DRV_DIR_PATH: [u16; 8] = [b'\\' as u16, b'd' as u16, b'r' as u16, b'i' as u16, b'v' as u16, b'e' as u16, b'r' as u16, 0];
+    const APP_DIR_PATH: [u16; 5] = [b'\\' as u16, b'a' as u16, b'p' as u16, b'p' as u16, 0];
+    let _dyn_drv_cnt = scan_esp_dynamic_modules(bs, root, DRV_DIR_PATH.as_ptr(), true, ADM9_MAGIC, isa_id);
+    let _dyn_app_cnt = scan_esp_dynamic_modules(bs, root, APP_DIR_PATH.as_ptr(), false, AEP9_MAGIC, isa_id);
+
     puts(st, b"[S4.4] Binding DRV_HYBRID_INPUT_MOD & modules\r\n");
     unsafe {
+        *CORE_OS_MOD.0.get() = os_mod;
+        *CORE_DRV_MOD.0.get() = drv_mod;
+        *CORE_GUI_MOD.0.get() = gui_mod;
         *DRV_HYBRID_INPUT_MOD.0.get() = hybrid_mod;
         *DRV_USB_MOD.0.get() = usb_mod;
         *DRV_PS2_MOD.0.get() = ps2_mod;
@@ -5737,11 +7112,7 @@ fn loader_panic(info: &PanicInfo<'_>) -> ! {
         }
     }
     let sctx = unsafe { &*SYNTH_CTX.0.get() };
-    scan::emit_dynamic_serial(
-        sctx.handoff.serial_addr_space,
-        sctx.handoff.serial_base,
-        &msg[..pos],
-    );
+    emit_kernel_serial(&sctx.handoff, &msg[..pos]);
     loop {
         core::hint::spin_loop();
     }

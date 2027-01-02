@@ -32,13 +32,11 @@ use core::panic::PanicInfo;
 
 /// Capability-gated ABI entry point matching `abanto_abi::GuiAbiEntryFn`.
 /// Invoked strictly through the `abanto-abi` boundary with zero direct kernel linkage.
-#[no_mangle]
-#[link_section = ".text.entry"]
-pub extern "C" fn asutra_gui_abi_entry(handshake: *const GuiAbiHandshake) -> i32 {
+fn asutra_gui_abi_entry_impl(handshake: *const GuiAbiHandshake) -> i32 {
     if handshake.is_null() {
         return AbiStatus::NullPointer as i32;
     }
-    // SAFETY: Caller passes a valid 16-byte aligned `GuiAbiHandshake` across the C ABI boundary.
+    // SAFETY: Caller passes a valid 16-byte aligned `GuiAbiHandshake` across the C/SysV ABI boundary.
     let hs = unsafe { &*handshake };
     let abi_rc = hs.verify_abi(core::mem::size_of::<GuiAbiHandshake>());
     if abi_rc != AbiStatus::Ok as i32 {
@@ -77,6 +75,19 @@ pub extern "C" fn asutra_gui_abi_entry(handshake: *const GuiAbiHandshake) -> i32
         }
     }
     0
+}
+
+#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+#[link_section = ".text.entry"]
+pub extern "sysv64" fn asutra_gui_abi_entry(handshake: *const GuiAbiHandshake) -> i32 {
+    asutra_gui_abi_entry_impl(handshake)
+}
+#[cfg(not(target_arch = "x86_64"))]
+#[no_mangle]
+#[link_section = ".text.entry"]
+pub extern "C" fn asutra_gui_abi_entry(handshake: *const GuiAbiHandshake) -> i32 {
+    asutra_gui_abi_entry_impl(handshake)
 }
 
 #[cfg(not(test))]

@@ -707,8 +707,7 @@ pub fn execute_power_action(
     execute_platform_power_transition(action, st, ops._reserved[0])
 }
 
-#[no_mangle]
-pub extern "C" fn power_driver_on_state_change(
+fn power_driver_on_state_change_impl(
     _ctx: *mut c_void,
     _driver_id: u32,
     action: u32,
@@ -720,4 +719,25 @@ pub extern "C" fn power_driver_on_state_change(
     st.current_state = target_state;
     core::sync::atomic::fence(Ordering::SeqCst);
     AbiStatus::Ok as i32
+}
+
+#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+pub extern "sysv64" fn power_driver_on_state_change(
+    ctx: *mut c_void,
+    driver_id: u32,
+    action: u32,
+    target_state: u32,
+) -> i32 {
+    power_driver_on_state_change_impl(ctx, driver_id, action, target_state)
+}
+#[cfg(not(target_arch = "x86_64"))]
+#[no_mangle]
+pub extern "C" fn power_driver_on_state_change(
+    ctx: *mut c_void,
+    driver_id: u32,
+    action: u32,
+    target_state: u32,
+) -> i32 {
+    power_driver_on_state_change_impl(ctx, driver_id, action, target_state)
 }

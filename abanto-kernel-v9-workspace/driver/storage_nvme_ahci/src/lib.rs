@@ -9,9 +9,10 @@
 use abanto_abi::driver_base::MmioRegion;
 use abanto_abi::{
     ak_driver_base, ieee_crc32, node_matches_class, AbiStatus, Adm8Header, BlockDeviceOps,
-    CapPerm, CapabilityToken, DeviceClass, DriverAbiOp, DriverAbiRequest, DriverHandle,
-    KernelServiceVTable, KlogLevel, PciClass, PowerState, SavedHardwareProfile, SubsystemKind,
-    ABANTO_ABI_VERSION, ADM8_MAGIC, INVALID_DRIVER_ID, MAX_DRIVER_SLOTS, MAX_HARDWARE_NODES,
+    CapPerm, CapabilityToken, DeviceClass, DeviceLifecycleState, DriverAbiOp, DriverAbiRequest,
+    DriverHandle, KernelServiceVTable, KlogLevel, LiveDeviceRegistry, PciClass, PowerState,
+    SavedHardwareProfile, SubsystemKind, ABANTO_ABI_VERSION, ADM8_MAGIC, INVALID_DRIVER_ID,
+    MAX_DRIVER_SLOTS, MAX_HARDWARE_NODES,
 };
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
@@ -908,8 +909,7 @@ fn any_slot_active() -> bool {
     false
 }
 
-#[no_mangle]
-pub extern "C" fn adm_device_detach(driver_id: u32) -> i32 {
+fn adm_device_detach_impl(driver_id: u32) -> i32 {
     let Some(handle) = DriverHandle::from_raw(driver_id) else {
         return AbiStatus::NotFound as i32;
     };
@@ -965,6 +965,17 @@ pub extern "C" fn adm_device_detach(driver_id: u32) -> i32 {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+pub extern "sysv64" fn adm_device_detach(driver_id: u32) -> i32 {
+    adm_device_detach_impl(driver_id)
+}
+#[cfg(not(target_arch = "x86_64"))]
+#[no_mangle]
+pub extern "C" fn adm_device_detach(driver_id: u32) -> i32 {
+    adm_device_detach_impl(driver_id)
+}
+
 fn active_storage_slot<'a>(ctx: *mut c_void) -> Option<&'a mut StorageCtrlState> {
     if ctx.is_null() {
         return None;
@@ -984,10 +995,20 @@ fn active_storage_slot<'a>(ctx: *mut c_void) -> Option<&'a mut StorageCtrlState>
     Some(&mut slots[primary])
 }
 
-extern "C" fn storage_irq_handler(_irq_vector: u32, ctx: *mut c_void) -> i32 {
+#[inline]
+fn refresh_storage_mmio(st: &mut StorageCtrlState) {
+    if st.token.active != 0 && st.token.mmio_base != 0 {
+        st.mmio = KSVC
+            .map_mmio(&st.token)
+            .unwrap_or_else(|| MmioRegion::from_token(&st.token, 0));
+    }
+}
+
+fn storage_irq_handler_impl(_irq_vector: u32, ctx: *mut c_void) -> i32 {
     if !ctx.is_null() {
         // SAFETY: `ctx` points to the specific slot's `StorageCtrlState`.
-        let st = unsafe { &*ctx.cast::<StorageCtrlState>() };
+        let st = unsafe { &mut *ctx.cast::<StorageCtrlState>() };
+        refresh_storage_mmio(st);
         if st.mmio.is_valid() {
             let _ = st.mmio.read_u32(0x00);
         }
@@ -995,7 +1016,37 @@ extern "C" fn storage_irq_handler(_irq_vector: u32, ctx: *mut c_void) -> i32 {
     AbiStatus::Ok as i32
 }
 
-extern "C" fn blk_read_sectors(
+#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+pub extern "sysv64" fn storage_on_power_state_change(
+    ctx: *mut c_void,
+    driver_id: u32,
+    action: u32,
+    target_state: u32,
+) -> i32 {
+    storage_on_power_state_change_impl(ctx, driver_id, action, target_state)
+}
+#[cfg(not(target_arch = "x86_64"))]
+#[no_mangle]
+pub extern "C" fn storage_on_power_state_change(
+    ctx: *mut c_void,
+    driver_id: u32,
+    action: u32,
+    target_state: u32,
+) -> i32 {
+    storage_on_power_state_change_impl(ctx, driver_id, action, target_state)
+}
+
+#[cfg(target_arch = "x86_64")]
+extern "sysv64" fn storage_irq_handler(irq_vector: u32, ctx: *mut c_void) -> i32 {
+    storage_irq_handler_impl(irq_vector, ctx)
+}
+#[cfg(not(target_arch = "x86_64"))]
+extern "C" fn storage_irq_handler(irq_vector: u32, ctx: *mut c_void) -> i32 {
+    storage_irq_handler_impl(irq_vector, ctx)
+}
+
+fn blk_read_sectors_impl(
     ctx: *mut c_void,
     lba: u64,
     count: u32,
@@ -1018,6 +1069,7 @@ extern "C" fn blk_read_sectors(
     if st.quarantined != 0 {
         return AbiStatus::InvalidRingOrStorage as i32;
     }
+    refresh_storage_mmio(st);
     let copy_len = need.min(8192);
     if st.nvme_ready != 0 && !st.dma_virt.is_null() {
         let prp1 = st.dma_phys + OFF_BOUNCE as u64;
@@ -1062,7 +1114,28 @@ extern "C" fn blk_read_sectors(
     AbiStatus::Ok as i32
 }
 
-extern "C" fn blk_write_sectors(
+#[cfg(target_arch = "x86_64")]
+extern "sysv64" fn blk_read_sectors(
+    ctx: *mut c_void,
+    lba: u64,
+    count: u32,
+    buf_ptr: *mut u8,
+    buf_len: usize,
+) -> i32 {
+    blk_read_sectors_impl(ctx, lba, count, buf_ptr, buf_len)
+}
+#[cfg(not(target_arch = "x86_64"))]
+extern "C" fn blk_read_sectors(
+    ctx: *mut c_void,
+    lba: u64,
+    count: u32,
+    buf_ptr: *mut u8,
+    buf_len: usize,
+) -> i32 {
+    blk_read_sectors_impl(ctx, lba, count, buf_ptr, buf_len)
+}
+
+fn blk_write_sectors_impl(
     ctx: *mut c_void,
     lba: u64,
     count: u32,
@@ -1084,6 +1157,7 @@ extern "C" fn blk_write_sectors(
     if st.quarantined != 0 {
         return AbiStatus::InvalidRingOrStorage as i32;
     }
+    refresh_storage_mmio(st);
     // SAFETY: Caller supplies a valid contiguous payload of `buf_len` bytes.
     let bytes = unsafe { core::slice::from_raw_parts(buf_ptr, buf_len) };
     st.last_lba = lba;
@@ -1131,13 +1205,35 @@ extern "C" fn blk_write_sectors(
     AbiStatus::Ok as i32
 }
 
-extern "C" fn blk_flush(ctx: *mut c_void) -> i32 {
+#[cfg(target_arch = "x86_64")]
+extern "sysv64" fn blk_write_sectors(
+    ctx: *mut c_void,
+    lba: u64,
+    count: u32,
+    buf_ptr: *const u8,
+    buf_len: usize,
+) -> i32 {
+    blk_write_sectors_impl(ctx, lba, count, buf_ptr, buf_len)
+}
+#[cfg(not(target_arch = "x86_64"))]
+extern "C" fn blk_write_sectors(
+    ctx: *mut c_void,
+    lba: u64,
+    count: u32,
+    buf_ptr: *const u8,
+    buf_len: usize,
+) -> i32 {
+    blk_write_sectors_impl(ctx, lba, count, buf_ptr, buf_len)
+}
+
+fn blk_flush_impl(ctx: *mut c_void) -> i32 {
     if ctx.is_null() {
         return AbiStatus::NullPointer as i32;
     }
     let Some(st) = active_storage_slot(ctx) else {
         return AbiStatus::NullPointer as i32;
     };
+    refresh_storage_mmio(st);
     if st.nvme_ready != 0 {
         let _ = nvme_submit_and_poll(st, false, 0x00, 1, 0, 0, 0, 0, 0);
         return AbiStatus::Ok as i32;
@@ -1148,8 +1244,16 @@ extern "C" fn blk_flush(ctx: *mut c_void) -> i32 {
     AbiStatus::Ok as i32
 }
 
-#[no_mangle]
-pub extern "C" fn storage_on_power_state_change(
+#[cfg(target_arch = "x86_64")]
+extern "sysv64" fn blk_flush(ctx: *mut c_void) -> i32 {
+    blk_flush_impl(ctx)
+}
+#[cfg(not(target_arch = "x86_64"))]
+extern "C" fn blk_flush(ctx: *mut c_void) -> i32 {
+    blk_flush_impl(ctx)
+}
+
+fn storage_on_power_state_change_impl(
     ctx: *mut c_void,
     driver_id: u32,
     _action: u32,
@@ -1227,17 +1331,55 @@ static STORAGE_OPS: SyncStorageOps = SyncStorageOps(UnsafeCell::new(BlockDeviceO
 }));
 
 fn is_storage_node(class_code: u8, subclass: u8, prog_if: u8, logical: DeviceClass) -> bool {
-    let exact_pci = (class_code == PciClass::MASS_STORAGE
-        && (subclass == PciClass::STORAGE_NVME_SUB
-            || subclass == PciClass::STORAGE_AHCI_SUB
-            || subclass == PciClass::STORAGE_UFS_SUB
-            || subclass == PciClass::STORAGE_SCSI_SUB))
+    let exact_pci = class_code == PciClass::MASS_STORAGE
         || (class_code == PCI_CLASS_SYSTEM_PERIPH && subclass == PCI_SUB_SDHCI);
-    let _ = prog_if;
+    let _ = (subclass, prog_if);
     exact_pci
         || logical == DeviceClass::StorageNvme
         || logical == DeviceClass::StorageAhci
         || logical == DeviceClass::StorageUfs
+}
+
+fn bind_from_live_registry(reg: &LiveDeviceRegistry, bound: &mut i32) {
+    if !reg.is_valid_header() {
+        return;
+    }
+    let gen = (reg.generation_seq.load(Ordering::Acquire) as u32).max(1);
+    for (idx, slot) in reg.slots_slice().iter().enumerate() {
+        if slot.lifecycle == DeviceLifecycleState::Empty
+            || slot.lifecycle == DeviceLifecycleState::Detached
+            || slot.lifecycle == DeviceLifecycleState::Quarantined
+        {
+            continue;
+        }
+        if is_storage_node(slot.class_code, slot.subclass, slot.prog_if, DeviceClass::Unknown)
+            && slot.bars[0].active != 0
+            && slot.bars[0].is_io == 0
+            && slot.bars[0].phys_addr != 0
+        {
+            let logical = match (slot.class_code, slot.subclass) {
+                (_, PciClass::STORAGE_AHCI_SUB) => DeviceClass::StorageAhci as u8,
+                (_, PciClass::STORAGE_UFS_SUB) => DeviceClass::StorageUfs as u8,
+                _ => DeviceClass::StorageNvme as u8,
+            };
+            let tok = CapabilityToken {
+                slot_id: (idx as u32) + 1,
+                generation: slot.slot_generation.max(gen),
+                perms: CapPerm::MMIO_READ | CapPerm::MMIO_WRITE | CapPerm::DMA_SUBMIT | CapPerm::IRQ_WAIT,
+                node_index: idx as u16,
+                class: logical,
+                active: 1,
+                mmio_base: slot.bars[0].phys_addr,
+                mmio_size: slot.bars[0].size.max(0x1000),
+                irq_vector: if slot.irq_line != 0 { slot.irq_line } else { slot.gsi },
+                nonce: slot.nonce,
+            };
+            let slot_idx = (*bound as usize).min(MAX_DRIVER_SLOTS - 1);
+            if bind_storage_controller_slot(slot_idx, &tok, slot.class_code, slot.subclass) {
+                *bound = bound.saturating_add(1);
+            }
+        }
+    }
 }
 
 fn bind_storage_controller_slot(
@@ -1257,7 +1399,7 @@ fn bind_storage_controller_slot(
     }
     let mmio = KSVC
         .map_mmio(token)
-        .unwrap_or_else(|| MmioRegion::from_token(token, token.mmio_base));
+        .unwrap_or_else(|| MmioRegion::from_token(token, 0));
 
     // SAFETY: Updating exclusive slot entry sequentially.
     let slots = unsafe { &mut *STORAGE_SLOTS.0.get() };
@@ -1324,8 +1466,7 @@ fn allocate_driver_handle_for_slot() -> Option<DriverHandle> {
 }
 
 /// Standardized `.adm` module initializer invoked with frozen `SavedHardwareProfile` & `KernelServiceVTable`.
-#[no_mangle]
-pub extern "C" fn adm_module_init(
+fn adm_module_init_impl(
     prof_ptr: *const SavedHardwareProfile,
     svc_ptr: *const KernelServiceVTable,
 ) -> i32 {
@@ -1376,9 +1517,24 @@ pub extern "C" fn adm_module_init(
     bound
 }
 
+#[cfg(target_arch = "x86_64")]
 #[no_mangle]
-#[link_section = ".text.entry"]
-pub extern "C" fn abanto_drv_storage_entry(req_ptr: *mut DriverAbiRequest) -> i32 {
+pub extern "sysv64" fn adm_module_init(
+    prof_ptr: *const SavedHardwareProfile,
+    svc_ptr: *const KernelServiceVTable,
+) -> i32 {
+    adm_module_init_impl(prof_ptr, svc_ptr)
+}
+#[cfg(not(target_arch = "x86_64"))]
+#[no_mangle]
+pub extern "C" fn adm_module_init(
+    prof_ptr: *const SavedHardwareProfile,
+    svc_ptr: *const KernelServiceVTable,
+) -> i32 {
+    adm_module_init_impl(prof_ptr, svc_ptr)
+}
+
+fn abanto_drv_storage_entry_impl(req_ptr: *mut DriverAbiRequest) -> i32 {
     if req_ptr.is_null() {
         return AbiStatus::NullPointer as i32;
     }
@@ -1398,7 +1554,20 @@ pub extern "C" fn abanto_drv_storage_entry(req_ptr: *mut DriverAbiRequest) -> i3
             return req.result;
         }
         let svc_ptr = req.buf_ptr.cast::<KernelServiceVTable>();
-        let rc = adm_module_init(req.profile_ptr, svc_ptr);
+        let mut rc = adm_module_init_impl(req.profile_ptr, svc_ptr);
+        if rc == 0 && !req.live_registry_ptr.is_null() {
+            // SAFETY: Kernel passed valid `LiveDeviceRegistry` pointer.
+            let reg = unsafe { &*req.live_registry_ptr };
+            let mut extra = 0i32;
+            bind_from_live_registry(reg, &mut extra);
+            if extra > 0 && !STORAGE_REGISTERED.swap(true, Ordering::AcqRel) {
+                let ops = unsafe { &mut *STORAGE_OPS.0.get() };
+                ops.set_power_hook(storage_on_power_state_change);
+                let ops_ref: &'static BlockDeviceOps = unsafe { &*STORAGE_OPS.0.get() };
+                let _ = KSVC.register_subsystem(SubsystemKind::Storage, ops_ref);
+            }
+            rc = extra;
+        }
         if rc >= 0 {
             req.bound_count = rc as u32;
             req.result = AbiStatus::Ok as i32;
@@ -1409,31 +1578,38 @@ pub extern "C" fn abanto_drv_storage_entry(req_ptr: *mut DriverAbiRequest) -> i3
     }
 
     if req.op == DriverAbiOp::BindAll as u32 {
-        if req.profile_ptr.is_null() {
-            req.result = AbiStatus::MissingProfileOrCap as i32;
-            return req.result;
+        let mut bound = 0i32;
+        if !req.live_registry_ptr.is_null() {
+            // SAFETY: Kernel passed valid `LiveDeviceRegistry` pointer.
+            let reg = unsafe { &*req.live_registry_ptr };
+            bind_from_live_registry(reg, &mut bound);
         }
-        // SAFETY: Caller passes a valid sealed `SavedHardwareProfile`.
-        let prof = unsafe { &*req.profile_ptr };
-        let prof_rc = prof.verify_abi(core::mem::size_of::<SavedHardwareProfile>());
-        if prof_rc != AbiStatus::Ok as i32 {
-            req.result = prof_rc;
-            return prof_rc;
-        }
-        let ncnt = (prof.node_count as usize).min(MAX_HARDWARE_NODES);
-        let mut bound = 0u32;
-        let mut i = 0usize;
-        while i < ncnt {
-            let node = &prof.nodes[i];
-            if is_storage_node(node.class_code, node.subclass, node.prog_if, node.logical_class) {
-                let slot_idx = (bound as usize).min(MAX_DRIVER_SLOTS - 1);
-                if bind_storage_controller_slot(slot_idx, &node.cap, node.class_code, node.subclass) {
-                    bound = bound.saturating_add(1);
-                }
+        if bound == 0 {
+            if req.profile_ptr.is_null() {
+                req.result = AbiStatus::MissingProfileOrCap as i32;
+                return req.result;
             }
-            i += 1;
+            // SAFETY: Caller passes a valid sealed `SavedHardwareProfile`.
+            let prof = unsafe { &*req.profile_ptr };
+            let prof_rc = prof.verify_abi(core::mem::size_of::<SavedHardwareProfile>());
+            if prof_rc != AbiStatus::Ok as i32 {
+                req.result = prof_rc;
+                return prof_rc;
+            }
+            let ncnt = (prof.node_count as usize).min(MAX_HARDWARE_NODES);
+            let mut i = 0usize;
+            while i < ncnt {
+                let node = &prof.nodes[i];
+                if is_storage_node(node.class_code, node.subclass, node.prog_if, node.logical_class) {
+                    let slot_idx = (bound as usize).min(MAX_DRIVER_SLOTS - 1);
+                    if bind_storage_controller_slot(slot_idx, &node.cap, node.class_code, node.subclass) {
+                        bound = bound.saturating_add(1);
+                    }
+                }
+                i += 1;
+            }
         }
-        req.bound_count = bound;
+        req.bound_count = bound.max(0) as u32;
         req.result = AbiStatus::Ok as i32;
         return AbiStatus::Ok as i32;
     }
@@ -1524,4 +1700,17 @@ pub extern "C" fn abanto_drv_storage_entry(req_ptr: *mut DriverAbiRequest) -> i3
 
     req.result = AbiStatus::UnsupportedOp as i32;
     AbiStatus::UnsupportedOp as i32
+}
+
+#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+#[link_section = ".text.entry"]
+pub extern "sysv64" fn abanto_drv_storage_entry(req_ptr: *mut DriverAbiRequest) -> i32 {
+    abanto_drv_storage_entry_impl(req_ptr)
+}
+#[cfg(not(target_arch = "x86_64"))]
+#[no_mangle]
+#[link_section = ".text.entry"]
+pub extern "C" fn abanto_drv_storage_entry(req_ptr: *mut DriverAbiRequest) -> i32 {
+    abanto_drv_storage_entry_impl(req_ptr)
 }

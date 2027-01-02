@@ -9,9 +9,10 @@
 use abanto_abi::driver_base::MmioRegion;
 use abanto_abi::{
     ak_driver_base, ieee_crc32, node_matches_class, AbiStatus, Adm8Header, CapPerm,
-    CapabilityToken, DeviceClass, DriverAbiOp, DriverAbiRequest, DriverHandle, KernelServiceVTable,
-    KlogLevel, NetDeviceOps, PciClass, PowerState, SavedHardwareProfile, SubsystemKind,
-    ABANTO_ABI_VERSION, ADM8_MAGIC, INVALID_DRIVER_ID, MAX_DRIVER_SLOTS, MAX_HARDWARE_NODES,
+    CapabilityToken, DeviceClass, DeviceLifecycleState, DriverAbiOp, DriverAbiRequest, DriverHandle,
+    KernelServiceVTable, KlogLevel, LiveDeviceRegistry, NetDeviceOps, PciClass, PowerState,
+    SavedHardwareProfile, SubsystemKind, ABANTO_ABI_VERSION, ADM8_MAGIC, INVALID_DRIVER_ID,
+    MAX_DRIVER_SLOTS, MAX_HARDWARE_NODES,
 };
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
@@ -153,8 +154,7 @@ fn any_slot_active() -> bool {
     false
 }
 
-#[no_mangle]
-pub extern "C" fn adm_device_detach(driver_id: u32) -> i32 {
+fn adm_device_detach_impl(driver_id: u32) -> i32 {
     let Some(handle) = DriverHandle::from_raw(driver_id) else {
         return AbiStatus::NotFound as i32;
     };
@@ -210,6 +210,17 @@ pub extern "C" fn adm_device_detach(driver_id: u32) -> i32 {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+pub extern "sysv64" fn adm_device_detach(driver_id: u32) -> i32 {
+    adm_device_detach_impl(driver_id)
+}
+#[cfg(not(target_arch = "x86_64"))]
+#[no_mangle]
+pub extern "C" fn adm_device_detach(driver_id: u32) -> i32 {
+    adm_device_detach_impl(driver_id)
+}
+
 fn active_net_slot<'a>(ctx: *mut c_void) -> Option<&'a mut NetCtrlState> {
     if ctx.is_null() {
         return None;
@@ -229,10 +240,20 @@ fn active_net_slot<'a>(ctx: *mut c_void) -> Option<&'a mut NetCtrlState> {
     Some(&mut slots[primary])
 }
 
-extern "C" fn net_irq_handler(_irq_vector: u32, ctx: *mut c_void) -> i32 {
+#[inline]
+fn refresh_net_mmio(st: &mut NetCtrlState) {
+    if st.token.active != 0 && st.token.mmio_base != 0 {
+        st.mmio = KSVC
+            .map_mmio(&st.token)
+            .unwrap_or_else(|| MmioRegion::from_token(&st.token, 0));
+    }
+}
+
+fn net_irq_handler_impl(_irq_vector: u32, ctx: *mut c_void) -> i32 {
     if !ctx.is_null() {
         // SAFETY: `ctx` points to this slot's `NetCtrlState`.
-        let st = unsafe { &*ctx.cast::<NetCtrlState>() };
+        let st = unsafe { &mut *ctx.cast::<NetCtrlState>() };
+        refresh_net_mmio(st);
         if st.mmio.is_valid() {
             let _ = st.mmio.read_u32(0x00);
         }
@@ -240,13 +261,44 @@ extern "C" fn net_irq_handler(_irq_vector: u32, ctx: *mut c_void) -> i32 {
     AbiStatus::Ok as i32
 }
 
-extern "C" fn net_get_link_status(ctx: *mut c_void, out_up: *mut u32) -> i32 {
+#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+pub extern "sysv64" fn net_on_power_state_change(
+    ctx: *mut c_void,
+    driver_id: u32,
+    action: u32,
+    target_state: u32,
+) -> i32 {
+    net_on_power_state_change_impl(ctx, driver_id, action, target_state)
+}
+#[cfg(not(target_arch = "x86_64"))]
+#[no_mangle]
+pub extern "C" fn net_on_power_state_change(
+    ctx: *mut c_void,
+    driver_id: u32,
+    action: u32,
+    target_state: u32,
+) -> i32 {
+    net_on_power_state_change_impl(ctx, driver_id, action, target_state)
+}
+
+#[cfg(target_arch = "x86_64")]
+extern "sysv64" fn net_irq_handler(irq_vector: u32, ctx: *mut c_void) -> i32 {
+    net_irq_handler_impl(irq_vector, ctx)
+}
+#[cfg(not(target_arch = "x86_64"))]
+extern "C" fn net_irq_handler(irq_vector: u32, ctx: *mut c_void) -> i32 {
+    net_irq_handler_impl(irq_vector, ctx)
+}
+
+fn net_get_link_status_impl(ctx: *mut c_void, out_up: *mut u32) -> i32 {
     if ctx.is_null() || out_up.is_null() {
         return AbiStatus::NullPointer as i32;
     }
     let Some(st) = active_net_slot(ctx) else {
         return AbiStatus::NullPointer as i32;
     };
+    refresh_net_mmio(st);
     let mut link = if st.token.active != 0 { 1u32 } else { 0u32 };
     if st.mmio.is_valid() {
         if st.is_e1000 != 0 {
@@ -268,7 +320,16 @@ extern "C" fn net_get_link_status(ctx: *mut c_void, out_up: *mut u32) -> i32 {
     AbiStatus::Ok as i32
 }
 
-extern "C" fn net_tx_packet(ctx: *mut c_void, pkt_ptr: *const u8, pkt_len: usize) -> i32 {
+#[cfg(target_arch = "x86_64")]
+extern "sysv64" fn net_get_link_status(ctx: *mut c_void, out_up: *mut u32) -> i32 {
+    net_get_link_status_impl(ctx, out_up)
+}
+#[cfg(not(target_arch = "x86_64"))]
+extern "C" fn net_get_link_status(ctx: *mut c_void, out_up: *mut u32) -> i32 {
+    net_get_link_status_impl(ctx, out_up)
+}
+
+fn net_tx_packet_impl(ctx: *mut c_void, pkt_ptr: *const u8, pkt_len: usize) -> i32 {
     if ctx.is_null() || pkt_ptr.is_null() {
         return AbiStatus::NullPointer as i32;
     }
@@ -281,6 +342,7 @@ extern "C" fn net_tx_packet(ctx: *mut c_void, pkt_ptr: *const u8, pkt_len: usize
     if st.token.active == 0 || !st.token.has_perm(CapPerm::MMIO_READ | CapPerm::DMA_SUBMIT) {
         return AbiStatus::MissingProfileOrCap as i32;
     }
+    refresh_net_mmio(st);
     if !st.tx_ring_virt.is_null() {
         let idx = st.tx_tail % NET_DESC_COUNT;
         let buf_off = OFF_TX_BUFS + idx * NET_BUF_SIZE;
@@ -317,7 +379,16 @@ extern "C" fn net_tx_packet(ctx: *mut c_void, pkt_ptr: *const u8, pkt_len: usize
     AbiStatus::Ok as i32
 }
 
-extern "C" fn net_rx_packet(
+#[cfg(target_arch = "x86_64")]
+extern "sysv64" fn net_tx_packet(ctx: *mut c_void, pkt_ptr: *const u8, pkt_len: usize) -> i32 {
+    net_tx_packet_impl(ctx, pkt_ptr, pkt_len)
+}
+#[cfg(not(target_arch = "x86_64"))]
+extern "C" fn net_tx_packet(ctx: *mut c_void, pkt_ptr: *const u8, pkt_len: usize) -> i32 {
+    net_tx_packet_impl(ctx, pkt_ptr, pkt_len)
+}
+
+fn net_rx_packet_impl(
     ctx: *mut c_void,
     pkt_ptr: *mut u8,
     max_len: usize,
@@ -332,6 +403,7 @@ extern "C" fn net_rx_packet(
     let Some(st) = active_net_slot(ctx) else {
         return AbiStatus::NullPointer as i32;
     };
+    refresh_net_mmio(st);
     let mut rx_len = 0usize;
     if st.is_e1000 != 0 && !st.tx_ring_virt.is_null() {
         let idx = st.rx_head % NET_DESC_COUNT;
@@ -369,8 +441,26 @@ extern "C" fn net_rx_packet(
     AbiStatus::Ok as i32
 }
 
-#[no_mangle]
-pub extern "C" fn net_on_power_state_change(
+#[cfg(target_arch = "x86_64")]
+extern "sysv64" fn net_rx_packet(
+    ctx: *mut c_void,
+    pkt_ptr: *mut u8,
+    max_len: usize,
+    out_len: *mut usize,
+) -> i32 {
+    net_rx_packet_impl(ctx, pkt_ptr, max_len, out_len)
+}
+#[cfg(not(target_arch = "x86_64"))]
+extern "C" fn net_rx_packet(
+    ctx: *mut c_void,
+    pkt_ptr: *mut u8,
+    max_len: usize,
+    out_len: *mut usize,
+) -> i32 {
+    net_rx_packet_impl(ctx, pkt_ptr, max_len, out_len)
+}
+
+fn net_on_power_state_change_impl(
     ctx: *mut c_void,
     driver_id: u32,
     _action: u32,
@@ -468,7 +558,7 @@ fn bind_net_controller_slot(
     }
     let mmio = KSVC
         .map_mmio(token)
-        .unwrap_or_else(|| MmioRegion::from_token(token, token.mmio_base));
+        .unwrap_or_else(|| MmioRegion::from_token(token, 0));
 
     // SAFETY: Updating exclusive slot entry sequentially.
     let slots = unsafe { &mut *NET_SLOTS.0.get() };
@@ -580,8 +670,49 @@ fn allocate_driver_handle_for_slot() -> Option<DriverHandle> {
     None
 }
 
-#[no_mangle]
-pub extern "C" fn adm_module_init(
+fn bind_from_live_registry(reg: &LiveDeviceRegistry, bound: &mut i32) {
+    if !reg.is_valid_header() {
+        return;
+    }
+    let gen = (reg.generation_seq.load(Ordering::Acquire) as u32).max(1);
+    for (idx, slot) in reg.slots_slice().iter().enumerate() {
+        if slot.lifecycle == DeviceLifecycleState::Empty
+            || slot.lifecycle == DeviceLifecycleState::Detached
+            || slot.lifecycle == DeviceLifecycleState::Quarantined
+        {
+            continue;
+        }
+        if slot.class_code == PciClass::NETWORK
+            && slot.bars[0].active != 0
+            && slot.bars[0].is_io == 0
+            && slot.bars[0].phys_addr != 0
+        {
+            let logical = if slot.subclass == PciClass::NET_WIFI_SUB {
+                DeviceClass::NetworkWifi
+            } else {
+                DeviceClass::NetworkEth
+            };
+            let tok = CapabilityToken {
+                slot_id: (idx as u32) + 1,
+                generation: slot.slot_generation.max(gen),
+                perms: CapPerm::MMIO_READ | CapPerm::MMIO_WRITE | CapPerm::DMA_SUBMIT | CapPerm::IRQ_WAIT,
+                node_index: idx as u16,
+                class: logical as u8,
+                active: 1,
+                mmio_base: slot.bars[0].phys_addr,
+                mmio_size: slot.bars[0].size.max(0x1000),
+                irq_vector: if slot.irq_line != 0 { slot.irq_line } else { slot.gsi },
+                nonce: slot.nonce,
+            };
+            let slot_idx = (*bound as usize).min(MAX_DRIVER_SLOTS - 1);
+            if bind_net_controller_slot(slot_idx, &tok, slot.subclass, logical) {
+                *bound = bound.saturating_add(1);
+            }
+        }
+    }
+}
+
+fn adm_module_init_impl(
     prof_ptr: *const SavedHardwareProfile,
     svc_ptr: *const KernelServiceVTable,
 ) -> i32 {
@@ -631,9 +762,24 @@ pub extern "C" fn adm_module_init(
     bound
 }
 
+#[cfg(target_arch = "x86_64")]
 #[no_mangle]
-#[link_section = ".text.entry"]
-pub extern "C" fn abanto_drv_net_entry(req_ptr: *mut DriverAbiRequest) -> i32 {
+pub extern "sysv64" fn adm_module_init(
+    prof_ptr: *const SavedHardwareProfile,
+    svc_ptr: *const KernelServiceVTable,
+) -> i32 {
+    adm_module_init_impl(prof_ptr, svc_ptr)
+}
+#[cfg(not(target_arch = "x86_64"))]
+#[no_mangle]
+pub extern "C" fn adm_module_init(
+    prof_ptr: *const SavedHardwareProfile,
+    svc_ptr: *const KernelServiceVTable,
+) -> i32 {
+    adm_module_init_impl(prof_ptr, svc_ptr)
+}
+
+fn abanto_drv_net_entry_impl(req_ptr: *mut DriverAbiRequest) -> i32 {
     if req_ptr.is_null() {
         return AbiStatus::NullPointer as i32;
     }
@@ -653,7 +799,19 @@ pub extern "C" fn abanto_drv_net_entry(req_ptr: *mut DriverAbiRequest) -> i32 {
             return req.result;
         }
         let svc_ptr = req.buf_ptr.cast::<KernelServiceVTable>();
-        let rc = adm_module_init(req.profile_ptr, svc_ptr);
+        let mut rc = adm_module_init_impl(req.profile_ptr, svc_ptr);
+        if rc == 0 && !req.live_registry_ptr.is_null() {
+            // SAFETY: Kernel passed valid `LiveDeviceRegistry` pointer.
+            let reg = unsafe { &*req.live_registry_ptr };
+            let mut extra = 0i32;
+            bind_from_live_registry(reg, &mut extra);
+            if extra > 0 && !NET_REGISTERED.swap(true, Ordering::AcqRel) {
+                unsafe { (*NET_OPS.0.get()).set_power_hook(net_on_power_state_change) };
+                let ops_ref: &'static NetDeviceOps = unsafe { &*NET_OPS.0.get() };
+                let _ = KSVC.register_subsystem(SubsystemKind::Network, ops_ref);
+            }
+            rc = extra;
+        }
         if rc >= 0 {
             req.bound_count = rc as u32;
             req.result = AbiStatus::Ok as i32;
@@ -664,34 +822,41 @@ pub extern "C" fn abanto_drv_net_entry(req_ptr: *mut DriverAbiRequest) -> i32 {
     }
 
     if req.op == DriverAbiOp::BindAll as u32 {
-        if req.profile_ptr.is_null() {
-            req.result = AbiStatus::MissingProfileOrCap as i32;
-            return req.result;
+        let mut bound = 0i32;
+        if !req.live_registry_ptr.is_null() {
+            // SAFETY: Kernel passed valid `LiveDeviceRegistry` pointer.
+            let reg = unsafe { &*req.live_registry_ptr };
+            bind_from_live_registry(reg, &mut bound);
         }
-        // SAFETY: Caller passes a valid sealed `SavedHardwareProfile`.
-        let prof = unsafe { &*req.profile_ptr };
-        let prof_rc = prof.verify_abi(core::mem::size_of::<SavedHardwareProfile>());
-        if prof_rc != AbiStatus::Ok as i32 {
-            req.result = prof_rc;
-            return prof_rc;
-        }
-        let ncnt = (prof.node_count as usize).min(MAX_HARDWARE_NODES);
-        let mut bound = 0u32;
-        let mut i = 0usize;
-        while i < ncnt {
-            let node = &prof.nodes[i];
-            let is_net = node_matches_class(node, PciClass::NETWORK, PciClass::WILDCARD, PciClass::WILDCARD)
-                || node.logical_class == DeviceClass::NetworkEth
-                || node.logical_class == DeviceClass::NetworkWifi;
-            if is_net {
-                let slot_idx = (bound as usize).min(MAX_DRIVER_SLOTS - 1);
-                if bind_net_controller_slot(slot_idx, &node.cap, node.subclass, node.logical_class) {
-                    bound = bound.saturating_add(1);
-                }
+        if bound == 0 {
+            if req.profile_ptr.is_null() {
+                req.result = AbiStatus::MissingProfileOrCap as i32;
+                return req.result;
             }
-            i += 1;
+            // SAFETY: Caller passes a valid sealed `SavedHardwareProfile`.
+            let prof = unsafe { &*req.profile_ptr };
+            let prof_rc = prof.verify_abi(core::mem::size_of::<SavedHardwareProfile>());
+            if prof_rc != AbiStatus::Ok as i32 {
+                req.result = prof_rc;
+                return prof_rc;
+            }
+            let ncnt = (prof.node_count as usize).min(MAX_HARDWARE_NODES);
+            let mut i = 0usize;
+            while i < ncnt {
+                let node = &prof.nodes[i];
+                let is_net = node_matches_class(node, PciClass::NETWORK, PciClass::WILDCARD, PciClass::WILDCARD)
+                    || node.logical_class == DeviceClass::NetworkEth
+                    || node.logical_class == DeviceClass::NetworkWifi;
+                if is_net {
+                    let slot_idx = (bound as usize).min(MAX_DRIVER_SLOTS - 1);
+                    if bind_net_controller_slot(slot_idx, &node.cap, node.subclass, node.logical_class) {
+                        bound = bound.saturating_add(1);
+                    }
+                }
+                i += 1;
+            }
         }
-        req.bound_count = bound;
+        req.bound_count = bound.max(0) as u32;
         req.result = AbiStatus::Ok as i32;
         return AbiStatus::Ok as i32;
     }
@@ -773,4 +938,17 @@ pub extern "C" fn abanto_drv_net_entry(req_ptr: *mut DriverAbiRequest) -> i32 {
 
     req.result = AbiStatus::UnsupportedOp as i32;
     AbiStatus::UnsupportedOp as i32
+}
+
+#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+#[link_section = ".text.entry"]
+pub extern "sysv64" fn abanto_drv_net_entry(req_ptr: *mut DriverAbiRequest) -> i32 {
+    abanto_drv_net_entry_impl(req_ptr)
+}
+#[cfg(not(target_arch = "x86_64"))]
+#[no_mangle]
+#[link_section = ".text.entry"]
+pub extern "C" fn abanto_drv_net_entry(req_ptr: *mut DriverAbiRequest) -> i32 {
+    abanto_drv_net_entry_impl(req_ptr)
 }

@@ -9,10 +9,12 @@
 mod canvas;
 
 use abanto_abi::{
-    AbiStatus, Aep8Header, AppAbiOp, AppAbiRequest, AppSurfaceGrant, CapPerm, DriverHandle,
-    IpcMessage, IsaKind, KernelTelemetryView, VfsDirSnapshot, ABANTO_ABI_VERSION, AEP8_MAGIC,
-    AFS9_SNAP_MAGIC, APP_IPC_OP_THEME_CYCLE, INVALID_DRIVER_ID, KEY_EXT_BACKSPACE, KEY_EXT_DELETE,
-    KEY_EXT_ENTER, KEY_MOD_CTRL, MAX_DRIVER_SLOTS, MAX_VFS_ENTRIES,
+    apm_pack_name24, AbiStatus, Aep8Header, AppAbiOp, AppAbiRequest, AppSurfaceGrant, CapPerm,
+    DriverHandle, IpcMessage, IsaKind, KernelTelemetryView, VfsDirSnapshot, ABANTO_ABI_VERSION,
+    AEP8_MAGIC, AFS9_SNAP_MAGIC, APM_FLAG_APP, APM_FLAG_CREATE_SHORTCUT, APM_FLAG_DRIVER,
+    APM_IPC_OP_INFO, APM_IPC_OP_INSTALL, APM_IPC_OP_LIST, APM_IPC_OP_REMOVE,
+    APP_IPC_OP_THEME_CYCLE, INVALID_DRIVER_ID, KEY_EXT_BACKSPACE, KEY_EXT_DELETE, KEY_EXT_ENTER,
+    KEY_MOD_CTRL, MAX_DRIVER_SLOTS, MAX_VFS_ENTRIES,
 };
 use canvas::{draw_text, fill_rect, stroke_rect, valid_surface, FmtLine};
 use core::cell::UnsafeCell;
@@ -133,6 +135,72 @@ fn emit_app_ipc(surface: &AppSurfaceGrant, opcode: u32, arg0: u64, arg1: u64) {
     let _ = ring.push(msg);
 }
 
+fn emit_apm_ipc(surface: &AppSurfaceGrant, opcode: u32, flags: u32, name: &[u8]) {
+    if surface.tx_ring.is_null() {
+        return;
+    }
+    // SAFETY: Host granted valid `SpscRing<IpcMessage, 64>` in `surface.tx_ring`.
+    let ring = unsafe { &*surface.tx_ring };
+    let mut msg = IpcMessage::empty();
+    msg.src_pid = surface.pid;
+    msg.dst_pid = 1;
+    msg.opcode = opcode;
+    msg.cap_slot = surface.cap.slot_id;
+    msg.arg0 = flags as u64;
+    msg.arg1 = name.len().min(24) as u64;
+    msg.payload = apm_pack_name24(name);
+    msg.token = surface.cap;
+    let _ = ring.push(msg);
+}
+
+fn ends_with_ci(s: &[u8], suffix: &[u8]) -> bool {
+    if s.len() < suffix.len() {
+        return false;
+    }
+    let off = s.len() - suffix.len();
+    let mut i = 0usize;
+    while i < suffix.len() {
+        if s[off + i].to_ascii_lowercase() != suffix[i].to_ascii_lowercase() {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn trim_ws(mut s: &[u8]) -> &[u8] {
+    while !s.is_empty() && s[0] == b' ' {
+        s = &s[1..];
+    }
+    while !s.is_empty() && s[s.len() - 1] == b' ' {
+        s = &s[..s.len() - 1];
+    }
+    s
+}
+
+fn next_token(s: &[u8]) -> (&[u8], &[u8]) {
+    let s = trim_ws(s);
+    let mut i = 0usize;
+    while i < s.len() && s[i] != b' ' {
+        i += 1;
+    }
+    (&s[..i], trim_ws(&s[i..]))
+}
+
+fn eq_ci(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < a.len() {
+        if a[i].to_ascii_lowercase() != b[i].to_ascii_lowercase() {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 fn isa_name(isa: IsaKind) -> &'static [u8] {
     match isa {
         IsaKind::X86_64 => b"x86_64",
@@ -164,8 +232,123 @@ fn exec_command(
         return;
     }
     if cmd == b"help" {
-        push_line(st, 0xFF10_B981, b"Cmds: help | sysinfo | drivers | ls | theme | clear");
-        push_line(st, 0xFF94_A3B8, b"  ls [/system|/driver|/app]  theme [0..3]  isolation");
+        push_line(st, 0xFF10_B981, b"Cmds: help | sysinfo | drivers | ls | apm | theme | clear");
+        push_line(st, 0xFF94_A3B8, b"  apm install <f.adm|f.aep> [--shortcut|--no-shortcut]");
+        push_line(st, 0xFF94_A3B8, b"  apm remove <f> | apm list | apm info <f>");
+        return;
+    }
+    if cmd == b"apm" || starts_with(cmd, b"apm ") {
+        let rest = if cmd.len() > 3 { &cmd[3..] } else { b"" };
+        let (sub, mut args) = next_token(rest);
+        if sub.is_empty() || eq_ci(sub, b"list") {
+            emit_apm_ipc(&req.surface, APM_IPC_OP_LIST, 0, b"");
+            if let Some(snap) = vfs {
+                if snap.magic == AFS9_SNAP_MAGIC {
+                    let cnt = (snap.count as usize).min(MAX_VFS_ENTRIES);
+                    let mut i = 0usize;
+                    let mut shown = 0usize;
+                    while i < cnt && shown < 6 {
+                        let e = &snap.entries[i];
+                        if (e.entry_flags & 1) != 0 && (e.dir_kind == 2 || e.dir_kind == 3) {
+                            let mut lf = FmtLine::new();
+                            lf.push_bytes(if e.dir_kind == 2 { b"DRV " } else { b"APP " });
+                            lf.push_bytes(e.name_bytes());
+                            lf.push_bytes(b" [");
+                            lf.push_bytes(e.tag_bytes());
+                            lf.push_bytes(b"]");
+                            push_line(st, 0xFF10_B981, lf.as_bytes());
+                            shown += 1;
+                        }
+                        i += 1;
+                    }
+                    if shown == 0 {
+                        push_line(st, 0xFF94_A3B8, b"(no installed packages)");
+                    }
+                    return;
+                }
+            }
+            push_line(st, 0xFF2D_D4BF, b"APM: package list sync requested.");
+            return;
+        }
+        if eq_ci(sub, b"install") {
+            let (pkg, tail) = next_token(args);
+            if pkg.is_empty() || (!ends_with_ci(pkg, b".adm") && !ends_with_ci(pkg, b".aep")) {
+                push_line(st, 0xFFEF_4444, b"Usage: apm install <file.adm|file.aep> [--shortcut]");
+                return;
+            }
+            let is_app = ends_with_ci(pkg, b".aep");
+            let mut flags = if is_app { APM_FLAG_APP } else { APM_FLAG_DRIVER };
+            if is_app {
+                flags |= APM_FLAG_CREATE_SHORTCUT;
+            }
+            args = tail;
+            while !args.is_empty() {
+                let (opt, next) = next_token(args);
+                if eq_ci(opt, b"--shortcut") {
+                    flags |= APM_FLAG_CREATE_SHORTCUT;
+                } else if eq_ci(opt, b"--no-shortcut") {
+                    flags &= !APM_FLAG_CREATE_SHORTCUT;
+                }
+                args = next;
+            }
+            emit_apm_ipc(&req.surface, APM_IPC_OP_INSTALL, flags, pkg);
+            let mut lf = FmtLine::new();
+            lf.push_bytes(b"APM install queued: ");
+            lf.push_bytes(pkg);
+            if (flags & APM_FLAG_CREATE_SHORTCUT) != 0 {
+                lf.push_bytes(b" [+shortcut]");
+            }
+            push_line(st, 0xFF10_B981, lf.as_bytes());
+            return;
+        }
+        if eq_ci(sub, b"remove") {
+            let (pkg, _) = next_token(args);
+            if pkg.is_empty() {
+                push_line(st, 0xFFEF_4444, b"Usage: apm remove <file.adm|file.aep>");
+                return;
+            }
+            emit_apm_ipc(&req.surface, APM_IPC_OP_REMOVE, 0, pkg);
+            let mut lf = FmtLine::new();
+            lf.push_bytes(b"APM remove queued: ");
+            lf.push_bytes(pkg);
+            push_line(st, 0xFFF5_9E0B, lf.as_bytes());
+            return;
+        }
+        if eq_ci(sub, b"info") {
+            let (pkg, _) = next_token(args);
+            if pkg.is_empty() {
+                push_line(st, 0xFFEF_4444, b"Usage: apm info <file.adm|file.aep>");
+                return;
+            }
+            emit_apm_ipc(&req.surface, APM_IPC_OP_INFO, 0, pkg);
+            if let Some(snap) = vfs {
+                if snap.magic == AFS9_SNAP_MAGIC {
+                    let cnt = (snap.count as usize).min(MAX_VFS_ENTRIES);
+                    let mut i = 0usize;
+                    while i < cnt {
+                        let e = &snap.entries[i];
+                        if (e.entry_flags & 1) != 0 && eq_ci(e.name_bytes(), pkg) {
+                            let mut lf = FmtLine::new();
+                            lf.push_bytes(e.name_bytes());
+                            lf.push_bytes(b"  ");
+                            lf.push_bytes(e.tag_bytes());
+                            lf.push_bytes(b"  ");
+                            lf.push_u64((e.size_bytes / 1024).max(1) as u64);
+                            lf.push_bytes(b"KB");
+                            push_line(st, 0xFF38_BDF8, lf.as_bytes());
+                            return;
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            let mut lf = FmtLine::new();
+            lf.push_bytes(b"APM info requested: ");
+            lf.push_bytes(pkg);
+            push_line(st, 0xFF38_BDF8, lf.as_bytes());
+            return;
+        }
+        push_line(st, 0xFFEF_4444, b"apm: install | remove | list | info");
         return;
     }
     if cmd == b"drivers" {
@@ -324,9 +507,7 @@ fn render_surface(st: &TerminalState, s: &AppSurfaceGrant) {
     draw_text(s, 10, prompt_y + 3, pr.as_bytes(), 0xFFF8_FAFC);
 }
 
-#[no_mangle]
-#[link_section = ".text.entry"]
-pub extern "C" fn abanto_app_terminal_entry(req_ptr: *mut AppAbiRequest) -> i32 {
+fn abanto_app_terminal_entry_impl(req_ptr: *mut AppAbiRequest) -> i32 {
     if req_ptr.is_null() {
         return AbiStatus::NullPointer as i32;
     }
@@ -449,6 +630,19 @@ pub extern "C" fn abanto_app_terminal_entry(req_ptr: *mut AppAbiRequest) -> i32 
     render_surface(st, &req.surface);
     req.result = 0;
     0
+}
+
+#[cfg(target_arch = "x86_64")]
+#[no_mangle]
+#[link_section = ".text.entry"]
+pub extern "sysv64" fn abanto_app_terminal_entry(req_ptr: *mut AppAbiRequest) -> i32 {
+    abanto_app_terminal_entry_impl(req_ptr)
+}
+#[cfg(not(target_arch = "x86_64"))]
+#[no_mangle]
+#[link_section = ".text.entry"]
+pub extern "C" fn abanto_app_terminal_entry(req_ptr: *mut AppAbiRequest) -> i32 {
+    abanto_app_terminal_entry_impl(req_ptr)
 }
 
 #[cfg(not(test))]
