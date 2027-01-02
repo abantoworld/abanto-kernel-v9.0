@@ -102,8 +102,8 @@ pub const FONT8X8_ASCII: [[u8; 8]; 95] = [
 ];
 
 #[inline]
-pub fn glyph(ch: u8) -> [u8; 8] {
-    if (0x20..=0x7E).contains(&ch) {
+pub const fn glyph_8x8(ch: u8) -> [u8; 8] {
+    if ch >= 0x20 && ch <= 0x7E {
         FONT8X8_ASCII[(ch - 0x20) as usize]
     } else {
         FONT8X8_ASCII[0]
@@ -111,8 +111,13 @@ pub fn glyph(ch: u8) -> [u8; 8] {
 }
 
 #[inline]
+pub fn glyph(ch: u8) -> [u8; 8] {
+    glyph_8x8(ch)
+}
+
+#[inline]
 pub fn glyph_bits(ch: u8) -> [u8; 8] {
-    glyph(ch)
+    glyph_8x8(ch)
 }
 
 /// Computes exact horizontal pixel width of `bytes` at integer scale `scale`.

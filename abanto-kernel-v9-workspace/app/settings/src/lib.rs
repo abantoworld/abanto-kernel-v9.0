@@ -410,8 +410,8 @@ fn render_devices_page(st: &SettingsState, s: &AppSurfaceGrant, tel: Option<&Ker
             fill_rounded_rect(s, 12, y, w - 24, 24, 3, pal.card_bg);
             stroke_rect(s, 12, y, w - 24, 24, pal.card_bdr);
             let mut lf = FmtLine::new();
-            lf.push_bytes(class_name(node.class_code));
-            lf.push_bytes(if node.bound != 0 { b" [ON]" } else { b" [IDLE]" });
+            lf.push_bytes(class_name(node.logical_class as u8));
+            lf.push_bytes(if node.bar0_phys != 0 || node.irq_vector != 0 { b" [ON]" } else { b" [IDLE]" });
             draw_text_fit(s, 18, y + 8, w - 190, lf.as_bytes(), pal.fg);
 
             fill_rounded_rect(s, w - 156, y + 3, 66, 18, 3, 0xFF0F_3D3E);
@@ -720,7 +720,7 @@ fn handle_pointer_click(
                 if py >= ry + 3 && py <= ry + 21 {
                     let cls = if let Some(t) = tel {
                         if row < (t.node_count as usize).min(MAX_TELEMETRY_NODES) {
-                            t.nodes[row].class_code as u64
+                            t.nodes[row].logical_class as u64
                         } else {
                             0
                         }
