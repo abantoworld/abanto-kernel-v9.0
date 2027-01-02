@@ -41,6 +41,7 @@ from typing import Dict, List, Tuple
 
 AKB9_MAGIC = b"AKB9"
 ABI9_MAGIC = b"ABI9"
+AKBD9_MAGIC = b"AKBD"
 ADM8_MAGIC = b"ADM8"
 AEP8_MAGIC = b"AEP8"
 AHWP9_MAGIC = b"AHWP9\x00\x00\x00"
@@ -303,6 +304,99 @@ def verify_fat_container(data: bytes, expected_magic: bytes, require_elf: bool) 
     print(f"[FAT OK] {expected_magic.decode()} universal 3-ISA container ({len(data)} bytes, ELF={require_elf})")
 
 
+def verify_akbd9_bundle(data: bytes) -> None:
+    if len(data) < 64:
+        raise ValueError(f"AKBD9 bundle too small ({len(data)} bytes)")
+    (
+        magic,
+        ver,
+        hdr_sz,
+        ent_cnt,
+        ent_sz,
+        idx_bytes,
+        total_bytes,
+        payload_off,
+        payload_crc,
+        isa_mask,
+        _flags,
+        index_crc,
+        _res,
+        hdr_crc,
+    ) = struct.unpack_from("<4sIIIIIQQIIIIII", data, 0)
+    if magic != AKBD9_MAGIC or ver != 9 or hdr_sz != 64 or ent_sz != 64:
+        raise ValueError(f"Invalid AKBD9 header: magic={magic!r} ver={ver} hdr={hdr_sz} ent={ent_sz}")
+    if total_bytes != len(data) or idx_bytes != ent_cnt * ent_sz:
+        raise ValueError(f"AKBD9 size mismatch: total={total_bytes} actual={len(data)} idx={idx_bytes}")
+    if payload_off < 64 + idx_bytes or payload_off > total_bytes:
+        raise ValueError(f"AKBD9 invalid payload_offset={payload_off}")
+    if crc32(data[:60]) != hdr_crc:
+        raise ValueError("AKBD9 header CRC32 mismatch")
+    if crc32(data[64:64 + idx_bytes]) != index_crc:
+        raise ValueError("AKBD9 index CRC32 mismatch")
+    if crc32(data[payload_off:]) != payload_crc:
+        raise ValueError("AKBD9 payload CRC32 mismatch")
+    if isa_mask != 0x7:
+        raise ValueError(f"Unexpected AKBD9 ISA mask: {isa_mask:#x}")
+    for i in range(ent_cnt):
+        raw_path, off, sz, ecrc, kind, _eres = struct.unpack_from("<32sQQIIQ", data, 64 + i * 64)
+        if off < payload_off or off + sz > total_bytes or kind == 0:
+            raise ValueError(f"AKBD9 entry {i} out of bounds: off={off} sz={sz} kind={kind}")
+        if crc32(data[off:off + sz]) != ecrc:
+            name = raw_path.split(b"\x00", 1)[0].decode("ascii", errors="replace")
+            raise ValueError(f"AKBD9 entry CRC32 mismatch for {name}")
+    print(f"[AKBD9 OK] Non-UEFI boot bundle ({len(data)}B, entries={ent_cnt}, crc={payload_crc:#010x})")
+
+
+def build_akbd9_bundle(entries: List[Tuple[str, int, bytes]]) -> bytes:
+    """Packs OS, kernel, ABI, drivers, GUI, and apps into a flat AKBD9 initrd/payload bundle."""
+    hdr_sz = 64
+    ent_sz = 64
+    idx_bytes = len(entries) * ent_sz
+    payload_off = align_up(hdr_sz + idx_bytes, 4096)
+
+    cursor = payload_off
+    index_buf = bytearray()
+    payload_buf = bytearray()
+    for rel_path, kind, content in entries:
+        path_b = rel_path.encode("ascii")
+        if len(path_b) >= 32:
+            raise ValueError(f"AKBD9 path exceeds 31 bytes: {rel_path}")
+        padded_path = path_b.ljust(32, b"\x00")
+        c32 = crc32(content)
+        index_buf += struct.pack("<32sQQIIQ", padded_path, cursor, len(content), c32, kind, 0)
+        payload_buf += content
+        aligned_end = align_up(cursor + len(content), 4096)
+        payload_buf += b"\x00" * (aligned_end - (cursor + len(content)))
+        cursor = aligned_end
+
+    total_bytes = payload_off + len(payload_buf)
+    pre_pad = b"\x00" * (payload_off - (hdr_sz + idx_bytes))
+    index_crc = crc32(bytes(index_buf))
+    payload_crc = crc32(bytes(payload_buf))
+
+    prefix = struct.pack(
+        "<4sIIIIIQQIIIII",
+        AKBD9_MAGIC,
+        9,
+        hdr_sz,
+        len(entries),
+        ent_sz,
+        idx_bytes,
+        total_bytes,
+        payload_off,
+        payload_crc,
+        0x0000_0007,
+        1,
+        index_crc,
+        0,
+    )
+    assert len(prefix) == 60
+    hdr_crc = crc32(prefix)
+    bundle = prefix + struct.pack("<I", hdr_crc) + bytes(index_buf) + pre_pad + bytes(payload_buf)
+    verify_akbd9_bundle(bundle)
+    return bundle
+
+
 def build_gpt_protective_mbr(total_lbas: int) -> bytes:
     mbr = bytearray(512)
     mbr[446 + 4] = 0xEE
@@ -555,7 +649,7 @@ def build_esp_with_mtools(esp_sectors: int, esp_files: List[Tuple[str, str, byte
         return esp_path.read_bytes()
 
 
-def pack_image(root: Path, slices_dir: Path, out_path: Path) -> None:
+def pack_image(root: Path, slices_dir: Path, out_path: Path, bundle_out: Path | None = None) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     dist = root / "dist"
     dist.mkdir(parents=True, exist_ok=True)
@@ -808,12 +902,47 @@ def pack_image(root: Path, slices_dir: Path, out_path: Path) -> None:
     if profile_path.exists():
         esp_files.append(("system", "hardware.profile", profile_path.read_bytes()))
 
+    bundle_entries: List[Tuple[str, int, bytes]] = [
+        ("system/abanto-kernel.akb", 1, akb_bytes),
+        ("system/abanto-kernel.abi", 2, abi_bytes),
+        ("system/abanto-os.aos", 3, aos_bytes),
+        ("system/abanto-drivers.adm", 4, adm_bytes),
+        ("system/asutra-gui.aui", 5, aui_bytes),
+        ("driver/hybrid_input.adm", 6, drv_hybrid_bytes),
+        ("driver/usb_xhci_hid.adm", 6, drv_usb_bytes),
+        ("driver/ps2_i8042.adm", 6, drv_ps2_bytes),
+        ("driver/i2c_touchpad.adm", 6, drv_i2c_bytes),
+        ("driver/storage_nvme_ahci.adm", 6, drv_stor_bytes),
+        ("driver/net_eth_wifi.adm", 6, drv_net_bytes),
+        ("driver/audio_hda.adm", 6, drv_audio_bytes),
+        ("driver/gpu_display.adm", 6, drv_gpu_bytes),
+        ("app/terminal.aep", 7, app_term_bytes),
+        ("app/firefox.aep", 7, app_ff_bytes),
+        ("app/filemanager.aep", 7, app_fm_bytes),
+    ]
+    if profile_path.exists():
+        bundle_entries.append(("system/hardware.profile", 8, profile_path.read_bytes()))
+
+    bundle_bytes = build_akbd9_bundle(bundle_entries)
+    final_bundle_path = bundle_out if bundle_out is not None else (dist / "abanto-bundle.img")
+    final_bundle_path.parent.mkdir(parents=True, exist_ok=True)
+    final_bundle_path.write_bytes(bundle_bytes)
+    esp_files.append(("system", "abanto-bundle.img", bundle_bytes))
+
     efi_src = root / "efi" / "BOOT"
     for efi_name in ("BOOTX64.EFI", "BOOTAA64.EFI", "BOOTRISCV64.EFI"):
         cand = efi_src / efi_name
         if cand.exists():
-            esp_files.append(("EFI/BOOT", efi_name, cand.read_bytes()))
-            print(f"[EFI OK] Bundled /EFI/BOOT/{efi_name} ({cand.stat().st_size} bytes)")
+            loader_bytes = cand.read_bytes()
+            esp_files.append(("EFI/BOOT", efi_name, loader_bytes))
+            print(f"[EFI OK] Bundled /EFI/BOOT/{efi_name} ({len(loader_bytes)} bytes)")
+            if efi_name in ("BOOTAA64.EFI", "BOOTRISCV64.EFI"):
+                arch_tag = "aarch64" if efi_name == "BOOTAA64.EFI" else "riscv64"
+                pad_len = align_up(len(loader_bytes), 4096) - len(loader_bytes)
+                direct_img = loader_bytes + (b"\x00" * pad_len) + bundle_bytes
+                direct_path = dist / f"abanto-direct-{arch_tag}.img"
+                direct_path.write_bytes(direct_img)
+                print(f"[DIRECT OK] Built appended non-UEFI image {direct_path} ({len(direct_img)} bytes)")
         else:
             print(f"[EFI WARN] Missing {cand}; build abanto-loader via build.sh for hardware/QEMU boot.")
 
@@ -856,13 +985,14 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--slices-dir", default="build/slices")
     parser.add_argument("--out", default="dist/abanto-v9-uefi.img")
+    parser.add_argument("--bundle-out", default="dist/abanto-bundle.img")
     parser.add_argument("--audit-only", action="store_true")
     args = parser.parse_args()
     root = Path(__file__).resolve().parent.parent
     if not audit_workspace(root):
         raise SystemExit(1)
     if not args.audit_only:
-        pack_image(root, root / args.slices_dir, root / args.out)
+        pack_image(root, root / args.slices_dir, root / args.out, root / args.bundle_out)
 
 
 if __name__ == "__main__":

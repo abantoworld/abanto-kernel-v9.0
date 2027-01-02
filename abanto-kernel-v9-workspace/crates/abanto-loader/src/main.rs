@@ -733,6 +733,7 @@ static PERIPH_QUARANTINED: [AtomicBool; MAX_PERIPH_CLASSES] = [
 ];
 static EARLY_GUI_SHOWN: AtomicBool = AtomicBool::new(false);
 static GUI_POST_EARLY_FULL_SYNC: AtomicBool = AtomicBool::new(false);
+static HEADLESS_SERIAL_LOGGED: AtomicBool = AtomicBool::new(false);
 
 #[inline]
 fn boot_counter_now() -> u64 {
@@ -3756,10 +3757,25 @@ fn render_gui_frame(ctx: &mut SynthRuntimeCtx, early_mode: bool) -> i32 {
     if !early_mode && ctx.gui_frame_seq == 0 && !EARLY_GUI_SHOWN.load(Ordering::Acquire) {
         unsafe { diag_segment(fb_base, fb_stride, 5, 4, 6, DIAG_VIOLET) };
     }
-    if ctx.gui_entry_addr == 0 || ctx.handoff.fb.phys_addr == 0 {
+    if ctx.gui_entry_addr == 0 {
         unsafe { diag_bar(fb_base, fb_stride, 4, DIAG_RED) };
         ctx.gui_rc = -10;
         return -10;
+    }
+    if ctx.handoff.fb.phys_addr == 0 || ctx.handoff.fb.width == 0 || ctx.handoff.fb.height == 0 {
+        if !HEADLESS_SERIAL_LOGGED.swap(true, Ordering::AcqRel) {
+            scan::emit_dynamic_serial(
+                ctx.handoff.serial_addr_space,
+                ctx.handoff.serial_base,
+                b"[AK v9.0] Headless/Serial mode: no framebuffer in boot context; drivers, OS & telemetry active.\r\n",
+            );
+            let reg = unsafe { &mut *live_registry_mut_ptr() };
+            reg.boot_attempts = 0;
+            reg.recovery_level = 0;
+            scan::seal_live_registry(reg);
+        }
+        ctx.gui_rc = 0;
+        return 0;
     }
 
     let mut total_ram_bytes: u64 = 0;
@@ -3952,7 +3968,9 @@ fn op_enter_idle_tick_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
             ctx.profile.generation,
         );
     }
-    let _ = op_handoff_gui_impl(ctx_ptr);
+    if ctx.handoff.fb.phys_addr != 0 && ctx.handoff.fb.width != 0 && ctx.handoff.fb.height != 0 {
+        let _ = op_handoff_gui_impl(ctx_ptr);
+    }
     let mut spin = 0u32;
     while spin < 256 {
         core::hint::spin_loop();
@@ -4117,6 +4135,23 @@ fn unwrap_fat_slice(container: &[u8], expected_magic: [u8; 4], isa_id: u32) -> O
     Some(slice)
 }
 
+fn alloc_exec_pages(bs: *mut EfiBootServices, pages: usize) -> Option<u64> {
+    if pages == 0 {
+        return None;
+    }
+    if !bs.is_null() {
+        let mut alloc_phys: u64 = 0;
+        if unsafe { ((*bs).allocate_pages)(EFI_ALLOCATE_ANY_PAGES, EFI_LOADER_CODE, pages, &mut alloc_phys) } == EFI_SUCCESS
+            && alloc_phys != 0
+            && (alloc_phys & 0xFFF) == 0
+        {
+            return Some(alloc_phys);
+        }
+        return None;
+    }
+    direct_alloc_pages(pages)
+}
+
 fn load_elf64_pie_exec(bs: *mut EfiBootServices, slice: &[u8]) -> Option<LoadedModule> {
     if slice.len() < core::mem::size_of::<Elf64Ehdr>() {
         return None;
@@ -4182,13 +4217,7 @@ fn load_elf64_pie_exec(bs: *mut EfiBootServices, slice: &[u8]) -> Option<LoadedM
 
     let pages = (max_vaddr + 4095) / 4096;
     let alloc_size = pages.checked_mul(4096)?;
-    let mut alloc_phys: u64 = 0;
-    if unsafe { ((*bs).allocate_pages)(EFI_ALLOCATE_ANY_PAGES, EFI_LOADER_CODE, pages, &mut alloc_phys) } != EFI_SUCCESS
-        || alloc_phys == 0
-        || (alloc_phys & 0xFFF) != 0
-    {
-        return None;
-    }
+    let alloc_phys = alloc_exec_pages(bs, pages)?;
     let dst = alloc_phys as *mut u8;
     // Zero-initialize full page-aligned allocation including any trailing .bss space.
     unsafe { write_bytes(dst, 0, alloc_size) };
@@ -4291,6 +4320,18 @@ fn preload_fat_module(
             }
         }
         unsafe { let _ = ((*bs).free_pool)(ptr); }
+    }
+    loaded
+}
+
+fn preload_bundle_module(bundle: &[u8], path: &[u8], magic: [u8; 4], isa_id: u32) -> LoadedModule {
+    let mut loaded = LoadedModule::empty();
+    if let Some(bytes) = akbd9_find_entry(bundle, path) {
+        if let Some(slice) = unwrap_fat_slice(bytes, magic, isa_id) {
+            if let Some(m) = load_elf64_pie_exec(null_mut(), slice) {
+                loaded = m;
+            }
+        }
     }
     loaded
 }
@@ -4418,24 +4459,298 @@ fn apply_unified_boot_context(uboot: &UnifiedBootContext, handoff: &mut BootHand
     }
 }
 
+const AKBD9_MAGIC: [u8; 4] = *b"AKBD";
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Akbd9Header {
+    magic: [u8; 4],
+    version: u32,
+    header_size: u32,
+    entry_count: u32,
+    entry_size: u32,
+    index_bytes: u32,
+    total_bytes: u64,
+    payload_offset: u64,
+    payload_crc32: u32,
+    isa_mask: u32,
+    flags: u32,
+    index_crc32: u32,
+    _reserved: u32,
+    header_crc32: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Akbd9Entry {
+    path: [u8; 32],
+    offset: u64,
+    size: u64,
+    crc32: u32,
+    kind: u32,
+    _reserved: u64,
+}
+
+// Embedded/appended AKBD9 section anchor for linker-embedded or raw-appended payloads.
+#[used]
+#[link_section = ".akbd9"]
+static AKBD9_EMBEDDED_ANCHOR: [u8; 64] = *b"AKBD9LOC\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+
+static DIRECT_ARENA_CUR: AtomicU64 = AtomicU64::new(0);
+static DIRECT_ARENA_END: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn direct_overlaps_any(base: u64, len: u64, excl: &[(u64, u64)]) -> Option<u64> {
+    let end = base.saturating_add(len);
+    let mut i = 0usize;
+    while i < excl.len() {
+        let (eb, el) = excl[i];
+        if el > 0 {
+            let ee = eb.saturating_add(el);
+            if base < ee && end > eb {
+                return Some((ee + 4095) & !4095);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn init_direct_phys_arena(handoff: &BootHandoff, bundle_base: u64, bundle_len: u64) {
+    let mut cur_sp: u64 = 0;
+    #[cfg(target_arch = "x86_64")]
+    unsafe { core::arch::asm!("mov {}, rsp", out(reg) cur_sp, options(nomem, nostack)) };
+    #[cfg(target_arch = "aarch64")]
+    unsafe { core::arch::asm!("mov {}, sp", out(reg) cur_sp, options(nomem, nostack)) };
+    #[cfg(target_arch = "riscv64")]
+    unsafe { core::arch::asm!("mv {}, sp", out(reg) cur_sp, options(nomem, nostack)) };
+
+    let fn_addr = abanto_direct_dtb_entry as usize as u64;
+    let pool_addr = unsafe { (*DIRECT_DTB_PT_POOL.0.get()).0.as_ptr() as u64 };
+    let anchor_addr = core::ptr::addr_of!(AKBD9_EMBEDDED_ANCHOR) as u64;
+    let loader_lo = fn_addr.min(pool_addr).min(anchor_addr) & !0xFFF;
+    let loader_hi = fn_addr
+        .max(pool_addr.saturating_add((64 * 4096) as u64))
+        .max(anchor_addr.saturating_add(64))
+        .saturating_add(512 * 1024);
+
+    let excl: [(u64, u64); 5] = [
+        (loader_lo, loader_hi.saturating_sub(loader_lo)),
+        (cur_sp.saturating_sub(256 * 1024), 512 * 1024),
+        (handoff.dtb_phys, 512 * 1024),
+        (bundle_base, bundle_len),
+        (handoff.fb.phys_addr, handoff.fb.size_bytes),
+    ];
+
+    let mut best_base = 0u64;
+    let mut best_len = 0u64;
+    let mut r = 0usize;
+    while r < handoff.region_count && r < handoff.regions.len() {
+        let reg = handoff.regions[r];
+        if reg.kind == 1 && reg.length >= 256 * 1024 {
+            let mut cand = reg.base.max(0x0010_0000);
+            cand = (cand + 4095) & !4095;
+            let reg_end = reg.base.saturating_add(reg.length);
+            let mut tries = 0usize;
+            while cand < reg_end && tries < 16 {
+                tries += 1;
+                if let Some(skip_to) = direct_overlaps_any(cand, 4 * 1024 * 1024, &excl) {
+                    cand = skip_to;
+                    continue;
+                }
+                break;
+            }
+            if cand < reg_end {
+                let mut avail = reg_end - cand;
+                let mut e = 0usize;
+                while e < excl.len() {
+                    let (eb, el) = excl[e];
+                    if el > 0 && eb > cand && eb < cand.saturating_add(avail) {
+                        avail = eb - cand;
+                    }
+                    e += 1;
+                }
+                if avail > best_len {
+                    best_base = cand;
+                    best_len = avail & !0xFFF;
+                }
+            }
+        }
+        r += 1;
+    }
+
+    DIRECT_ARENA_CUR.store(best_base, Ordering::Release);
+    DIRECT_ARENA_END.store(best_base.saturating_add(best_len), Ordering::Release);
+}
+
+fn direct_alloc_pages(pages: usize) -> Option<u64> {
+    let bytes = (pages as u64).checked_mul(4096)?;
+    if bytes == 0 {
+        return None;
+    }
+    loop {
+        let cur = DIRECT_ARENA_CUR.load(Ordering::Acquire);
+        let end = DIRECT_ARENA_END.load(Ordering::Acquire);
+        let aligned = (cur + 4095) & !4095;
+        let next = aligned.checked_add(bytes)?;
+        if cur == 0 || next > end {
+            return None;
+        }
+        if DIRECT_ARENA_CUR
+            .compare_exchange(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            unsafe { write_bytes(aligned as *mut u8, 0, bytes as usize) };
+            return Some(aligned);
+        }
+    }
+}
+
+fn verify_akbd9_bundle_ptr(base: u64, max_len: u64) -> Option<(&'static [u8], u32)> {
+    const MAX_BUNDLE_BYTES: u64 = 64 * 1024 * 1024;
+    if base < 0x1000 || (base & 3) != 0 {
+        return None;
+    }
+    let word0 = trap::safe_mmio_read_u32(base)?;
+    if word0 != u32::from_le_bytes(AKBD9_MAGIC) {
+        return None;
+    }
+    let hdr_sz = core::mem::size_of::<Akbd9Header>();
+    let hdr_bytes = unsafe { core::slice::from_raw_parts(base as *const u8, hdr_sz) };
+    let hdr: Akbd9Header = unsafe { read_unaligned((base as *const u8).cast::<Akbd9Header>()) };
+    if hdr.magic != AKBD9_MAGIC
+        || hdr.version != 9
+        || hdr.header_size as usize != hdr_sz
+        || hdr.entry_size as usize != core::mem::size_of::<Akbd9Entry>()
+        || hdr.entry_count == 0
+        || hdr.entry_count > 128
+        || (hdr.isa_mask & 0x7) == 0
+        || hdr.flags == 0
+    {
+        return None;
+    }
+    let expected_idx = hdr.entry_count.checked_mul(hdr.entry_size)?;
+    if hdr.index_bytes != expected_idx {
+        return None;
+    }
+    if hdr.payload_offset < (hdr_sz as u64).saturating_add(hdr.index_bytes as u64)
+        || hdr.total_bytes <= hdr.payload_offset
+        || hdr.total_bytes > MAX_BUNDLE_BYTES
+    {
+        return None;
+    }
+    if max_len != 0 && hdr.total_bytes > max_len {
+        return None;
+    }
+    if ieee_crc32(&hdr_bytes[0..60]) != hdr.header_crc32 {
+        return None;
+    }
+    let total = hdr.total_bytes as usize;
+    let slice = unsafe { core::slice::from_raw_parts(base as *const u8, total) };
+    let idx_end = hdr_sz + hdr.index_bytes as usize;
+    if ieee_crc32(&slice[hdr_sz..idx_end]) != hdr.index_crc32 {
+        return None;
+    }
+    let pay_off = hdr.payload_offset as usize;
+    if ieee_crc32(&slice[pay_off..total]) != hdr.payload_crc32 {
+        return None;
+    }
+    Some((slice, hdr.entry_count))
+}
+
+fn akbd9_find_entry<'a>(bundle: &'a [u8], target_path: &[u8]) -> Option<&'a [u8]> {
+    if bundle.len() < core::mem::size_of::<Akbd9Header>() {
+        return None;
+    }
+    let hdr: Akbd9Header = unsafe { read_unaligned(bundle.as_ptr().cast::<Akbd9Header>()) };
+    let hdr_sz = core::mem::size_of::<Akbd9Header>();
+    let ent_sz = core::mem::size_of::<Akbd9Entry>();
+    let mut i = 0u32;
+    while i < hdr.entry_count {
+        let off = hdr_sz + (i as usize) * ent_sz;
+        if off + ent_sz > bundle.len() {
+            return None;
+        }
+        let ent: Akbd9Entry = unsafe { read_unaligned(bundle.as_ptr().add(off).cast::<Akbd9Entry>()) };
+        let mut plen = 0usize;
+        while plen < ent.path.len() && ent.path[plen] != 0 {
+            plen += 1;
+        }
+        if plen == target_path.len() && &ent.path[..plen] == target_path {
+            if ent.kind == 0 {
+                return None;
+            }
+            let start = ent.offset as usize;
+            let end = start.checked_add(ent.size as usize)?;
+            if start < hdr.payload_offset as usize || end > bundle.len() {
+                return None;
+            }
+            let data = &bundle[start..end];
+            if ieee_crc32(data) != ent.crc32 {
+                return None;
+            }
+            return Some(data);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn locate_direct_akbd9_bundle(handoff: &BootHandoff) -> Option<(u64, &'static [u8])> {
+    // (a) Standard DTB /chosen linux,initrd-start / linux,initrd-end
+    if let Some((start, end)) = scan::dtb_initrd_range() {
+        let len = end.saturating_sub(start);
+        if len >= 64 && scan::is_valid_probe_phys_addr(start, len, handoff, true) {
+            if let Some((slice, _cnt)) = verify_akbd9_bundle_ptr(start, len) {
+                return Some((start, slice));
+            }
+        }
+    }
+
+    // (b1) Embedded .akbd9 section marker (if patched directly by linker/packer)
+    let anchor = core::ptr::addr_of!(AKBD9_EMBEDDED_ANCHOR) as u64;
+    let first_word = unsafe { read_volatile(core::ptr::addr_of!(AKBD9_EMBEDDED_ANCHOR).cast::<u32>()) };
+    if first_word == u32::from_le_bytes(AKBD9_MAGIC) {
+        if let Some((slice, _cnt)) = verify_akbd9_bundle_ptr(anchor, 0) {
+            return Some((anchor, slice));
+        }
+    }
+
+    // (b2) Scan 4 KiB-aligned boundaries right after the kernel image tail in valid RAM
+    let scan_start = ((anchor.max(abanto_direct_dtb_entry as usize as u64)) + 4095) & !4095;
+    let max_pages = 4096usize; // up to 16 MiB scan window
+    let mut p = 0usize;
+    while p < max_pages {
+        let cand = scan_start.saturating_add((p as u64) * 4096);
+        if scan::is_valid_probe_phys_addr(cand, 64, handoff, true) {
+            if let Some((slice, _cnt)) = verify_akbd9_bundle_ptr(cand, 0) {
+                return Some((cand, slice));
+            }
+        }
+        p += 1;
+    }
+    None
+}
+
 fn abanto_boot_direct_normalized(uboot: UnifiedBootContext) -> ! {
     // 1. Install permanent fault-guarded trap vectors (no firmware BootServices remain).
     let _ = trap::install_early_traps();
     BOOT_SERVICES_EXITED.store(true, Ordering::Release);
     PANIC_ST.store(null_mut(), Ordering::Release);
 
-    // 2. Bind static BSS page-table pool so dynamic MMU works without UEFI AllocatePages.
-    let pool_ptr = unsafe { (*DIRECT_DTB_PT_POOL.0.get()).0.as_mut_ptr() };
-    let pool_bytes = (64 * 4096) as u64;
-    unsafe { write_bytes(pool_ptr, 0, pool_bytes as usize) };
-    MMU_PT_POOL_BASE.store(pool_ptr as u64, Ordering::Release);
-    MMU_PT_POOL_SIZE.store(pool_bytes, Ordering::Release);
+    // Bind static fallback page-table pool initially before DTB memory is parsed.
+    let static_pool_ptr = unsafe { (*DIRECT_DTB_PT_POOL.0.get()).0.as_mut_ptr() };
+    let static_pool_bytes = (64 * 4096) as u64;
+    unsafe { write_bytes(static_pool_ptr, 0, static_pool_bytes as usize) };
+    MMU_PT_POOL_BASE.store(static_pool_ptr as u64, Ordering::Release);
+    MMU_PT_POOL_SIZE.store(static_pool_bytes, Ordering::Release);
 
-    // 3. Populate BootHandoff & SavedHardwareProfile strictly from the normalized boot descriptor.
+    let (_isa_chk, isa_id) = active_isa();
     let ctx = unsafe { &mut *SYNTH_CTX.0.get() };
     ctx.handoff = BootHandoff::empty();
     apply_unified_boot_context(&uboot, &mut ctx.handoff);
 
+    // 2. Parse DTB (memory, /chosen initrd & stdout, simple-framebuffer, ECAM, DTB devices) + PCIe scan.
     scan::init_profile_in_place(&mut ctx.handoff, uboot.isa, &mut ctx.profile);
     if ctx.handoff.dtb_phys != 0 || ctx.handoff.rsdp_phys != 0 {
         scan::scan_acpi_and_dtb(&mut ctx.handoff, &mut ctx.profile);
@@ -4443,18 +4758,200 @@ fn abanto_boot_direct_normalized(uboot: UnifiedBootContext) -> ! {
             ctx.profile.fb = ctx.handoff.fb;
         }
     }
+    scan::scan_pcie_and_direct(&mut ctx.handoff, &mut ctx.profile);
     scan::normalize_and_merge_regions(&mut ctx.handoff);
-    let reg_ptr = live_registry_mut_ptr();
-    unsafe {
-        (*reg_ptr).magic = abanto_abi::LIVE_REGISTRY_MAGIC;
-        (*reg_ptr).version = abanto_abi::LIVE_REGISTRY_VERSION;
-        (*reg_ptr).capacity = 1;
-        (*reg_ptr).total_bytes = core::mem::size_of::<LiveDeviceRegistry>() as u32;
-        (*reg_ptr).active_count = 0;
-    }
-    scan::populate_live_registry(unsafe { &mut *reg_ptr }, &ctx.handoff, &ctx.profile, 1, 0);
 
-    // 4. Bring up dynamic MMU (including EL2, LA57, Sv57), INTC/timer, SMP, and capabilities.
+    if ctx.handoff.fb.phys_addr != 0 {
+        unsafe {
+            *DIAG_FB_BASE.0.get() = ctx.handoff.fb.phys_addr;
+            *DIAG_FB_STRIDE.0.get() = ctx.handoff.fb.stride_pixels;
+            *DIAG_FB_SIZE.0.get() = ctx.handoff.fb.size_bytes;
+        }
+    }
+
+    // Record loader's own image/stack bounds as critical MMU mappings.
+    let fn_addr = abanto_direct_dtb_entry as usize as u64;
+    let anchor_addr = core::ptr::addr_of!(AKBD9_EMBEDDED_ANCHOR) as u64;
+    let img_lo = fn_addr.min(static_pool_ptr as u64).min(anchor_addr) & !0xFFF;
+    let img_hi = fn_addr
+        .max((static_pool_ptr as u64).saturating_add(static_pool_bytes))
+        .max(anchor_addr.saturating_add(64))
+        .saturating_add(512 * 1024);
+    record_critical_range(img_lo, img_hi.saturating_sub(img_lo));
+
+    // 3. Locate Non-UEFI AKBD9 Bundle (from DTB initrd or embedded/appended payload) & init RAM arena.
+    let bundle_opt = locate_direct_akbd9_bundle(&ctx.handoff);
+    let (bundle_base, bundle_len) = if let Some((baddr, bslice)) = bundle_opt {
+        (baddr, bslice.len() as u64)
+    } else {
+        (0, 0)
+    };
+    init_direct_phys_arena(&ctx.handoff, bundle_base, bundle_len);
+
+    // Upgrade MMU page-table pool from full RAM arena if available.
+    if let Some(pt_phys) = direct_alloc_pages(MMU_PT_POOL_PAGES) {
+        let pt_bytes = (MMU_PT_POOL_PAGES * 4096) as u64;
+        MMU_PT_POOL_BASE.store(pt_phys, Ordering::Release);
+        MMU_PT_POOL_SIZE.store(pt_bytes, Ordering::Release);
+        record_critical_range(pt_phys, pt_bytes);
+    } else {
+        record_critical_range(static_pool_ptr as u64, static_pool_bytes);
+    }
+
+    // 4. Allocate & seal LiveDeviceRegistry ("LDR2") with full discovered capacity.
+    let discovered_cnt = scan::count_discovered_devices(&ctx.handoff);
+    let reg_capacity = discovered_cnt.max(1).saturating_add(32);
+    let mut reg_ptr = live_registry_mut_ptr();
+    if let Some(total_bytes) = LiveDeviceRegistry::total_bytes_for_capacity(reg_capacity) {
+        let reg_pages = (total_bytes + 4095) / 4096;
+        if let Some(reg_phys) = direct_alloc_pages(reg_pages) {
+            record_critical_range(reg_phys, (reg_pages * 4096) as u64);
+            reg_ptr = reg_phys as *mut LiveDeviceRegistry;
+            unsafe {
+                (*reg_ptr).magic = abanto_abi::LIVE_REGISTRY_MAGIC;
+                (*reg_ptr).version = abanto_abi::LIVE_REGISTRY_VERSION;
+                (*reg_ptr).capacity = reg_capacity as u32;
+                (*reg_ptr).total_bytes = total_bytes as u32;
+                (*reg_ptr).active_count = 0;
+            }
+            LIVE_REGISTRY_PTR.store(reg_ptr, Ordering::Release);
+        }
+    }
+    if LIVE_REGISTRY_PTR.load(Ordering::Acquire).is_null() {
+        unsafe {
+            (*reg_ptr).magic = abanto_abi::LIVE_REGISTRY_MAGIC;
+            (*reg_ptr).version = abanto_abi::LIVE_REGISTRY_VERSION;
+            (*reg_ptr).capacity = 1;
+            (*reg_ptr).total_bytes = core::mem::size_of::<LiveDeviceRegistry>() as u32;
+            (*reg_ptr).active_count = 0;
+        }
+    }
+    scan::populate_live_registry_unsealed_logged(
+        reg_ptr,
+        &ctx.handoff as *const BootHandoff,
+        &ctx.profile as *const SavedHardwareProfile,
+        0,
+        0xFFFF_FFFF,
+        |msg| scan::emit_dynamic_serial(ctx.handoff.serial_addr_space, ctx.handoff.serial_base, msg),
+    );
+    let live_reg = unsafe { &mut *reg_ptr };
+    scan::seal_live_registry_logged(live_reg, |msg| {
+        scan::emit_dynamic_serial(ctx.handoff.serial_addr_space, ctx.handoff.serial_base, msg)
+    });
+
+    // 5. If AKBD9 bundle found: verify ABI9, load PIE modules, synthesize AKB9-IR -> AKNC9, & jump!
+    if let Some((_baddr, bundle)) = bundle_opt {
+        if let Some(abi_slice) = akbd9_find_entry(bundle, b"system/abanto-kernel.abi") {
+            if verify_abi9_contract(abi_slice) {
+                scan::emit_dynamic_serial(
+                    ctx.handoff.serial_addr_space,
+                    ctx.handoff.serial_base,
+                    b"[ABI9 OK] Frozen abanto-kernel.abi verified (direct bundle)\r\n",
+                );
+            }
+        }
+
+        if let Some(ir_bytes) = akbd9_find_entry(bundle, b"system/abanto-kernel.akb") {
+            if ir_bytes.len() >= 64 && ir_bytes[0..4] != ELF_MAGIC {
+                let ir_hdr: Akb9IrHeader = unsafe { read_unaligned(ir_bytes.as_ptr().cast::<Akb9IrHeader>()) };
+                let ir_stream = &ir_bytes[64..];
+                if ir_hdr.verify(ir_bytes.len(), ir_stream) {
+                    let hybrid_mod = preload_bundle_module(bundle, b"driver/hybrid_input.adm", ADM9_MAGIC, isa_id);
+                    let os_mod = preload_bundle_module(bundle, b"system/abanto-os.aos", AOS9_MAGIC, isa_id);
+                    let drv_mod = preload_bundle_module(bundle, b"system/abanto-drivers.adm", ADM9_MAGIC, isa_id);
+                    let gui_mod = preload_bundle_module(bundle, b"system/asutra-gui.aui", AUI9_MAGIC, isa_id);
+                    let usb_mod = preload_bundle_module(bundle, b"driver/usb_xhci_hid.adm", ADM9_MAGIC, isa_id);
+                    let ps2_mod = preload_bundle_module(bundle, b"driver/ps2_i8042.adm", ADM9_MAGIC, isa_id);
+                    let i2c_mod = preload_bundle_module(bundle, b"driver/i2c_touchpad.adm", ADM9_MAGIC, isa_id);
+                    let stor_mod = preload_bundle_module(bundle, b"driver/storage_nvme_ahci.adm", ADM9_MAGIC, isa_id);
+                    let net_mod = preload_bundle_module(bundle, b"driver/net_eth_wifi.adm", ADM9_MAGIC, isa_id);
+                    let audio_mod = preload_bundle_module(bundle, b"driver/audio_hda.adm", ADM9_MAGIC, isa_id);
+                    let gpu_mod = preload_bundle_module(bundle, b"driver/gpu_display.adm", ADM9_MAGIC, isa_id);
+                    let term_mod = preload_bundle_module(bundle, b"app/terminal.aep", AEP9_MAGIC, isa_id);
+                    let ff_mod = preload_bundle_module(bundle, b"app/firefox.aep", AEP9_MAGIC, isa_id);
+                    let fm_mod = preload_bundle_module(bundle, b"app/filemanager.aep", AEP9_MAGIC, isa_id);
+
+                    record_critical_range(os_mod.base, os_mod.size);
+                    record_critical_range(drv_mod.base, drv_mod.size);
+                    record_critical_range(gui_mod.base, gui_mod.size);
+                    record_critical_range(hybrid_mod.base, hybrid_mod.size);
+                    record_critical_range(usb_mod.base, usb_mod.size);
+                    record_critical_range(ps2_mod.base, ps2_mod.size);
+                    record_critical_range(i2c_mod.base, i2c_mod.size);
+                    record_critical_range(stor_mod.base, stor_mod.size);
+                    record_critical_range(net_mod.base, net_mod.size);
+                    record_critical_range(audio_mod.base, audio_mod.size);
+                    record_critical_range(gpu_mod.base, gpu_mod.size);
+                    record_critical_range(term_mod.base, term_mod.size);
+                    record_critical_range(ff_mod.base, ff_mod.size);
+                    record_critical_range(fm_mod.base, fm_mod.size);
+
+                    unsafe {
+                        *DRV_HYBRID_INPUT_MOD.0.get() = hybrid_mod;
+                        *DRV_USB_MOD.0.get() = usb_mod;
+                        *DRV_PS2_MOD.0.get() = ps2_mod;
+                        *DRV_I2C_MOD.0.get() = i2c_mod;
+                        *DRV_STORAGE_MOD.0.get() = stor_mod;
+                        *DRV_NET_MOD.0.get() = net_mod;
+                        *DRV_AUDIO_MOD.0.get() = audio_mod;
+                        *DRV_GPU_MOD.0.get() = gpu_mod;
+                        *APP_TERM_MOD.0.get() = term_mod;
+                        *APP_FF_MOD.0.get() = ff_mod;
+                        *APP_FM_MOD.0.get() = fm_mod;
+                    }
+                    ctx.os_entry_addr = os_mod.entry;
+                    ctx.drv_entry_addr = drv_mod.entry;
+                    ctx.gui_entry_addr = gui_mod.entry;
+                    let in_mod = |m: LoadedModule| -> bool {
+                        m.base != 0 && m.size != 0 && m.entry >= m.base && m.entry < m.base.saturating_add(m.size)
+                    };
+                    let mods_ok = in_mod(os_mod) && in_mod(drv_mod) && in_mod(gui_mod);
+                    unsafe { *MODULES_VALIDATED.0.get() = if mods_ok { 1 } else { 0 } };
+
+                    if let Some(synth_phys) = direct_alloc_pages(8) {
+                        let synth_cap = 8 * 4096;
+                        record_critical_range(synth_phys, synth_cap as u64);
+                        let ops = SynthOps {
+                            scan_check: op_scan_check,
+                            init_mmu: op_init_mmu,
+                            init_intc_timer: op_init_intc_timer,
+                            init_smp_sched: op_init_smp_sched,
+                            mint_caps: op_mint_caps,
+                            bind_drivers: op_bind_drivers,
+                            hotplug_daemon: op_hotplug_daemon,
+                            emit_serial: op_emit_serial,
+                            handoff_os: op_handoff_os,
+                            handoff_gui: op_handoff_gui,
+                            enter_idle_tick: op_enter_idle_tick,
+                        };
+                        if let Some(synth_len) = synth::synthesize_from_ir(
+                            uboot.isa,
+                            synth_phys as *mut u8,
+                            synth_cap,
+                            &ir_hdr,
+                            ir_stream,
+                            &ops,
+                        ) {
+                            ctx.ir_inst_count = ir_hdr.ir_inst_count;
+                            ctx.ir_crc32 = ir_hdr.ir_crc32;
+                            ctx.synthesized_bytes = synth_len as u32;
+                            ctx.cache_status = CACHE_STATUS_READY;
+
+                            scan::emit_dynamic_serial(
+                                ctx.handoff.serial_addr_space,
+                                ctx.handoff.serial_base,
+                                b"[AK v9.0] Direct boot jumping to synthesized AKNC9 kernel.\r\n",
+                            );
+                            let synthesized_entry: SynthEntryFn = unsafe { core::mem::transmute(synth_phys) };
+                            synthesized_entry(ctx as *mut SynthRuntimeCtx);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback when no AKBD9 bundle or synthesis RAM exists: bring up MMU/INTC/SMP/caps cleanly without hanging.
     let _ = op_init_mmu_impl(ctx as *mut SynthRuntimeCtx);
     let _ = op_init_intc_timer_impl(ctx as *mut SynthRuntimeCtx);
     let _ = op_init_smp_sched_impl(ctx as *mut SynthRuntimeCtx);
@@ -4463,10 +4960,9 @@ fn abanto_boot_direct_normalized(uboot: UnifiedBootContext) -> ! {
     scan::emit_dynamic_serial(
         ctx.handoff.serial_addr_space,
         ctx.handoff.serial_base,
-        b"[AK v9.0] Unified direct boot complete; LDR2 sealed & SMP online.\r\n",
+        b"[AK v9.0] Direct boot fallback telemetry active (no AKBD9 bundle).\r\n",
     );
 
-    // 5. Enter non-blocking universal idle loop.
     loop {
         let _ = op_enter_idle_tick_impl(ctx as *mut SynthRuntimeCtx);
         #[cfg(target_arch = "x86_64")]

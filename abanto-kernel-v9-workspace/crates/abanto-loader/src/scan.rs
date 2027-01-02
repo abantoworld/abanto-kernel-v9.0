@@ -16,7 +16,21 @@ use abanto_abi::{
 };
 use core::cell::UnsafeCell;
 use core::ptr::{addr_of, copy_nonoverlapping, read_unaligned, write_bytes};
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+static DTB_INITRD_START: AtomicU64 = AtomicU64::new(0);
+static DTB_INITRD_END: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub fn dtb_initrd_range() -> Option<(u64, u64)> {
+    let start = DTB_INITRD_START.load(Ordering::Acquire);
+    let end = DTB_INITRD_END.load(Ordering::Acquire);
+    if start != 0 && end > start {
+        Some((start, end))
+    } else {
+        None
+    }
+}
 
 struct ScanCell<T>(UnsafeCell<T>);
 // SAFETY: Single-core bootstrap loader executes scan sequentially before SMP handoff.
@@ -895,6 +909,7 @@ struct DtbNodeScope {
     fb_width: u32,
     fb_height: u32,
     fb_stride_bytes: u32,
+    fb_format: u8,
     cpu_hw_id: u64,
     has_cpu_hw_id: bool,
     i2c_slave_addr: u16,
@@ -934,6 +949,7 @@ impl DtbNodeScope {
             fb_width: 0,
             fb_height: 0,
             fb_stride_bytes: 0,
+            fb_format: 1,
             cpu_hw_id: 0,
             has_cpu_hw_id: false,
             i2c_slave_addr: 0,
@@ -1063,6 +1079,8 @@ fn copy_compatible_list(dst: &mut [u8; 64], raw: &[u8]) -> usize {
 }
 
 fn parse_dtb_full(dtb_phys: u64, handoff: &mut BootHandoff, prof: &mut SavedHardwareProfile) {
+    DTB_INITRD_START.store(0, Ordering::Release);
+    DTB_INITRD_END.store(0, Ordering::Release);
     if !is_valid_probe_phys_addr(dtb_phys, 40, handoff, true) {
         return;
     }
@@ -1172,6 +1190,7 @@ fn parse_dtb_full(dtb_phys: u64, handoff: &mut BootHandoff, prof: &mut SavedHard
                     sc.child_addr_cells = 2;
                     sc.child_size_cells = 1;
                     sc.bus_end = 255;
+                    sc.fb_format = 1;
                     sc.is_cpu = name_slice == b"cpus" || name_slice.starts_with(b"cpu@");
                     sc.is_memory = name_slice == b"memory" || name_slice.starts_with(b"memory@");
                     sc.is_reserved_mem = parent_resmem || name_slice == b"reserved-memory";
@@ -1233,7 +1252,7 @@ fn parse_dtb_full(dtb_phys: u64, handoff: &mut BootHandoff, prof: &mut SavedHard
                                 width: w,
                                 height: h,
                                 stride_pixels: stride_px,
-                                pixel_format: 1, // BGRX/XRGB32
+                                pixel_format: sc.fb_format,
                             };
                         }
                     }
@@ -1410,6 +1429,13 @@ fn parse_dtb_full(dtb_phys: u64, handoff: &mut BootHandoff, prof: &mut SavedHard
                         top.fb_height = u32::from_be(unsafe { read_unaligned(val_ptr.cast::<u32>()) });
                     } else if top.is_simple_fb && cstr_eq_bounded(str_ptr, str_avail, b"stride") && plen == 4 {
                         top.fb_stride_bytes = u32::from_be(unsafe { read_unaligned(val_ptr.cast::<u32>()) });
+                    } else if top.is_simple_fb && cstr_eq_bounded(str_ptr, str_avail, b"format") && plen > 0 {
+                        let sl = unsafe { core::slice::from_raw_parts(val_ptr, plen) };
+                        if slice_contains_any(sl, &[b"a8b8g8r8", b"x8b8g8r8"]) {
+                            top.fb_format = 0; // RGBX
+                        } else if slice_contains_any(sl, &[b"a8r8g8b8", b"x8r8g8b8"]) {
+                            top.fb_format = 1; // BGRX
+                        }
                     } else if cstr_eq_bounded(str_ptr, str_avail, b"hid-descr-addr") && plen == 4 {
                         top.hid_descr_addr = (u32::from_be(unsafe { read_unaligned(val_ptr.cast::<u32>()) }) & 0xFFFF) as u16;
                     } else if cstr_eq_bounded(str_ptr, str_avail, b"reg") {
@@ -1457,6 +1483,20 @@ fn parse_dtb_full(dtb_phys: u64, handoff: &mut BootHandoff, prof: &mut SavedHard
                         let b1 = u32::from_be(unsafe { read_unaligned(val_ptr.add(4).cast::<u32>()) });
                         top.bus_start = b0.min(255) as u8;
                         top.bus_end = b1.min(255) as u8;
+                    } else if top.is_chosen && cstr_eq_bounded(str_ptr, str_avail, b"linux,initrd-start") && (plen == 4 || plen == 8) {
+                        let val = if plen == 8 {
+                            read_be_cells(val_ptr, 0, 2)
+                        } else {
+                            read_be_cells(val_ptr, 0, 1)
+                        };
+                        DTB_INITRD_START.store(val, Ordering::Release);
+                    } else if top.is_chosen && cstr_eq_bounded(str_ptr, str_avail, b"linux,initrd-end") && (plen == 4 || plen == 8) {
+                        let val = if plen == 8 {
+                            read_be_cells(val_ptr, 0, 2)
+                        } else {
+                            read_be_cells(val_ptr, 0, 1)
+                        };
+                        DTB_INITRD_END.store(val, Ordering::Release);
                     } else if top.is_chosen && cstr_eq_bounded(str_ptr, str_avail, b"stdout-path") && plen > 0 {
                         let raw = unsafe { core::slice::from_raw_parts(val_ptr, plen) };
                         let mut end = 0usize;
