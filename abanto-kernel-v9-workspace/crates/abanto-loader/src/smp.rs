@@ -110,22 +110,105 @@ extern "C" fn abanto_ap_rust_entry(mailbox_ptr: *mut ApMailbox) -> ! {
 }
 
 #[inline]
-fn spin_delay_ticks(iters: u32) {
-    let mut i = 0u32;
-    while i < iters {
-        core::hint::spin_loop();
-        i += 1;
+#[allow(dead_code)]
+fn smp_counter_now() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let lo: u32;
+        let hi: u32;
+        // SAFETY: `rdtsc` is always available on x86_64.
+        unsafe {
+            core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack, preserves_flags));
+        }
+        ((hi as u64) << 32) | (lo as u64)
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let v: u64;
+        // SAFETY: `cntvct_el0` is the standard ARMv8 virtual monotonic counter.
+        unsafe {
+            core::arch::asm!("mrs {}, cntvct_el0", out(reg) v, options(nomem, nostack, preserves_flags));
+        }
+        v
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        let v: u64;
+        // SAFETY: `time` CSR is the standard RISC-V monotonic timer.
+        unsafe {
+            core::arch::asm!("csrr {}, time", out(reg) v, options(nomem, nostack, preserves_flags));
+        }
+        v
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")))]
+    {
+        0
     }
 }
 
 #[inline]
-fn wait_for_ap_online(slot_idx: usize, max_iters: u32) -> bool {
+#[allow(dead_code)]
+fn smp_ticks_per_ms() -> u64 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let freq: u64;
+        // SAFETY: `cntfrq_el0` reports ARMv8 generic timer frequency in Hz.
+        unsafe {
+            core::arch::asm!("mrs {}, cntfrq_el0", out(reg) freq, options(nomem, nostack, preserves_flags));
+        }
+        if freq != 0 { (freq / 1000).max(1) } else { 0 }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        3_000_000
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        50_000
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")))]
+    {
+        0
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn smp_delay_us(us: u64) {
+    let ticks_per_ms = smp_ticks_per_ms();
+    let target_ticks = ticks_per_ms.saturating_mul(us).saturating_add(999) / 1000;
+    let start = smp_counter_now();
+    let mut iters = 0u32;
+    let cap = (us.saturating_mul(256)).min(4_000_000) as u32;
+    while iters < cap {
+        if target_ticks > 0 {
+            let now = smp_counter_now();
+            if now != start && now.wrapping_sub(start) >= target_ticks {
+                break;
+            }
+        }
+        core::hint::spin_loop();
+        iters += 1;
+    }
+}
+
+#[inline]
+#[allow(dead_code)]
+fn wait_for_ap_online_ms(slot_idx: usize, timeout_ms: u64, fallback_max_iters: u32) -> bool {
     let mb_ptr = unsafe { (*AP_MAILBOXES.0.get()).as_ptr().add(slot_idx) };
+    let budget = smp_ticks_per_ms().saturating_mul(timeout_ms);
+    let start = smp_counter_now();
     let mut i = 0u32;
-    while i < max_iters {
+    while i < fallback_max_iters {
         let fl = unsafe { core::ptr::read_volatile(&(*mb_ptr).online_flag) };
         if fl != 0 {
             return true;
+        }
+        if budget > 0 {
+            let now = smp_counter_now();
+            if now != start && now.wrapping_sub(start) >= budget {
+                break;
+            }
         }
         core::hint::spin_loop();
         i += 1;
@@ -172,11 +255,11 @@ fn x86_send_ipi_init_sipi(
         let icr_hi = (target_apic_id as u64) << 32;
         unsafe {
             x86_wrmsr(0x830, icr_hi | (init_assert as u64));
-            spin_delay_ticks(200_000);
+            smp_delay_us(10_000);
             x86_wrmsr(0x830, icr_hi | (init_deassert as u64));
-            spin_delay_ticks(40_000);
+            smp_delay_us(200);
             x86_wrmsr(0x830, icr_hi | (sipi as u64));
-            spin_delay_ticks(40_000);
+            smp_delay_us(200);
             x86_wrmsr(0x830, icr_hi | (sipi as u64));
         }
         return true;
@@ -192,13 +275,13 @@ fn x86_send_ipi_init_sipi(
     if !crate::trap::safe_mmio_write_u32(apic_mmio + 0x300, init_assert) {
         return false;
     }
-    spin_delay_ticks(200_000);
+    smp_delay_us(10_000);
     let _ = crate::trap::safe_mmio_write_u32(apic_mmio + 0x310, target_hi);
     let _ = crate::trap::safe_mmio_write_u32(apic_mmio + 0x300, init_deassert);
-    spin_delay_ticks(40_000);
+    smp_delay_us(200);
     let _ = crate::trap::safe_mmio_write_u32(apic_mmio + 0x310, target_hi);
     let _ = crate::trap::safe_mmio_write_u32(apic_mmio + 0x300, sipi);
-    spin_delay_ticks(40_000);
+    smp_delay_us(200);
     let _ = crate::trap::safe_mmio_write_u32(apic_mmio + 0x310, target_hi);
     let _ = crate::trap::safe_mmio_write_u32(apic_mmio + 0x300, sipi);
     true
@@ -405,7 +488,7 @@ pub fn start_secondary_cpus(
             la57,
         );
         if x86_send_ipi_init_sipi(use_x2apic, apic_mmio, target_id, sipi_vec) {
-            let _ = wait_for_ap_online(slot, 1_500_000);
+            let _ = wait_for_ap_online_ms(slot, 50, 1_500_000);
         }
         slot += 1;
         idx += 1;
@@ -584,7 +667,7 @@ pub fn start_secondary_cpus(
             rc = psci_cpu_on_call(use_hvc, PSCI_CPU_ON_SMC32, target_mpidr, entry_phys, mb_phys);
         }
         if rc == 0 {
-            let _ = wait_for_ap_online(slot, 1_500_000);
+            let _ = wait_for_ap_online_ms(slot, 50, 1_500_000);
         }
         slot += 1;
         idx += 1;
@@ -699,7 +782,7 @@ pub fn start_secondary_cpus(
         let rc = sbi_hart_start(hart_id, entry_phys, mb_phys);
         // SBI returns 0 on success, -6 (SBI_ERR_ALREADY_AVAILABLE) if this is the boot hart.
         if rc == 0 {
-            let _ = wait_for_ap_online(slot, 1_500_000);
+            let _ = wait_for_ap_online_ms(slot, 50, 1_500_000);
         }
         slot += 1;
         idx += 1;

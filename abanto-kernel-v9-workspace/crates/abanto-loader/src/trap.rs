@@ -29,6 +29,7 @@ unsafe impl Sync for SyncExTable {}
 
 static EX_TABLE: SyncExTable = SyncExTable(UnsafeCell::new([ExTableEntry::empty(); MAX_EX_TABLE]));
 static EX_TABLE_LEN: AtomicU32 = AtomicU32::new(0);
+static EX_TABLE_READY: AtomicBool = AtomicBool::new(false);
 static TRAPS_INSTALLED: AtomicBool = AtomicBool::new(false);
 static TRAP_COUNT: AtomicU64 = AtomicU64::new(0);
 static LAST_TRAP_VECTOR: AtomicU64 = AtomicU64::new(0);
@@ -151,6 +152,7 @@ impl IdtEntry64 {
 
 #[cfg(target_arch = "x86_64")]
 #[repr(C, packed)]
+#[derive(Clone, Copy)]
 struct Idtr64 {
     limit: u16,
     base: u64,
@@ -168,6 +170,8 @@ static IDT64: SyncIdt = SyncIdt(UnsafeCell::new([IdtEntry64::empty(); 256]));
 static IDTR64_ADDR: AtomicU64 = AtomicU64::new(0);
 #[cfg(target_arch = "x86_64")]
 static IDTR64_LIMIT: AtomicU32 = AtomicU32::new(0);
+#[cfg(target_arch = "x86_64")]
+static X86_IDT_READY: AtomicBool = AtomicBool::new(false);
 
 #[cfg(target_arch = "x86_64")]
 #[repr(C)]
@@ -307,6 +311,28 @@ core::arch::global_asm!(
     "push 255",
     "jmp abanto_x86_isr_common",
 
+    ".global abanto_x86_probe_rd8_fault",
+    ".global abanto_x86_probe_rd8_fixup",
+    ".global abanto_x86_probe_rd8",
+    "abanto_x86_probe_rd8:",
+    "xor edx, edx",
+    "xor eax, eax",
+    "abanto_x86_probe_rd8_fault:",
+    "mov al, byte ptr [rcx]",
+    "abanto_x86_probe_rd8_fixup:",
+    "ret",
+
+    ".global abanto_x86_probe_rd16_fault",
+    ".global abanto_x86_probe_rd16_fixup",
+    ".global abanto_x86_probe_rd16",
+    "abanto_x86_probe_rd16:",
+    "xor edx, edx",
+    "xor eax, eax",
+    "abanto_x86_probe_rd16_fault:",
+    "mov ax, word ptr [rcx]",
+    "abanto_x86_probe_rd16_fixup:",
+    "ret",
+
     ".global abanto_x86_probe_rd32_fault",
     ".global abanto_x86_probe_rd32_fixup",
     ".global abanto_x86_probe_rd32",
@@ -325,6 +351,30 @@ core::arch::global_asm!(
     "abanto_x86_probe_rd64_fault:",
     "mov rax, qword ptr [rcx]",
     "abanto_x86_probe_rd64_fixup:",
+    "ret",
+
+    ".global abanto_x86_probe_wr8_fault",
+    ".global abanto_x86_probe_wr8_fixup",
+    ".global abanto_x86_probe_wr8",
+    "abanto_x86_probe_wr8:",
+    "mov eax, edx",
+    "xor edx, edx",
+    "abanto_x86_probe_wr8_fault:",
+    "mov byte ptr [rcx], al",
+    "abanto_x86_probe_wr8_fixup:",
+    "mov eax, edx",
+    "ret",
+
+    ".global abanto_x86_probe_wr16_fault",
+    ".global abanto_x86_probe_wr16_fixup",
+    ".global abanto_x86_probe_wr16",
+    "abanto_x86_probe_wr16:",
+    "mov eax, edx",
+    "xor edx, edx",
+    "abanto_x86_probe_wr16_fault:",
+    "mov word ptr [rcx], ax",
+    "abanto_x86_probe_wr16_fixup:",
+    "mov eax, edx",
     "ret",
 
     ".global abanto_x86_probe_wr32_fault",
@@ -353,16 +403,32 @@ extern "C" {
     fn abanto_x86_isr_ac();
     fn abanto_x86_isr_mc();
     fn abanto_x86_isr_generic();
+    fn abanto_x86_probe_rd8_fault();
+    fn abanto_x86_probe_rd8_fixup();
+    fn abanto_x86_probe_rd16_fault();
+    fn abanto_x86_probe_rd16_fixup();
     fn abanto_x86_probe_rd32_fault();
     fn abanto_x86_probe_rd32_fixup();
     fn abanto_x86_probe_rd64_fault();
     fn abanto_x86_probe_rd64_fixup();
+    fn abanto_x86_probe_wr8_fault();
+    fn abanto_x86_probe_wr8_fixup();
+    fn abanto_x86_probe_wr16_fault();
+    fn abanto_x86_probe_wr16_fixup();
     fn abanto_x86_probe_wr32_fault();
     fn abanto_x86_probe_wr32_fixup();
 }
 
 #[cfg(target_arch = "x86_64")]
 fn register_arch_ex_table() {
+    let _ = register_ex_fixup(
+        abanto_x86_probe_rd8_fault as usize as u64,
+        abanto_x86_probe_rd8_fixup as usize as u64,
+    );
+    let _ = register_ex_fixup(
+        abanto_x86_probe_rd16_fault as usize as u64,
+        abanto_x86_probe_rd16_fixup as usize as u64,
+    );
     let _ = register_ex_fixup(
         abanto_x86_probe_rd32_fault as usize as u64,
         abanto_x86_probe_rd32_fixup as usize as u64,
@@ -372,43 +438,115 @@ fn register_arch_ex_table() {
         abanto_x86_probe_rd64_fixup as usize as u64,
     );
     let _ = register_ex_fixup(
+        abanto_x86_probe_wr8_fault as usize as u64,
+        abanto_x86_probe_wr8_fixup as usize as u64,
+    );
+    let _ = register_ex_fixup(
+        abanto_x86_probe_wr16_fault as usize as u64,
+        abanto_x86_probe_wr16_fixup as usize as u64,
+    );
+    let _ = register_ex_fixup(
         abanto_x86_probe_wr32_fault as usize as u64,
         abanto_x86_probe_wr32_fixup as usize as u64,
     );
 }
 
 #[cfg(target_arch = "x86_64")]
-pub fn install_early_traps() -> bool {
-    register_arch_ex_table();
-    let cs: u16;
-    // SAFETY: Reading active code segment selector is always valid on x86_64.
-    unsafe {
-        core::arch::asm!("mov {:x}, cs", out(reg) cs, options(nomem, nostack, preserves_flags));
-    }
-    // SAFETY: Populating BSP IDT before `lidt`.
-    let idt = unsafe { &mut *IDT64.0.get() };
-    let generic = abanto_x86_isr_generic as usize as u64;
-    let mut i = 0usize;
-    while i < 256 {
-        idt[i].set(generic, cs, 0x8E);
-        i += 1;
-    }
-    idt[0].set(abanto_x86_isr_de as usize as u64, cs, 0x8E);
-    idt[6].set(abanto_x86_isr_ud as usize as u64, cs, 0x8E);
-    idt[8].set(abanto_x86_isr_df as usize as u64, cs, 0x8E);
-    idt[11].set(abanto_x86_isr_np as usize as u64, cs, 0x8E);
-    idt[12].set(abanto_x86_isr_ss as usize as u64, cs, 0x8E);
-    idt[13].set(abanto_x86_isr_gp as usize as u64, cs, 0x8E);
-    idt[14].set(abanto_x86_isr_pf as usize as u64, cs, 0x8E);
-    idt[17].set(abanto_x86_isr_ac as usize as u64, cs, 0x8E);
-    idt[18].set(abanto_x86_isr_mc as usize as u64, cs, 0x8E);
+fn ensure_x86_idt_populated() -> Idtr64 {
+    if !X86_IDT_READY.load(Ordering::Acquire) {
+        let cs: u16;
+        // SAFETY: Reading active code segment selector is always valid on x86_64.
+        unsafe {
+            core::arch::asm!("mov {:x}, cs", out(reg) cs, options(nomem, nostack, preserves_flags));
+        }
+        // SAFETY: Populating BSP IDT prior to `lidt`.
+        let idt = unsafe { &mut *IDT64.0.get() };
+        let generic = abanto_x86_isr_generic as usize as u64;
+        let mut i = 0usize;
+        while i < 256 {
+            idt[i].set(generic, cs, 0x8E);
+            i += 1;
+        }
+        idt[0].set(abanto_x86_isr_de as usize as u64, cs, 0x8E);
+        idt[6].set(abanto_x86_isr_ud as usize as u64, cs, 0x8E);
+        idt[8].set(abanto_x86_isr_df as usize as u64, cs, 0x8E);
+        idt[11].set(abanto_x86_isr_np as usize as u64, cs, 0x8E);
+        idt[12].set(abanto_x86_isr_ss as usize as u64, cs, 0x8E);
+        idt[13].set(abanto_x86_isr_gp as usize as u64, cs, 0x8E);
+        idt[14].set(abanto_x86_isr_pf as usize as u64, cs, 0x8E);
+        idt[17].set(abanto_x86_isr_ac as usize as u64, cs, 0x8E);
+        idt[18].set(abanto_x86_isr_mc as usize as u64, cs, 0x8E);
 
-    let idtr = Idtr64 {
-        limit: (core::mem::size_of::<[IdtEntry64; 256]>() - 1) as u16,
-        base: idt.as_ptr() as u64,
-    };
-    IDTR64_ADDR.store(idtr.base, Ordering::Release);
-    IDTR64_LIMIT.store(idtr.limit as u32, Ordering::Release);
+        let limit = (core::mem::size_of::<[IdtEntry64; 256]>() - 1) as u16;
+        let base = idt.as_ptr() as u64;
+        IDTR64_ADDR.store(base, Ordering::Release);
+        IDTR64_LIMIT.store(limit as u32, Ordering::Release);
+        X86_IDT_READY.store(true, Ordering::Release);
+    }
+    Idtr64 {
+        limit: IDTR64_LIMIT.load(Ordering::Acquire) as u16,
+        base: IDTR64_ADDR.load(Ordering::Acquire),
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn ensure_ex_table_registered() {
+    if !EX_TABLE_READY.swap(true, Ordering::AcqRel) {
+        register_arch_ex_table();
+    }
+}
+
+/// Saves and restores firmware IDT around a single interrupt-masked probe when
+/// global kernel traps have not yet been permanently installed (e.g. pre-EBS).
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn with_guarded_probe<F: FnOnce() -> R, R>(f: F) -> R {
+    ensure_ex_table_registered();
+    if traps_active() {
+        return f();
+    }
+    let idtr = ensure_x86_idt_populated();
+    let mut saved_rflags: u64;
+    let mut saved_idtr = Idtr64 { limit: 0, base: 0 };
+    // SAFETY: Mask interrupts, save UEFI IDTR, swap to our static `IDT64` for the single probe instruction, then restore.
+    unsafe {
+        core::arch::asm!(
+            "pushfq",
+            "pop {}",
+            "cli",
+            out(reg) saved_rflags,
+            options(preserves_flags),
+        );
+        core::arch::asm!(
+            "sidt [{}]",
+            in(reg) &mut saved_idtr,
+            options(nostack, preserves_flags),
+        );
+        core::arch::asm!(
+            "lidt [{}]",
+            in(reg) &idtr,
+            options(readonly, nostack, preserves_flags),
+        );
+    }
+    let res = f();
+    // SAFETY: Restore firmware IDTR and original IF state immediately after probe completes.
+    unsafe {
+        core::arch::asm!(
+            "lidt [{}]",
+            in(reg) &saved_idtr,
+            options(readonly, nostack, preserves_flags),
+        );
+        if (saved_rflags & 0x200) != 0 {
+            core::arch::asm!("sti", options(nomem, nostack, preserves_flags));
+        }
+    }
+    res
+}
+
+#[cfg(target_arch = "x86_64")]
+pub fn install_early_traps() -> bool {
+    ensure_ex_table_registered();
+    let idtr = ensure_x86_idt_populated();
     // SAFETY: `idtr` points to a valid 256-entry static IDT matching the active CS selector.
     unsafe {
         core::arch::asm!("lidt [{}]", in(reg) &idtr, options(readonly, nostack, preserves_flags));
@@ -434,27 +572,84 @@ pub fn load_ap_traps() {
 }
 
 #[cfg(target_arch = "x86_64")]
+#[allow(dead_code)]
+pub fn safe_mmio_read_u8(addr: u64) -> Option<u8> {
+    if addr == 0 {
+        return None;
+    }
+    with_guarded_probe(|| {
+        let val: u32;
+        let faulted: u64;
+        // SAFETY: Probe instruction is registered in `EX_TABLE` to recover cleanly on #GP/#PF.
+        unsafe {
+            core::arch::asm!(
+                "call abanto_x86_probe_rd8",
+                in("rcx") addr,
+                lateout("eax") val,
+                lateout("rdx") faulted,
+                options(nostack),
+            );
+        }
+        if faulted != 0 {
+            None
+        } else {
+            Some(val as u8)
+        }
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(dead_code)]
+pub fn safe_mmio_read_u16(addr: u64) -> Option<u16> {
+    if addr == 0 {
+        return None;
+    }
+    with_guarded_probe(|| {
+        let val: u32;
+        let faulted: u64;
+        // SAFETY: Probe instruction is registered in `EX_TABLE` to recover cleanly on #GP/#PF.
+        unsafe {
+            core::arch::asm!(
+                "call abanto_x86_probe_rd16",
+                in("rcx") addr,
+                lateout("eax") val,
+                lateout("rdx") faulted,
+                options(nostack),
+            );
+        }
+        if faulted != 0 {
+            None
+        } else {
+            Some(val as u16)
+        }
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(dead_code)]
 pub fn safe_mmio_read_u32(addr: u64) -> Option<u32> {
     if addr == 0 {
         return None;
     }
-    let val: u32;
-    let faulted: u64;
-    // SAFETY: Probe instruction is registered in `EX_TABLE` to recover cleanly on #GP/#PF.
-    unsafe {
-        core::arch::asm!(
-            "call abanto_x86_probe_rd32",
-            in("rcx") addr,
-            lateout("eax") val,
-            lateout("rdx") faulted,
-            options(nostack),
-        );
-    }
-    if faulted != 0 {
-        None
-    } else {
-        Some(val)
-    }
+    with_guarded_probe(|| {
+        let val: u32;
+        let faulted: u64;
+        // SAFETY: Probe instruction is registered in `EX_TABLE` to recover cleanly on #GP/#PF.
+        unsafe {
+            core::arch::asm!(
+                "call abanto_x86_probe_rd32",
+                in("rcx") addr,
+                lateout("eax") val,
+                lateout("rdx") faulted,
+                options(nostack),
+            );
+        }
+        if faulted != 0 {
+            None
+        } else {
+            Some(val)
+        }
+    })
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -463,42 +658,91 @@ pub fn safe_mmio_read_u64(addr: u64) -> Option<u64> {
     if addr == 0 {
         return None;
     }
-    let val: u64;
-    let faulted: u64;
-    // SAFETY: Probe instruction is registered in `EX_TABLE` to recover cleanly on #GP/#PF.
-    unsafe {
-        core::arch::asm!(
-            "call abanto_x86_probe_rd64",
-            in("rcx") addr,
-            lateout("rax") val,
-            lateout("rdx") faulted,
-            options(nostack),
-        );
-    }
-    if faulted != 0 {
-        None
-    } else {
-        Some(val)
-    }
+    with_guarded_probe(|| {
+        let val: u64;
+        let faulted: u64;
+        // SAFETY: Probe instruction is registered in `EX_TABLE` to recover cleanly on #GP/#PF.
+        unsafe {
+            core::arch::asm!(
+                "call abanto_x86_probe_rd64",
+                in("rcx") addr,
+                lateout("rax") val,
+                lateout("rdx") faulted,
+                options(nostack),
+            );
+        }
+        if faulted != 0 {
+            None
+        } else {
+            Some(val)
+        }
+    })
 }
 
 #[cfg(target_arch = "x86_64")]
+#[allow(dead_code)]
+pub fn safe_mmio_write_u8(addr: u64, val: u8) -> bool {
+    if addr == 0 {
+        return false;
+    }
+    with_guarded_probe(|| {
+        let faulted: u32;
+        // SAFETY: Probe instruction is registered in `EX_TABLE` to recover cleanly on #GP/#PF.
+        unsafe {
+            core::arch::asm!(
+                "call abanto_x86_probe_wr8",
+                in("rcx") addr,
+                in("edx") val as u32,
+                lateout("eax") faulted,
+                options(nostack),
+            );
+        }
+        faulted == 0
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(dead_code)]
+pub fn safe_mmio_write_u16(addr: u64, val: u16) -> bool {
+    if addr == 0 {
+        return false;
+    }
+    with_guarded_probe(|| {
+        let faulted: u32;
+        // SAFETY: Probe instruction is registered in `EX_TABLE` to recover cleanly on #GP/#PF.
+        unsafe {
+            core::arch::asm!(
+                "call abanto_x86_probe_wr16",
+                in("rcx") addr,
+                in("edx") val as u32,
+                lateout("eax") faulted,
+                options(nostack),
+            );
+        }
+        faulted == 0
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(dead_code)]
 pub fn safe_mmio_write_u32(addr: u64, val: u32) -> bool {
     if addr == 0 {
         return false;
     }
-    let faulted: u32;
-    // SAFETY: Probe instruction is registered in `EX_TABLE` to recover cleanly on #GP/#PF.
-    unsafe {
-        core::arch::asm!(
-            "call abanto_x86_probe_wr32",
-            in("rcx") addr,
-            in("edx") val,
-            lateout("eax") faulted,
-            options(nostack),
-        );
-    }
-    faulted == 0
+    with_guarded_probe(|| {
+        let faulted: u32;
+        // SAFETY: Probe instruction is registered in `EX_TABLE` to recover cleanly on #GP/#PF.
+        unsafe {
+            core::arch::asm!(
+                "call abanto_x86_probe_wr32",
+                in("rcx") addr,
+                in("edx") val,
+                lateout("eax") faulted,
+                options(nostack),
+            );
+        }
+        faulted == 0
+    })
 }
 
 // ============================================================================
@@ -631,6 +875,26 @@ core::arch::global_asm!(
     "ldp x0, x1, [sp], #64",
     "eret",
 
+    ".global abanto_aa64_probe_rd8_fault",
+    ".global abanto_aa64_probe_rd8_fixup",
+    ".global abanto_aa64_probe_rd8",
+    "abanto_aa64_probe_rd8:",
+    "mov x1, #0",
+    "abanto_aa64_probe_rd8_fault:",
+    "ldrb w0, [x0]",
+    "abanto_aa64_probe_rd8_fixup:",
+    "ret",
+
+    ".global abanto_aa64_probe_rd16_fault",
+    ".global abanto_aa64_probe_rd16_fixup",
+    ".global abanto_aa64_probe_rd16",
+    "abanto_aa64_probe_rd16:",
+    "mov x1, #0",
+    "abanto_aa64_probe_rd16_fault:",
+    "ldrh w0, [x0]",
+    "abanto_aa64_probe_rd16_fixup:",
+    "ret",
+
     ".global abanto_aa64_probe_rd32_fault",
     ".global abanto_aa64_probe_rd32_fixup",
     ".global abanto_aa64_probe_rd32",
@@ -651,6 +915,30 @@ core::arch::global_asm!(
     "abanto_aa64_probe_rd64_fixup:",
     "ret",
 
+    ".global abanto_aa64_probe_wr8_fault",
+    ".global abanto_aa64_probe_wr8_fixup",
+    ".global abanto_aa64_probe_wr8",
+    "abanto_aa64_probe_wr8:",
+    "mov w2, w1",
+    "mov x1, #0",
+    "abanto_aa64_probe_wr8_fault:",
+    "strb w2, [x0]",
+    "abanto_aa64_probe_wr8_fixup:",
+    "mov x0, x1",
+    "ret",
+
+    ".global abanto_aa64_probe_wr16_fault",
+    ".global abanto_aa64_probe_wr16_fixup",
+    ".global abanto_aa64_probe_wr16",
+    "abanto_aa64_probe_wr16:",
+    "mov w2, w1",
+    "mov x1, #0",
+    "abanto_aa64_probe_wr16_fault:",
+    "strh w2, [x0]",
+    "abanto_aa64_probe_wr16_fixup:",
+    "mov x0, x1",
+    "ret",
+
     ".global abanto_aa64_probe_wr32_fault",
     ".global abanto_aa64_probe_wr32_fixup",
     ".global abanto_aa64_probe_wr32",
@@ -668,16 +956,32 @@ core::arch::global_asm!(
 extern "C" {
     fn abanto_aa64_vbar_el1();
     fn abanto_aa64_vbar_el2();
+    fn abanto_aa64_probe_rd8_fault();
+    fn abanto_aa64_probe_rd8_fixup();
+    fn abanto_aa64_probe_rd16_fault();
+    fn abanto_aa64_probe_rd16_fixup();
     fn abanto_aa64_probe_rd32_fault();
     fn abanto_aa64_probe_rd32_fixup();
     fn abanto_aa64_probe_rd64_fault();
     fn abanto_aa64_probe_rd64_fixup();
+    fn abanto_aa64_probe_wr8_fault();
+    fn abanto_aa64_probe_wr8_fixup();
+    fn abanto_aa64_probe_wr16_fault();
+    fn abanto_aa64_probe_wr16_fixup();
     fn abanto_aa64_probe_wr32_fault();
     fn abanto_aa64_probe_wr32_fixup();
 }
 
 #[cfg(target_arch = "aarch64")]
-pub fn install_early_traps() -> bool {
+fn register_arch_ex_table() {
+    let _ = register_ex_fixup(
+        abanto_aa64_probe_rd8_fault as usize as u64,
+        abanto_aa64_probe_rd8_fixup as usize as u64,
+    );
+    let _ = register_ex_fixup(
+        abanto_aa64_probe_rd16_fault as usize as u64,
+        abanto_aa64_probe_rd16_fixup as usize as u64,
+    );
     let _ = register_ex_fixup(
         abanto_aa64_probe_rd32_fault as usize as u64,
         abanto_aa64_probe_rd32_fixup as usize as u64,
@@ -687,9 +991,80 @@ pub fn install_early_traps() -> bool {
         abanto_aa64_probe_rd64_fixup as usize as u64,
     );
     let _ = register_ex_fixup(
+        abanto_aa64_probe_wr8_fault as usize as u64,
+        abanto_aa64_probe_wr8_fixup as usize as u64,
+    );
+    let _ = register_ex_fixup(
+        abanto_aa64_probe_wr16_fault as usize as u64,
+        abanto_aa64_probe_wr16_fixup as usize as u64,
+    );
+    let _ = register_ex_fixup(
         abanto_aa64_probe_wr32_fault as usize as u64,
         abanto_aa64_probe_wr32_fixup as usize as u64,
     );
+}
+
+#[cfg(target_arch = "aarch64")]
+fn ensure_ex_table_registered() {
+    if !EX_TABLE_READY.swap(true, Ordering::AcqRel) {
+        register_arch_ex_table();
+    }
+}
+
+/// Saves and restores firmware `VBAR_EL1`/`VBAR_EL2` tightly around a single DAIF-masked probe pre-EBS.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn with_guarded_probe<F: FnOnce() -> R, R>(f: F) -> R {
+    ensure_ex_table_registered();
+    if traps_active() {
+        return f();
+    }
+    let saved_daif: u64;
+    let el_raw: u64;
+    let mut saved_vbar: u64 = 0;
+    // SAFETY: Mask interrupts, save firmware VBAR_ELx, install our vector table for one probe, then restore.
+    unsafe {
+        core::arch::asm!(
+            "mrs {}, daif",
+            "msr daifset, #0xF",
+            "isb",
+            "mrs {}, CurrentEL",
+            out(reg) saved_daif,
+            out(reg) el_raw,
+            options(nomem, nostack),
+        );
+    }
+    let cur_el = (el_raw >> 2) & 0x3;
+    if cur_el == 2 {
+        let ours = abanto_aa64_vbar_el2 as usize as u64;
+        unsafe {
+            core::arch::asm!("mrs {}, vbar_el2", "msr vbar_el2, {}", "isb", out(reg) saved_vbar, in(reg) ours, options(nomem, nostack));
+        }
+    } else if cur_el == 1 {
+        let ours = abanto_aa64_vbar_el1 as usize as u64;
+        unsafe {
+            core::arch::asm!("mrs {}, vbar_el1", "msr vbar_el1, {}", "isb", out(reg) saved_vbar, in(reg) ours, options(nomem, nostack));
+        }
+    }
+    let res = f();
+    if cur_el == 2 {
+        unsafe {
+            core::arch::asm!("msr vbar_el2, {}", "isb", in(reg) saved_vbar, options(nomem, nostack));
+        }
+    } else if cur_el == 1 {
+        unsafe {
+            core::arch::asm!("msr vbar_el1, {}", "isb", in(reg) saved_vbar, options(nomem, nostack));
+        }
+    }
+    unsafe {
+        core::arch::asm!("msr daif, {}", "isb", in(reg) saved_daif, options(nomem, nostack));
+    }
+    res
+}
+
+#[cfg(target_arch = "aarch64")]
+pub fn install_early_traps() -> bool {
+    ensure_ex_table_registered();
     load_ap_traps();
     TRAPS_INSTALLED.store(true, Ordering::Release);
     true
@@ -719,27 +1094,84 @@ pub fn load_ap_traps() {
 }
 
 #[cfg(target_arch = "aarch64")]
+#[allow(dead_code)]
+pub fn safe_mmio_read_u8(addr: u64) -> Option<u8> {
+    if addr == 0 {
+        return None;
+    }
+    with_guarded_probe(|| {
+        let val: u32;
+        let faulted: u64;
+        // SAFETY: Faulting load instruction is registered in `EX_TABLE`.
+        unsafe {
+            core::arch::asm!(
+                "bl abanto_aa64_probe_rd8",
+                in("x0") addr,
+                lateout("w0") val,
+                lateout("x1") faulted,
+                clobber_abi("C"),
+            );
+        }
+        if faulted != 0 {
+            None
+        } else {
+            Some(val as u8)
+        }
+    })
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(dead_code)]
+pub fn safe_mmio_read_u16(addr: u64) -> Option<u16> {
+    if addr == 0 {
+        return None;
+    }
+    with_guarded_probe(|| {
+        let val: u32;
+        let faulted: u64;
+        // SAFETY: Faulting load instruction is registered in `EX_TABLE`.
+        unsafe {
+            core::arch::asm!(
+                "bl abanto_aa64_probe_rd16",
+                in("x0") addr,
+                lateout("w0") val,
+                lateout("x1") faulted,
+                clobber_abi("C"),
+            );
+        }
+        if faulted != 0 {
+            None
+        } else {
+            Some(val as u16)
+        }
+    })
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(dead_code)]
 pub fn safe_mmio_read_u32(addr: u64) -> Option<u32> {
     if addr == 0 {
         return None;
     }
-    let val: u32;
-    let faulted: u64;
-    // SAFETY: Faulting load instruction is registered in `EX_TABLE`.
-    unsafe {
-        core::arch::asm!(
-            "bl abanto_aa64_probe_rd32",
-            in("x0") addr,
-            lateout("w0") val,
-            lateout("x1") faulted,
-            clobber_abi("C"),
-        );
-    }
-    if faulted != 0 {
-        None
-    } else {
-        Some(val)
-    }
+    with_guarded_probe(|| {
+        let val: u32;
+        let faulted: u64;
+        // SAFETY: Faulting load instruction is registered in `EX_TABLE`.
+        unsafe {
+            core::arch::asm!(
+                "bl abanto_aa64_probe_rd32",
+                in("x0") addr,
+                lateout("w0") val,
+                lateout("x1") faulted,
+                clobber_abi("C"),
+            );
+        }
+        if faulted != 0 {
+            None
+        } else {
+            Some(val)
+        }
+    })
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -748,42 +1180,91 @@ pub fn safe_mmio_read_u64(addr: u64) -> Option<u64> {
     if addr == 0 {
         return None;
     }
-    let val: u64;
-    let faulted: u64;
-    // SAFETY: Faulting load instruction is registered in `EX_TABLE`.
-    unsafe {
-        core::arch::asm!(
-            "bl abanto_aa64_probe_rd64",
-            in("x0") addr,
-            lateout("x0") val,
-            lateout("x1") faulted,
-            clobber_abi("C"),
-        );
-    }
-    if faulted != 0 {
-        None
-    } else {
-        Some(val)
-    }
+    with_guarded_probe(|| {
+        let val: u64;
+        let faulted: u64;
+        // SAFETY: Faulting load instruction is registered in `EX_TABLE`.
+        unsafe {
+            core::arch::asm!(
+                "bl abanto_aa64_probe_rd64",
+                in("x0") addr,
+                lateout("x0") val,
+                lateout("x1") faulted,
+                clobber_abi("C"),
+            );
+        }
+        if faulted != 0 {
+            None
+        } else {
+            Some(val)
+        }
+    })
 }
 
 #[cfg(target_arch = "aarch64")]
+#[allow(dead_code)]
+pub fn safe_mmio_write_u8(addr: u64, val: u8) -> bool {
+    if addr == 0 {
+        return false;
+    }
+    with_guarded_probe(|| {
+        let faulted: u64;
+        // SAFETY: Faulting store instruction is registered in `EX_TABLE`.
+        unsafe {
+            core::arch::asm!(
+                "bl abanto_aa64_probe_wr8",
+                in("x0") addr,
+                in("w1") val as u32,
+                lateout("x0") faulted,
+                clobber_abi("C"),
+            );
+        }
+        faulted == 0
+    })
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(dead_code)]
+pub fn safe_mmio_write_u16(addr: u64, val: u16) -> bool {
+    if addr == 0 {
+        return false;
+    }
+    with_guarded_probe(|| {
+        let faulted: u64;
+        // SAFETY: Faulting store instruction is registered in `EX_TABLE`.
+        unsafe {
+            core::arch::asm!(
+                "bl abanto_aa64_probe_wr16",
+                in("x0") addr,
+                in("w1") val as u32,
+                lateout("x0") faulted,
+                clobber_abi("C"),
+            );
+        }
+        faulted == 0
+    })
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(dead_code)]
 pub fn safe_mmio_write_u32(addr: u64, val: u32) -> bool {
     if addr == 0 {
         return false;
     }
-    let faulted: u64;
-    // SAFETY: Faulting store instruction is registered in `EX_TABLE`.
-    unsafe {
-        core::arch::asm!(
-            "bl abanto_aa64_probe_wr32",
-            in("x0") addr,
-            in("w1") val,
-            lateout("x0") faulted,
-            clobber_abi("C"),
-        );
-    }
-    faulted == 0
+    with_guarded_probe(|| {
+        let faulted: u64;
+        // SAFETY: Faulting store instruction is registered in `EX_TABLE`.
+        unsafe {
+            core::arch::asm!(
+                "bl abanto_aa64_probe_wr32",
+                in("x0") addr,
+                in("w1") val,
+                lateout("x0") faulted,
+                clobber_abi("C"),
+            );
+        }
+        faulted == 0
+    })
 }
 
 // ============================================================================
@@ -834,6 +1315,26 @@ core::arch::global_asm!(
     "addi sp, sp, 64",
     "sret",
 
+    ".global abanto_rv64_probe_rd8_fault",
+    ".global abanto_rv64_probe_rd8_fixup",
+    ".global abanto_rv64_probe_rd8",
+    "abanto_rv64_probe_rd8:",
+    "li a1, 0",
+    "abanto_rv64_probe_rd8_fault:",
+    "lbu a0, 0(a0)",
+    "abanto_rv64_probe_rd8_fixup:",
+    "ret",
+
+    ".global abanto_rv64_probe_rd16_fault",
+    ".global abanto_rv64_probe_rd16_fixup",
+    ".global abanto_rv64_probe_rd16",
+    "abanto_rv64_probe_rd16:",
+    "li a1, 0",
+    "abanto_rv64_probe_rd16_fault:",
+    "lhu a0, 0(a0)",
+    "abanto_rv64_probe_rd16_fixup:",
+    "ret",
+
     ".global abanto_rv64_probe_rd32_fault",
     ".global abanto_rv64_probe_rd32_fixup",
     ".global abanto_rv64_probe_rd32",
@@ -854,6 +1355,30 @@ core::arch::global_asm!(
     "abanto_rv64_probe_rd64_fixup:",
     "ret",
 
+    ".global abanto_rv64_probe_wr8_fault",
+    ".global abanto_rv64_probe_wr8_fixup",
+    ".global abanto_rv64_probe_wr8",
+    "abanto_rv64_probe_wr8:",
+    "mv a2, a1",
+    "li a1, 0",
+    "abanto_rv64_probe_wr8_fault:",
+    "sb a2, 0(a0)",
+    "abanto_rv64_probe_wr8_fixup:",
+    "mv a0, a1",
+    "ret",
+
+    ".global abanto_rv64_probe_wr16_fault",
+    ".global abanto_rv64_probe_wr16_fixup",
+    ".global abanto_rv64_probe_wr16",
+    "abanto_rv64_probe_wr16:",
+    "mv a2, a1",
+    "li a1, 0",
+    "abanto_rv64_probe_wr16_fault:",
+    "sh a2, 0(a0)",
+    "abanto_rv64_probe_wr16_fixup:",
+    "mv a0, a1",
+    "ret",
+
     ".global abanto_rv64_probe_wr32_fault",
     ".global abanto_rv64_probe_wr32_fixup",
     ".global abanto_rv64_probe_wr32",
@@ -870,16 +1395,32 @@ core::arch::global_asm!(
 #[cfg(target_arch = "riscv64")]
 extern "C" {
     fn abanto_rv64_stvec();
+    fn abanto_rv64_probe_rd8_fault();
+    fn abanto_rv64_probe_rd8_fixup();
+    fn abanto_rv64_probe_rd16_fault();
+    fn abanto_rv64_probe_rd16_fixup();
     fn abanto_rv64_probe_rd32_fault();
     fn abanto_rv64_probe_rd32_fixup();
     fn abanto_rv64_probe_rd64_fault();
     fn abanto_rv64_probe_rd64_fixup();
+    fn abanto_rv64_probe_wr8_fault();
+    fn abanto_rv64_probe_wr8_fixup();
+    fn abanto_rv64_probe_wr16_fault();
+    fn abanto_rv64_probe_wr16_fixup();
     fn abanto_rv64_probe_wr32_fault();
     fn abanto_rv64_probe_wr32_fixup();
 }
 
 #[cfg(target_arch = "riscv64")]
-pub fn install_early_traps() -> bool {
+fn register_arch_ex_table() {
+    let _ = register_ex_fixup(
+        abanto_rv64_probe_rd8_fault as usize as u64,
+        abanto_rv64_probe_rd8_fixup as usize as u64,
+    );
+    let _ = register_ex_fixup(
+        abanto_rv64_probe_rd16_fault as usize as u64,
+        abanto_rv64_probe_rd16_fixup as usize as u64,
+    );
     let _ = register_ex_fixup(
         abanto_rv64_probe_rd32_fault as usize as u64,
         abanto_rv64_probe_rd32_fixup as usize as u64,
@@ -889,9 +1430,64 @@ pub fn install_early_traps() -> bool {
         abanto_rv64_probe_rd64_fixup as usize as u64,
     );
     let _ = register_ex_fixup(
+        abanto_rv64_probe_wr8_fault as usize as u64,
+        abanto_rv64_probe_wr8_fixup as usize as u64,
+    );
+    let _ = register_ex_fixup(
+        abanto_rv64_probe_wr16_fault as usize as u64,
+        abanto_rv64_probe_wr16_fixup as usize as u64,
+    );
+    let _ = register_ex_fixup(
         abanto_rv64_probe_wr32_fault as usize as u64,
         abanto_rv64_probe_wr32_fixup as usize as u64,
     );
+}
+
+#[cfg(target_arch = "riscv64")]
+fn ensure_ex_table_registered() {
+    if !EX_TABLE_READY.swap(true, Ordering::AcqRel) {
+        register_arch_ex_table();
+    }
+}
+
+/// Saves and restores firmware `stvec` tightly around a single SIE-masked probe pre-EBS.
+#[cfg(target_arch = "riscv64")]
+#[inline]
+fn with_guarded_probe<F: FnOnce() -> R, R>(f: F) -> R {
+    ensure_ex_table_registered();
+    if traps_active() {
+        return f();
+    }
+    let saved_sstatus: u64;
+    let saved_stvec: u64;
+    let ours = (abanto_rv64_stvec as usize as u64) & !3;
+    // SAFETY: Mask SIE, save firmware stvec, swap in direct-mode `abanto_rv64_stvec`, then restore.
+    unsafe {
+        core::arch::asm!(
+            "csrr {ss}, sstatus",
+            "csrci sstatus, 0x2",
+            "csrr {sv}, stvec",
+            "csrw stvec, {nv}",
+            ss = out(reg) saved_sstatus,
+            sv = out(reg) saved_stvec,
+            nv = in(reg) ours,
+            options(nomem, nostack),
+        );
+    }
+    let res = f();
+    // SAFETY: Restore firmware stvec and SIE bit immediately after probe completes.
+    unsafe {
+        core::arch::asm!("csrw stvec, {}", in(reg) saved_stvec, options(nomem, nostack));
+        if (saved_sstatus & 0x2) != 0 {
+            core::arch::asm!("csrsi sstatus, 0x2", options(nomem, nostack));
+        }
+    }
+    res
+}
+
+#[cfg(target_arch = "riscv64")]
+pub fn install_early_traps() -> bool {
+    ensure_ex_table_registered();
     load_ap_traps();
     TRAPS_INSTALLED.store(true, Ordering::Release);
     true
@@ -907,27 +1503,84 @@ pub fn load_ap_traps() {
 }
 
 #[cfg(target_arch = "riscv64")]
+#[allow(dead_code)]
+pub fn safe_mmio_read_u8(addr: u64) -> Option<u8> {
+    if addr == 0 {
+        return None;
+    }
+    with_guarded_probe(|| {
+        let val: u32;
+        let faulted: u64;
+        // SAFETY: Faulting load instruction is registered in `EX_TABLE`.
+        unsafe {
+            core::arch::asm!(
+                "call abanto_rv64_probe_rd8",
+                in("a0") addr,
+                lateout("a0") val,
+                lateout("a1") faulted,
+                clobber_abi("C"),
+            );
+        }
+        if faulted != 0 {
+            None
+        } else {
+            Some(val as u8)
+        }
+    })
+}
+
+#[cfg(target_arch = "riscv64")]
+#[allow(dead_code)]
+pub fn safe_mmio_read_u16(addr: u64) -> Option<u16> {
+    if addr == 0 {
+        return None;
+    }
+    with_guarded_probe(|| {
+        let val: u32;
+        let faulted: u64;
+        // SAFETY: Faulting load instruction is registered in `EX_TABLE`.
+        unsafe {
+            core::arch::asm!(
+                "call abanto_rv64_probe_rd16",
+                in("a0") addr,
+                lateout("a0") val,
+                lateout("a1") faulted,
+                clobber_abi("C"),
+            );
+        }
+        if faulted != 0 {
+            None
+        } else {
+            Some(val as u16)
+        }
+    })
+}
+
+#[cfg(target_arch = "riscv64")]
+#[allow(dead_code)]
 pub fn safe_mmio_read_u32(addr: u64) -> Option<u32> {
     if addr == 0 {
         return None;
     }
-    let val: u32;
-    let faulted: u64;
-    // SAFETY: Faulting load instruction is registered in `EX_TABLE`.
-    unsafe {
-        core::arch::asm!(
-            "call abanto_rv64_probe_rd32",
-            in("a0") addr,
-            lateout("a0") val,
-            lateout("a1") faulted,
-            clobber_abi("C"),
-        );
-    }
-    if faulted != 0 {
-        None
-    } else {
-        Some(val)
-    }
+    with_guarded_probe(|| {
+        let val: u32;
+        let faulted: u64;
+        // SAFETY: Faulting load instruction is registered in `EX_TABLE`.
+        unsafe {
+            core::arch::asm!(
+                "call abanto_rv64_probe_rd32",
+                in("a0") addr,
+                lateout("a0") val,
+                lateout("a1") faulted,
+                clobber_abi("C"),
+            );
+        }
+        if faulted != 0 {
+            None
+        } else {
+            Some(val)
+        }
+    })
 }
 
 #[cfg(target_arch = "riscv64")]
@@ -936,42 +1589,91 @@ pub fn safe_mmio_read_u64(addr: u64) -> Option<u64> {
     if addr == 0 {
         return None;
     }
-    let val: u64;
-    let faulted: u64;
-    // SAFETY: Faulting load instruction is registered in `EX_TABLE`.
-    unsafe {
-        core::arch::asm!(
-            "call abanto_rv64_probe_rd64",
-            in("a0") addr,
-            lateout("a0") val,
-            lateout("a1") faulted,
-            clobber_abi("C"),
-        );
-    }
-    if faulted != 0 {
-        None
-    } else {
-        Some(val)
-    }
+    with_guarded_probe(|| {
+        let val: u64;
+        let faulted: u64;
+        // SAFETY: Faulting load instruction is registered in `EX_TABLE`.
+        unsafe {
+            core::arch::asm!(
+                "call abanto_rv64_probe_rd64",
+                in("a0") addr,
+                lateout("a0") val,
+                lateout("a1") faulted,
+                clobber_abi("C"),
+            );
+        }
+        if faulted != 0 {
+            None
+        } else {
+            Some(val)
+        }
+    })
 }
 
 #[cfg(target_arch = "riscv64")]
+#[allow(dead_code)]
+pub fn safe_mmio_write_u8(addr: u64, val: u8) -> bool {
+    if addr == 0 {
+        return false;
+    }
+    with_guarded_probe(|| {
+        let faulted: u64;
+        // SAFETY: Faulting store instruction is registered in `EX_TABLE`.
+        unsafe {
+            core::arch::asm!(
+                "call abanto_rv64_probe_wr8",
+                in("a0") addr,
+                in("a1") val as u32,
+                lateout("a0") faulted,
+                clobber_abi("C"),
+            );
+        }
+        faulted == 0
+    })
+}
+
+#[cfg(target_arch = "riscv64")]
+#[allow(dead_code)]
+pub fn safe_mmio_write_u16(addr: u64, val: u16) -> bool {
+    if addr == 0 {
+        return false;
+    }
+    with_guarded_probe(|| {
+        let faulted: u64;
+        // SAFETY: Faulting store instruction is registered in `EX_TABLE`.
+        unsafe {
+            core::arch::asm!(
+                "call abanto_rv64_probe_wr16",
+                in("a0") addr,
+                in("a1") val as u32,
+                lateout("a0") faulted,
+                clobber_abi("C"),
+            );
+        }
+        faulted == 0
+    })
+}
+
+#[cfg(target_arch = "riscv64")]
+#[allow(dead_code)]
 pub fn safe_mmio_write_u32(addr: u64, val: u32) -> bool {
     if addr == 0 {
         return false;
     }
-    let faulted: u64;
-    // SAFETY: Faulting store instruction is registered in `EX_TABLE`.
-    unsafe {
-        core::arch::asm!(
-            "call abanto_rv64_probe_wr32",
-            in("a0") addr,
-            in("a1") val,
-            lateout("a0") faulted,
-            clobber_abi("C"),
-        );
-    }
-    faulted == 0
+    with_guarded_probe(|| {
+        let faulted: u64;
+        // SAFETY: Faulting store instruction is registered in `EX_TABLE`.
+        unsafe {
+            core::arch::asm!(
+                "call abanto_rv64_probe_wr32",
+                in("a0") addr,
+                in("a1") val,
+                lateout("a0") faulted,
+                clobber_abi("C"),
+            );
+        }
+        faulted == 0
+    })
 }
 
 // Fallback for any other architecture target.
@@ -986,6 +1688,25 @@ pub fn install_early_traps() -> bool {
 pub fn load_ap_traps() {}
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")))]
+#[allow(dead_code)]
+pub fn safe_mmio_read_u8(addr: u64) -> Option<u8> {
+    if addr == 0 {
+        return None;
+    }
+    Some(unsafe { core::ptr::read_volatile(addr as *const u8) })
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")))]
+#[allow(dead_code)]
+pub fn safe_mmio_read_u16(addr: u64) -> Option<u16> {
+    if addr == 0 {
+        return None;
+    }
+    Some(unsafe { core::ptr::read_volatile(addr as *const u16) })
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")))]
+#[allow(dead_code)]
 pub fn safe_mmio_read_u32(addr: u64) -> Option<u32> {
     if addr == 0 {
         return None;
@@ -1003,10 +1724,58 @@ pub fn safe_mmio_read_u64(addr: u64) -> Option<u64> {
 }
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")))]
+#[allow(dead_code)]
+pub fn safe_mmio_write_u8(addr: u64, val: u8) -> bool {
+    if addr == 0 {
+        return false;
+    }
+    unsafe { core::ptr::write_volatile(addr as *mut u8, val) };
+    true
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")))]
+#[allow(dead_code)]
+pub fn safe_mmio_write_u16(addr: u64, val: u16) -> bool {
+    if addr == 0 {
+        return false;
+    }
+    unsafe { core::ptr::write_volatile(addr as *mut u16, val) };
+    true
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")))]
+#[allow(dead_code)]
 pub fn safe_mmio_write_u32(addr: u64, val: u32) -> bool {
     if addr == 0 {
         return false;
     }
     unsafe { core::ptr::write_volatile(addr as *mut u32, val) };
     true
+}
+
+// ============================================================================
+// Non-faulting Sentinel Probes (returning all-1s on fault via explicit ex_table)
+// ============================================================================
+#[inline]
+#[allow(dead_code)]
+pub fn probe_mmio_u8(addr: u64) -> u8 {
+    safe_mmio_read_u8(addr).unwrap_or(0xFF)
+}
+
+#[inline]
+#[allow(dead_code)]
+pub fn probe_mmio_u16(addr: u64) -> u16 {
+    safe_mmio_read_u16(addr).unwrap_or(0xFFFF)
+}
+
+#[inline]
+#[allow(dead_code)]
+pub fn probe_mmio_u32(addr: u64) -> u32 {
+    safe_mmio_read_u32(addr).unwrap_or(0xFFFF_FFFF)
+}
+
+#[inline]
+#[allow(dead_code)]
+pub fn probe_mmio_u64(addr: u64) -> u64 {
+    safe_mmio_read_u64(addr).unwrap_or(u64::MAX)
 }

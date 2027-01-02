@@ -921,11 +921,11 @@ fn handle_pointer_down(st: &mut CompositorState, px: i32, py: i32) {
             }
             ws += 1;
         }
-        if topbar_layout_rect().contains(px, py) {
+        if sw >= 400 && topbar_layout_rect().contains(px, py) {
             st.wm.toggle_layout_mode(st.personalize.shell);
             return;
         }
-        if topbar_shell_rect().contains(px, py) {
+        if sw >= 480 && topbar_shell_rect().contains(px, py) {
             st.personalize.shell = st.personalize.shell.cycle();
             if st.personalize.shell == ShellParadigm::HyprlandTile {
                 st.wm.layout_mode = LayoutMode::AutoTile;
@@ -934,7 +934,7 @@ fn handle_pointer_down(st: &mut CompositorState, px: i32, py: i32) {
             st.wm.damage.mark_full();
             return;
         }
-        if topbar_palette_rect().contains(px, py) {
+        if sw >= 560 && topbar_palette_rect().contains(px, py) {
             st.wm.palette.open = true;
             st.wm.palette.clear();
             st.wm.damage.mark_full();
@@ -1046,12 +1046,12 @@ fn handle_pointer_down(st: &mut CompositorState, px: i32, py: i32) {
 
     // 3. 3D Overview card selection
     if st.wm.overview_open {
-        let card_w = (sw / 2 - 48).max(160);
-        let card_h = (sh / 2 - 64).max(100);
+        let card_w = (sw / 2 - 24).clamp(120, 480);
+        let card_h = (sh / 2 - 48).clamp(90, 320);
         let mut ws = 0usize;
         while ws < WORKSPACE_COUNT {
-            let cx = if ws % 2 == 0 { 32 } else { sw / 2 + 16 };
-            let cy = if ws < 2 { 52 } else { sh / 2 + 12 };
+            let cx = if ws % 2 == 0 { 16 } else { (sw - card_w - 16).max(sw / 2 + 8) };
+            let cy = if ws < 2 { 44 } else { sh / 2 + 8 };
             if Rect::new(cx, cy, card_w, card_h).contains(px, py) {
                 st.wm.overview_open = false;
                 st.wm.switch_workspace(ws, st.personalize.shell);
@@ -1783,7 +1783,7 @@ fn draw_personalize_window(fb: &FbInfo, win: &Window, st: &mut CompositorState, 
 fn draw_trash_window(fb: &FbInfo, win: &Window, st: &CompositorState, focused: bool) {
     draw_window_chrome(fb, win, st, focused);
     let lx = win.rect.x + 12;
-    let max_w = win.rect.w - 24;
+    let max_w = (win.rect.w - 24).max(60);
     let mut y = win.rect.y + TITLE_H + 8;
 
     let mut lf = LineFmt::new();
@@ -1792,7 +1792,7 @@ fn draw_trash_window(fb: &FbInfo, win: &Window, st: &CompositorState, focused: b
     lf.push_bytes(b" items, ");
     lf.push_u64(st.trash.retention_days as u64);
     lf.push_bytes(b"d retention)");
-    draw_text_fit(fb, lx, y, max_w - 104, lf.as_bytes(), COL_WHITE);
+    draw_text_fit(fb, lx, y, (max_w - 104).max(40), lf.as_bytes(), COL_WHITE);
 
     let empty_btn = Rect::new(win.rect.right() - 104, y, 92, 20);
     fill_rounded_rect_raw(fb, empty_btn, 4, 0xFF7F_1D1D, 240);
@@ -1830,7 +1830,7 @@ fn draw_trash_window(fb: &FbInfo, win: &Window, st: &CompositorState, focused: b
 fn draw_explorer_or_apm_window(fb: &FbInfo, win: &Window, st: &CompositorState, focused: bool) {
     draw_window_chrome(fb, win, st, focused);
     let lx = win.rect.x + 12;
-    let max_w = win.rect.w - 24;
+    let max_w = (win.rect.w - 24).max(60);
     let mut y = win.rect.y + TITLE_H + 8;
 
     if win.kind == WindowKind::Explorer {
@@ -1873,10 +1873,15 @@ fn draw_explorer_or_apm_window(fb: &FbInfo, win: &Window, st: &CompositorState, 
             }
             i += 1;
         }
-        let btn = Rect::new(lx, win.rect.bottom() - 34, 140, 22);
+        let btn = Rect::new(
+            lx,
+            (win.rect.bottom() - 34).max(win.rect.y + TITLE_H + 8),
+            140.min(max_w),
+            22,
+        );
         fill_rounded_rect_raw(fb, btn, 4, 0xFF06_5F46, 240);
         stroke_rect_raw(fb, btn, COL_EMERALD);
-        draw_text_fit(fb, btn.x + 12, btn.y + 7, btn.w - 16, b"SIGNAL AEP8 IPC", COL_WHITE);
+        draw_text_fit(fb, btn.x + 12, btn.y + 7, (btn.w - 16).max(24), b"SIGNAL AEP8 IPC", COL_WHITE);
     }
 }
 
@@ -1887,19 +1892,23 @@ fn draw_explorer_or_apm_window(fb: &FbInfo, win: &Window, st: &CompositorState, 
 fn draw_3d_overview(fb: &FbInfo, st: &CompositorState) {
     let sw = fb.width as i32;
     let sh = fb.height as i32;
-    let card_w = (sw / 2 - 48).max(160);
-    let card_h = (sh / 2 - 64).max(100);
+    let card_w = (sw / 2 - 24).clamp(120, 480);
+    let card_h = (sh / 2 - 48).clamp(90, 320);
     let s_q = q16_sin_deg(st.wm.overview_angle_deg);
     let c_q = q16_cos_deg(st.wm.overview_angle_deg);
     let bob = q16_mul(s_q, 4 * Q16_ONE) >> 16;
     let persp_x = q16_mul(c_q, 3 * Q16_ONE) >> 16;
 
-    draw_text_fit(fb, 32, 34, sw - 64, b"3D WORKSPACE OVERVIEW (Q16.16 SOFTFLOAT PROJECTION - CLICK TO SWITCH)", COL_SKY);
+    draw_text_fit(fb, 16, 32, (sw - 32).max(100), b"3D WORKSPACE OVERVIEW (Q16.16 SOFTFLOAT - CLICK TO SWITCH)", COL_SKY);
 
     let mut ws = 0usize;
     while ws < WORKSPACE_COUNT {
-        let cx = if ws % 2 == 0 { 32 + persp_x } else { sw / 2 + 16 - persp_x };
-        let cy = if ws < 2 { 52 + bob } else { sh / 2 + 12 - bob };
+        let cx = if ws % 2 == 0 {
+            16 + persp_x
+        } else {
+            (sw - card_w - 16).max(sw / 2 + 8) - persp_x
+        };
+        let cy = if ws < 2 { 44 + bob } else { sh / 2 + 8 - bob };
         let active = ws as u8 == st.wm.active_workspace;
         let bdr = if active { COL_SKY } else { st.personalize.theme.window_border_idle };
         emit_gpu(
@@ -2015,40 +2024,56 @@ fn draw_topbar(fb: &FbInfo, st: &CompositorState) {
         ws += 1;
     }
 
-    let lay_r = topbar_layout_rect();
-    fill_rounded_rect_raw(fb, lay_r, 4, if st.wm.layout_mode == LayoutMode::AutoTile { 0xFF06_5F46 } else { 0xFF1E_293B }, 255);
-    draw_text_fit(fb, lay_r.x + 8, lay_r.y + 7, lay_r.w - 10, if st.wm.layout_mode == LayoutMode::AutoTile { b"TILE" } else { b"FLOAT" }, COL_WHITE);
+    if sw >= 400 {
+        let lay_r = topbar_layout_rect();
+        fill_rounded_rect_raw(fb, lay_r, 4, if st.wm.layout_mode == LayoutMode::AutoTile { 0xFF06_5F46 } else { 0xFF1E_293B }, 255);
+        draw_text_fit(fb, lay_r.x + 8, lay_r.y + 7, lay_r.w - 10, if st.wm.layout_mode == LayoutMode::AutoTile { b"TILE" } else { b"FLOAT" }, COL_WHITE);
+    }
 
-    let sh_r = topbar_shell_rect();
-    fill_rounded_rect_raw(fb, sh_r, 4, 0xFF1E_293B, 255);
-    draw_text_fit(fb, sh_r.x + 6, sh_r.y + 7, sh_r.w - 8, st.personalize.shell.name_bytes(), COL_SKY);
+    if sw >= 480 {
+        let sh_r = topbar_shell_rect();
+        fill_rounded_rect_raw(fb, sh_r, 4, 0xFF1E_293B, 255);
+        draw_text_fit(fb, sh_r.x + 6, sh_r.y + 7, sh_r.w - 8, st.personalize.shell.name_bytes(), COL_SKY);
+    }
 
-    let pal_r = topbar_palette_rect();
-    fill_rounded_rect_raw(fb, pal_r, 4, 0xFF1E_293B, 255);
-    draw_text_fit(fb, pal_r.x + 8, pal_r.y + 7, pal_r.w - 10, b"CTRL+K", COL_AMBER);
+    if sw >= 560 {
+        let pal_r = topbar_palette_rect();
+        fill_rounded_rect_raw(fb, pal_r, 4, 0xFF1E_293B, 255);
+        draw_text_fit(fb, pal_r.x + 8, pal_r.y + 7, pal_r.w - 10, b"CTRL+K", COL_AMBER);
+    }
 
     let slp_r = topbar_sleep_rect(sw);
-    fill_rounded_rect_raw(fb, slp_r, 4, 0xFF0F_172A, 255);
-    draw_text_fit(fb, slp_r.x + 7, slp_r.y + 7, slp_r.w - 10, b"SLP", COL_SKY);
+    if !slp_r.is_empty() {
+        fill_rounded_rect_raw(fb, slp_r, 4, 0xFF0F_172A, 255);
+        draw_text_fit(fb, slp_r.x + 7, slp_r.y + 7, slp_r.w - 10, b"SLP", COL_SKY);
+    }
 
     let rst_r = topbar_restart_rect(sw);
-    fill_rounded_rect_raw(fb, rst_r, 4, 0xFF0F_172A, 255);
-    draw_text_fit(fb, rst_r.x + 7, rst_r.y + 7, rst_r.w - 10, b"RST", COL_AMBER);
+    if !rst_r.is_empty() {
+        fill_rounded_rect_raw(fb, rst_r, 4, 0xFF0F_172A, 255);
+        draw_text_fit(fb, rst_r.x + 7, rst_r.y + 7, rst_r.w - 10, b"RST", COL_AMBER);
+    }
 
     let off_r = topbar_poweroff_rect(sw);
-    fill_rounded_rect_raw(fb, off_r, 4, 0xFF7F_1D1D, 255);
-    draw_text_fit(fb, off_r.x + 7, off_r.y + 7, off_r.w - 10, b"OFF", COL_WHITE);
+    if !off_r.is_empty() {
+        fill_rounded_rect_raw(fb, off_r, 4, 0xFF7F_1D1D, 255);
+        draw_text_fit(fb, off_r.x + 7, off_r.y + 7, off_r.w - 10, b"OFF", COL_WHITE);
+    }
 
     let th_r = topbar_theme_rect(sw);
-    fill_rounded_rect_raw(fb, th_r, 4, 0xFF1E_293B, 255);
-    draw_text_fit(fb, th_r.x + 6, th_r.y + 7, th_r.w - 8, st.personalize.theme_id.name_bytes(), COL_EMERALD);
+    if !th_r.is_empty() {
+        fill_rounded_rect_raw(fb, th_r, 4, 0xFF1E_293B, 255);
+        draw_text_fit(fb, th_r.x + 6, th_r.y + 7, th_r.w - 8, st.personalize.theme_id.name_bytes(), COL_EMERALD);
+    }
 
     let tr_r = topbar_trash_rect(sw);
-    fill_rounded_rect_raw(fb, tr_r, 4, 0xFF4C_1D95, 255);
-    let mut lf = LineFmt::new();
-    lf.push_bytes(b"BIN:");
-    lf.push_u64(st.trash.active_count() as u64);
-    draw_text_fit(fb, tr_r.x + 8, tr_r.y + 7, tr_r.w - 10, lf.as_bytes(), COL_WHITE);
+    if !tr_r.is_empty() {
+        fill_rounded_rect_raw(fb, tr_r, 4, 0xFF4C_1D95, 255);
+        let mut lf = LineFmt::new();
+        lf.push_bytes(b"BIN:");
+        lf.push_u64(st.trash.active_count() as u64);
+        draw_text_fit(fb, tr_r.x + 6, tr_r.y + 7, (tr_r.w - 8).max(20), lf.as_bytes(), COL_WHITE);
+    }
 }
 
 fn draw_dock(fb: &FbInfo, st: &CompositorState) {
@@ -2096,10 +2121,12 @@ fn draw_win11_bar(fb: &FbInfo, st: &CompositorState) {
     let mut i = 0usize;
     while i < WIN11_PINNED_COUNT {
         let r = win11_pinned_rect(sw, sh, i);
-        let it = &WIN11_PINNED_ITEMS[i];
-        fill_rounded_rect_raw(fb, r, 4, it.fill, 240);
-        stroke_rect_raw(fb, r, it.accent);
-        draw_text_fit(fb, r.x + 4, r.y + 8, r.w - 6, it.badge, COL_WHITE);
+        if !r.is_empty() {
+            let it = &WIN11_PINNED_ITEMS[i];
+            fill_rounded_rect_raw(fb, r, 4, it.fill, 240);
+            stroke_rect_raw(fb, r, it.accent);
+            draw_text_fit(fb, r.x + 4, r.y + 8, (r.w - 6).max(16), it.badge, COL_WHITE);
+        }
         i += 1;
     }
 
@@ -2253,6 +2280,10 @@ fn draw_breeze_panel(fb: &FbInfo, st: &CompositorState) {
     while ti < task_cnt {
         let task = &st.panel_spec.tasks[ti];
         let tr = breeze_task_rect(sw, sh, ph, ti, task_cnt);
+        if tr.is_empty() {
+            ti += 1;
+            continue;
+        }
         let act = &task.action[..(task.action_len as usize).min(task.action.len())];
         let mut is_open = false;
         let mut is_focused = false;
@@ -2307,9 +2338,11 @@ fn draw_breeze_panel(fb: &FbInfo, st: &CompositorState) {
 
     // 3. Right section: Workspace switcher + Dynamic ABI System Tray + Two-Line Clock
     let ws_r = breeze_ws_rect(sw, sh, ph);
-    fill_rounded_rect_raw(fb, ws_r, 3, st.panel_spec.border, 190);
-    let ws_lbl = [b'W', b'1' + st.wm.active_workspace];
-    draw_centered_text(fb, ws_r, ws_r.y + (ws_r.h - 8) / 2, &ws_lbl, st.panel_spec.accent);
+    if !ws_r.is_empty() {
+        fill_rounded_rect_raw(fb, ws_r, 3, st.panel_spec.border, 190);
+        let ws_lbl = [b'W', b'1' + st.wm.active_workspace];
+        draw_centered_text(fb, ws_r, ws_r.y + (ws_r.h - 8) / 2, &ws_lbl, st.panel_spec.accent);
+    }
 
     let tray_states = [
         st.has_usb_hid != 0,
@@ -2320,15 +2353,17 @@ fn draw_breeze_panel(fb: &FbInfo, st: &CompositorState) {
     let mut tri = 0usize;
     while tri < 4 {
         let tr = breeze_tray_rect(sw, sh, ph, tri);
-        draw_breeze_tray_glyph(
-            fb,
-            tr,
-            tri,
-            tray_states[tri],
-            st.panel_spec.accent,
-            st.panel_spec.fg,
-            st.panel_spec.muted,
-        );
+        if !tr.is_empty() {
+            draw_breeze_tray_glyph(
+                fb,
+                tr,
+                tri,
+                tray_states[tri],
+                st.panel_spec.accent,
+                st.panel_spec.fg,
+                st.panel_spec.muted,
+            );
+        }
         tri += 1;
     }
 

@@ -40,6 +40,15 @@ impl FormFactor {
     }
 
     #[inline]
+    pub const fn from_viewport(screen_w: i32, screen_h: i32) -> Self {
+        if screen_w < 600 || screen_w < screen_h {
+            FormFactor::Mobile
+        } else {
+            Self::from_width(screen_w)
+        }
+    }
+
+    #[inline]
     pub const fn ui_scale(self) -> i32 {
         match self {
             FormFactor::Mobile => 1,
@@ -301,9 +310,9 @@ impl ShellParadigm {
 pub fn dock_container_rect(screen_w: i32, screen_h: i32) -> Rect {
     let slot_step = 50i32;
     let pad = 16i32;
-    let dock_w = ((MAX_DOCK_ITEMS as i32) * slot_step + pad).min((screen_w - 24).max(280));
+    let dock_w = ((MAX_DOCK_ITEMS as i32) * slot_step + pad).min((screen_w - 16).max(200));
     Rect {
-        x: ((screen_w - dock_w) / 2).max(12),
+        x: ((screen_w - dock_w) / 2).max(8),
         y: screen_h - DOCK_H + 4,
         w: dock_w,
         h: DOCK_H - 8,
@@ -313,15 +322,28 @@ pub fn dock_container_rect(screen_w: i32, screen_h: i32) -> Rect {
 #[inline]
 pub fn dock_item_rect(screen_w: i32, screen_h: i32, idx: usize) -> Rect {
     let cont = dock_container_rect(screen_w, screen_h);
-    let inner_w = (cont.w - 16).max(100);
-    let step = (inner_w / (MAX_DOCK_ITEMS as i32)).max(24);
-    let icon_w = (step - 6).clamp(22, 44);
+    let inner_w = (cont.w - 12).max(100);
+    let step = (inner_w / (MAX_DOCK_ITEMS as i32)).max(20);
+    let icon_w = (step - 4).clamp(18, 44);
     let x_pad = (cont.w - step * (MAX_DOCK_ITEMS as i32)) / 2;
     Rect {
         x: cont.x + x_pad + (idx as i32) * step + (step - icon_w) / 2,
         y: cont.y + 6,
         w: icon_w,
         h: 32,
+    }
+}
+
+#[inline]
+const fn topbar_left_end(screen_w: i32) -> i32 {
+    if screen_w >= 560 {
+        422
+    } else if screen_w >= 480 {
+        348
+    } else if screen_w >= 400 {
+        268
+    } else {
+        188
     }
 }
 
@@ -352,27 +374,47 @@ pub fn topbar_palette_rect() -> Rect {
 
 #[inline]
 pub fn topbar_sleep_rect(screen_w: i32) -> Rect {
-    Rect { x: (screen_w - 294).max(422), y: 4, w: 40, h: TOPBAR_H - 8 }
+    let x = screen_w - 206;
+    if x < topbar_left_end(screen_w) {
+        return Rect::ZERO;
+    }
+    Rect { x, y: 4, w: 40, h: TOPBAR_H - 8 }
 }
 
 #[inline]
 pub fn topbar_restart_rect(screen_w: i32) -> Rect {
-    Rect { x: (screen_w - 250).max(466), y: 4, w: 40, h: TOPBAR_H - 8 }
+    let x = screen_w - 162;
+    if x < topbar_left_end(screen_w) {
+        return Rect::ZERO;
+    }
+    Rect { x, y: 4, w: 40, h: TOPBAR_H - 8 }
 }
 
 #[inline]
 pub fn topbar_poweroff_rect(screen_w: i32) -> Rect {
-    Rect { x: (screen_w - 206).max(510), y: 4, w: 40, h: TOPBAR_H - 8 }
+    let x = screen_w - 118;
+    if x < topbar_left_end(screen_w) {
+        return Rect::ZERO;
+    }
+    Rect { x, y: 4, w: 40, h: TOPBAR_H - 8 }
 }
 
 #[inline]
 pub fn topbar_theme_rect(screen_w: i32) -> Rect {
-    Rect { x: (screen_w - 162).max(554), y: 4, w: 72, h: TOPBAR_H - 8 }
+    let x = screen_w - 282;
+    if x < topbar_left_end(screen_w) {
+        return Rect::ZERO;
+    }
+    Rect { x, y: 4, w: 72, h: TOPBAR_H - 8 }
 }
 
 #[inline]
 pub fn topbar_trash_rect(screen_w: i32) -> Rect {
-    Rect { x: (screen_w - 82).max(630), y: 4, w: 72, h: TOPBAR_H - 8 }
+    let x = screen_w - 74;
+    if x < topbar_left_end(screen_w) {
+        return Rect::ZERO;
+    }
+    Rect { x, y: 4, w: 66, h: TOPBAR_H - 8 }
 }
 
 #[inline]
@@ -382,19 +424,27 @@ pub fn win11_taskbar_rect(screen_w: i32, screen_h: i32) -> Rect {
 
 #[inline]
 pub fn win11_pinned_rect(screen_w: i32, screen_h: i32, idx: usize) -> Rect {
-    let total_w = (WIN11_PINNED_COUNT as i32) * 44;
-    let start_x = ((screen_w - total_w) / 2).max(90);
-    Rect { x: start_x + (idx as i32) * 44, y: screen_h - WIN11_TASKBAR_H + 5, w: 40, h: 24 }
+    let ws_base = (screen_w - 108).max(76);
+    let avail = (ws_base - 80).max(0);
+    let max_fit = (avail / 28).min(WIN11_PINNED_COUNT as i32).max(0) as usize;
+    if idx >= max_fit || max_fit == 0 {
+        return Rect::ZERO;
+    }
+    let step = (avail / max_fit as i32).min(44);
+    let icon_w = (step - 4).clamp(20, 40);
+    let total_w = (max_fit as i32) * step;
+    let start_x = 76 + (avail - total_w) / 2;
+    Rect { x: start_x + (idx as i32) * step, y: screen_h - WIN11_TASKBAR_H + 5, w: icon_w, h: 24 }
 }
 
 #[inline]
 pub fn win11_shell_switch_rect(screen_h: i32) -> Rect {
-    Rect { x: 8, y: screen_h - WIN11_TASKBAR_H + 5, w: 72, h: 24 }
+    Rect { x: 8, y: screen_h - WIN11_TASKBAR_H + 5, w: 64, h: 24 }
 }
 
 #[inline]
 pub fn win11_ws_rect(screen_w: i32, screen_h: i32, ws: usize) -> Rect {
-    let base = (screen_w - 120).max(460);
+    let base = (screen_w - 108).max(76);
     Rect { x: base + (ws as i32) * 26, y: screen_h - WIN11_TASKBAR_H + 5, w: 22, h: 24 }
 }
 
@@ -413,43 +463,61 @@ pub fn breeze_launcher_btn_rect(screen_h: i32, panel_h: i32) -> Rect {
 #[inline]
 pub fn breeze_task_rect(screen_w: i32, screen_h: i32, panel_h: i32, idx: usize, count: usize) -> Rect {
     let h = if panel_h > 0 { panel_h } else { BREEZE_PANEL_H };
-    let start_x = 56;
-    let right_reserved = 224;
-    let avail = (screen_w - start_x - right_reserved).max(160);
-    let n = count.max(1) as i32;
-    let step = (avail / n).clamp(64, 118);
-    let w = (step - 4).max(58);
+    let start_x = 54;
+    let clk_x = (screen_w - 76).max(120);
+    let tray_base = clk_x - 98;
+    let ws_x = if tray_base >= 84 { tray_base - 34 } else { clk_x };
+    let right_limit = if ws_x >= 56 { ws_x - 6 } else { clk_x - 4 };
+    let avail = right_limit - start_x;
+    if avail < 40 {
+        return Rect::ZERO;
+    }
+    let max_fit = (avail / 38).clamp(1, count.max(1) as i32) as usize;
+    if idx >= max_fit {
+        return Rect::ZERO;
+    }
+    let step = (avail / max_fit as i32).clamp(36, 118);
+    let w = (step - 4).max(32);
     Rect { x: start_x + (idx as i32) * step, y: screen_h - h + 4, w, h: h - 8 }
 }
 
 #[inline]
 pub fn breeze_ws_rect(screen_w: i32, screen_h: i32, panel_h: i32) -> Rect {
     let h = if panel_h > 0 { panel_h } else { BREEZE_PANEL_H };
-    Rect { x: (screen_w - 216).max(400), y: screen_h - h + 8, w: 30, h: h - 16 }
+    let clk_x = (screen_w - 76).max(120);
+    let tray_base = clk_x - 98;
+    if tray_base < 84 {
+        return Rect::ZERO;
+    }
+    Rect { x: tray_base - 34, y: screen_h - h + 8, w: 30, h: h - 16 }
 }
 
 #[inline]
 pub fn breeze_tray_rect(screen_w: i32, screen_h: i32, panel_h: i32, idx: usize) -> Rect {
     let h = if panel_h > 0 { panel_h } else { BREEZE_PANEL_H };
-    let base = (screen_w - 180).max(436);
+    let clk_x = (screen_w - 76).max(120);
+    let base = clk_x - 98;
+    if base < 84 {
+        return Rect::ZERO;
+    }
     Rect { x: base + (idx as i32) * 24, y: screen_h - h + 8, w: 22, h: h - 16 }
 }
 
 #[inline]
 pub fn breeze_clock_rect(screen_w: i32, screen_h: i32, panel_h: i32) -> Rect {
     let h = if panel_h > 0 { panel_h } else { BREEZE_PANEL_H };
-    Rect { x: (screen_w - 82).max(534), y: screen_h - h + 4, w: 76, h: h - 8 }
+    Rect { x: (screen_w - 76).max(120), y: screen_h - h + 4, w: 72, h: h - 8 }
 }
 
 #[inline]
 pub fn usable_desktop_rect(screen_w: i32, screen_h: i32, paradigm: ShellParadigm) -> Rect {
-    let ff = FormFactor::from_width(screen_w);
+    let ff = FormFactor::from_viewport(screen_w, screen_h);
     let top = if paradigm.has_topbar() { ff.topbar_h() } else { 0 };
     let bot = ff.bottom_bar_h(paradigm);
     Rect {
         x: 0,
         y: top,
         w: screen_w.max(320),
-        h: screen_h.saturating_sub(top + bot).max(200),
+        h: screen_h.saturating_sub(top + bot).max(160),
     }
 }

@@ -15,9 +15,7 @@ use abanto_abi::{
     MAX_UNIVERSAL_DEVICES,
 };
 use core::cell::UnsafeCell;
-use core::ptr::{
-    addr_of, copy_nonoverlapping, read_unaligned, read_volatile, write_bytes, write_volatile,
-};
+use core::ptr::{addr_of, copy_nonoverlapping, read_unaligned, write_bytes};
 use core::sync::atomic::Ordering;
 
 struct ScanCell<T>(UnsafeCell<T>);
@@ -220,16 +218,52 @@ fn classify_compat_slice(compat: &[u8]) -> DeviceClass {
     }
 }
 
+pub fn is_valid_probe_phys_addr(addr: u64, size: u64, handoff: &BootHandoff, allow_ram: bool) -> bool {
+    if addr < 0x1000 || size == 0 {
+        return false;
+    }
+    let Some(end) = addr.checked_add(size) else {
+        return false;
+    };
+    if end > (1u64 << 52) {
+        return false;
+    }
+    let fb = handoff.fb;
+    if fb.phys_addr != 0 && fb.size_bytes != 0 {
+        let fb_end = fb.phys_addr.saturating_add(fb.size_bytes);
+        if addr >= fb.phys_addr && end <= fb_end {
+            return true;
+        }
+    }
+    let cnt = handoff.region_count.min(handoff.regions.len());
+    let mut i = 0usize;
+    while i < cnt {
+        let r = handoff.regions[i];
+        if r.length != 0 {
+            let rend = r.base.saturating_add(r.length);
+            let overlaps = addr < rend && end > r.base;
+            if overlaps {
+                if !allow_ram && r.kind == 1 {
+                    return false;
+                }
+                if allow_ram && r.kind == 2 {
+                    return false;
+                }
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
 #[inline]
 unsafe fn mmio_read_u32(addr: u64) -> u32 {
-    // SAFETY: Caller guarantees identity-mapped readable ECAM/MMIO address.
-    unsafe { read_volatile(addr as *const u32) }
+    crate::trap::probe_mmio_u32(addr)
 }
 
 #[inline]
 unsafe fn mmio_write_u32(addr: u64, val: u32) {
-    // SAFETY: Caller guarantees identity-mapped writable ECAM/MMIO config register.
-    unsafe { write_volatile(addr as *mut u32, val) }
+    let _ = crate::trap::safe_mmio_write_u32(addr, val);
 }
 
 fn register_segment(handoff: &mut BootHandoff, prof: &mut SavedHardwareProfile, seg: PciSegmentDesc) {
@@ -657,11 +691,14 @@ fn parse_madt_subtables(tbl_ptr: *const u8, tlen: usize, hdr_size: usize, prof: 
 }
 
 fn parse_acpi_tables(rsdp_phys: u64, handoff: &mut BootHandoff, prof: &mut SavedHardwareProfile) {
-    if rsdp_phys == 0 {
+    if !is_valid_probe_phys_addr(rsdp_phys, 36, handoff, true) {
+        return;
+    }
+    if crate::trap::safe_mmio_read_u32(rsdp_phys).is_none() {
         return;
     }
     let rsdp_ptr = rsdp_phys as *const u8;
-    // SAFETY: `rsdp_phys` comes directly from UEFI Configuration Table.
+    // SAFETY: `rsdp_phys` validated against boot memory map and trap-probed.
     let v1: RsdpV1 = unsafe { read_unaligned(rsdp_ptr.cast::<RsdpV1>()) };
     if &v1.signature != b"RSD PTR " || !acpi_checksum_ok(rsdp_ptr, 20) {
         return;
@@ -678,14 +715,21 @@ fn parse_acpi_tables(rsdp_phys: u64, handoff: &mut BootHandoff, prof: &mut Saved
     } else {
         (false, v1.rsdt_address as u64)
     };
-    if root_phys == 0 {
+    let hdr_size = core::mem::size_of::<AcpiSdtHeader>();
+    if !is_valid_probe_phys_addr(root_phys, hdr_size as u64, handoff, true) {
+        return;
+    }
+    if crate::trap::safe_mmio_read_u32(root_phys).is_none() {
         return;
     }
 
-    let hdr_size = core::mem::size_of::<AcpiSdtHeader>();
     let root_hdr: AcpiSdtHeader = unsafe { read_unaligned((root_phys as *const u8).cast::<AcpiSdtHeader>()) };
     let root_len = root_hdr.length as usize;
-    if root_len < hdr_size || root_len > 64 * 1024 || !acpi_checksum_ok(root_phys as *const u8, root_len) {
+    if root_len < hdr_size
+        || root_len > 64 * 1024
+        || !is_valid_probe_phys_addr(root_phys, root_len as u64, handoff, true)
+        || !acpi_checksum_ok(root_phys as *const u8, root_len)
+    {
         return;
     }
     record_acpi_table(handoff, root_phys, &root_hdr, true);
@@ -706,15 +750,20 @@ fn parse_acpi_tables(rsdp_phys: u64, handoff: &mut BootHandoff, prof: &mut Saved
         } else {
             unsafe { read_unaligned(ent_addr as *const u32) as u64 }
         };
-        if tbl_phys == 0 {
+        if !is_valid_probe_phys_addr(tbl_phys, hdr_size as u64, handoff, true)
+            || crate::trap::safe_mmio_read_u32(tbl_phys).is_none()
+        {
             i += 1;
             continue;
         }
         let tbl_ptr = tbl_phys as *const u8;
         let th: AcpiSdtHeader = unsafe { read_unaligned(tbl_ptr.cast::<AcpiSdtHeader>()) };
         let tlen = th.length as usize;
-        let csum_ok = tlen >= hdr_size && tlen <= 512 * 1024 && acpi_checksum_ok(tbl_ptr, tlen);
-        if tlen >= hdr_size && tlen <= 512 * 1024 {
+        let valid_tbl = tlen >= hdr_size
+            && tlen <= 512 * 1024
+            && is_valid_probe_phys_addr(tbl_phys, tlen as u64, handoff, true);
+        let csum_ok = valid_tbl && acpi_checksum_ok(tbl_ptr, tlen);
+        if valid_tbl {
             record_acpi_table(handoff, tbl_phys, &th, csum_ok);
         }
         if !csum_ok {
@@ -779,12 +828,17 @@ fn parse_acpi_tables(rsdp_phys: u64, handoff: &mut BootHandoff, prof: &mut Saved
                 0
             };
             let dsdt_phys = if dsdt64 != 0 { dsdt64 } else { dsdt32 };
-            if dsdt_phys != 0 {
+            if is_valid_probe_phys_addr(dsdt_phys, hdr_size as u64, handoff, true)
+                && crate::trap::safe_mmio_read_u32(dsdt_phys).is_some()
+            {
                 let dptr = dsdt_phys as *const u8;
                 let dh: AcpiSdtHeader = unsafe { read_unaligned(dptr.cast::<AcpiSdtHeader>()) };
                 let dlen = dh.length as usize;
-                let d_ok = dlen >= hdr_size && dlen <= 512 * 1024 && acpi_checksum_ok(dptr, dlen);
-                if dlen >= hdr_size && dlen <= 512 * 1024 {
+                let d_valid = dlen >= hdr_size
+                    && dlen <= 512 * 1024
+                    && is_valid_probe_phys_addr(dsdt_phys, dlen as u64, handoff, true);
+                let d_ok = d_valid && acpi_checksum_ok(dptr, dlen);
+                if d_valid {
                     record_acpi_table(handoff, dsdt_phys, &dh, d_ok);
                     if d_ok {
                         scan_aml_for_hid_devices(dptr, dlen, handoff);
@@ -1009,11 +1063,14 @@ fn copy_compatible_list(dst: &mut [u8; 64], raw: &[u8]) -> usize {
 }
 
 fn parse_dtb_full(dtb_phys: u64, handoff: &mut BootHandoff, prof: &mut SavedHardwareProfile) {
-    if dtb_phys == 0 {
+    if !is_valid_probe_phys_addr(dtb_phys, 40, handoff, true) {
+        return;
+    }
+    if crate::trap::safe_mmio_read_u32(dtb_phys).is_none() {
         return;
     }
     let base_ptr = dtb_phys as *const u8;
-    // SAFETY: `dtb_phys` comes from UEFI Configuration Table or firmware handoff.
+    // SAFETY: `dtb_phys` validated against boot memory map and trap-probed.
     let magic = u32::from_be(unsafe { read_unaligned(base_ptr.cast::<u32>()) });
     if magic != FDT_MAGIC {
         return;
@@ -1024,7 +1081,12 @@ fn parse_dtb_full(dtb_phys: u64, handoff: &mut BootHandoff, prof: &mut SavedHard
     let size_strings = u32::from_be(unsafe { read_unaligned(base_ptr.add(32).cast::<u32>()) }) as usize;
     let size_struct = u32::from_be(unsafe { read_unaligned(base_ptr.add(36).cast::<u32>()) }) as usize;
 
-    if totalsize < 40 || totalsize > 4 * 1024 * 1024 || off_struct >= totalsize || off_strings >= totalsize {
+    if totalsize < 40
+        || totalsize > 4 * 1024 * 1024
+        || off_struct >= totalsize
+        || off_strings >= totalsize
+        || !is_valid_probe_phys_addr(dtb_phys, totalsize as u64, handoff, true)
+    {
         return;
     }
     let struct_end = off_struct.saturating_add(size_struct).min(totalsize);
@@ -1693,7 +1755,14 @@ fn scan_pcie_segment(
                 else {
                     return;
                 };
-                // SAFETY: Reading PCIe ECAM configuration register 0 under identity map.
+                if !is_valid_probe_phys_addr(cfg, 4096, handoff, false) {
+                    if func == 0 {
+                        break;
+                    }
+                    func += 1;
+                    continue;
+                }
+                // SAFETY: Reading PCIe ECAM configuration register 0 via fault-guarded probe.
                 let vid_did = unsafe { mmio_read_u32(cfg) };
                 let vendor_id = (vid_did & 0xFFFF) as u16;
                 let device_id = ((vid_did >> 16) & 0xFFFF) as u16;
@@ -2871,13 +2940,12 @@ pub fn populate_live_registry(
 
 /// Emits a zero-hardcoded-address message to dynamically discovered ACPI SPCR / DTB UART.
 pub fn emit_dynamic_serial(addr_space: u8, base: u64, msg: &[u8]) {
-    if addr_space == 0 || base == 0 {
+    if addr_space == 0 || base < 0x1000 && addr_space == 1 || base == 0 {
         return;
     }
     if addr_space == 1 {
         for &b in msg {
-            // SAFETY: `base` discovered dynamically from ACPI SPCR or DTB table.
-            unsafe { write_volatile(base as *mut u8, b) };
+            let _ = crate::trap::safe_mmio_write_u8(base, b);
         }
     } else if addr_space == 2 {
         #[cfg(target_arch = "x86_64")]

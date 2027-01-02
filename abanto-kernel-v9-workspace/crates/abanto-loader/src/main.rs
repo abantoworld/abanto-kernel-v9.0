@@ -732,6 +732,7 @@ static PERIPH_QUARANTINED: [AtomicBool; MAX_PERIPH_CLASSES] = [
     AtomicBool::new(false),
 ];
 static EARLY_GUI_SHOWN: AtomicBool = AtomicBool::new(false);
+static GUI_POST_EARLY_FULL_SYNC: AtomicBool = AtomicBool::new(false);
 
 #[inline]
 fn boot_counter_now() -> u64 {
@@ -2503,9 +2504,11 @@ fn op_init_mmu_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
         let cpu_caps = x86_probe_cpu_caps();
         let _ = x86_install_universal_mmu(ctx, cpu_caps);
         core::arch::asm!("mfence", options(nostack, preserves_flags));
-        diag_bar(*DIAG_FB_BASE.0.get(), *DIAG_FB_STRIDE.0.get(), 1, DIAG_YELLOW);
-        if *MODULES_VALIDATED.0.get() != 0 {
-            diag_bar(*DIAG_FB_BASE.0.get(), *DIAG_FB_STRIDE.0.get(), 2, DIAG_CYAN);
+        if !EARLY_GUI_SHOWN.load(Ordering::Acquire) {
+            diag_bar(*DIAG_FB_BASE.0.get(), *DIAG_FB_STRIDE.0.get(), 1, DIAG_YELLOW);
+            if *MODULES_VALIDATED.0.get() != 0 {
+                diag_bar(*DIAG_FB_BASE.0.get(), *DIAG_FB_STRIDE.0.get(), 2, DIAG_CYAN);
+            }
         }
     }
 
@@ -2529,9 +2532,11 @@ fn op_init_mmu_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
         let _ = aa64_install_universal_mmu(ctx, cur_el);
         core::arch::asm!("dsb ish", "ic iallu", "dsb ish", "isb", options(nostack, preserves_flags));
 
-        diag_bar(*DIAG_FB_BASE.0.get(), *DIAG_FB_STRIDE.0.get(), 1, DIAG_YELLOW);
-        if *MODULES_VALIDATED.0.get() != 0 {
-            diag_bar(*DIAG_FB_BASE.0.get(), *DIAG_FB_STRIDE.0.get(), 2, DIAG_CYAN);
+        if !EARLY_GUI_SHOWN.load(Ordering::Acquire) {
+            diag_bar(*DIAG_FB_BASE.0.get(), *DIAG_FB_STRIDE.0.get(), 1, DIAG_YELLOW);
+            if *MODULES_VALIDATED.0.get() != 0 {
+                diag_bar(*DIAG_FB_BASE.0.get(), *DIAG_FB_STRIDE.0.get(), 2, DIAG_CYAN);
+            }
         }
     }
 
@@ -2547,9 +2552,11 @@ fn op_init_mmu_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
         let _ = rv_install_universal_mmu(ctx, active_satp);
         core::arch::asm!("fence rw, rw", "fence.i", options(nostack, preserves_flags));
 
-        diag_bar(*DIAG_FB_BASE.0.get(), *DIAG_FB_STRIDE.0.get(), 1, DIAG_YELLOW);
-        if *MODULES_VALIDATED.0.get() != 0 {
-            diag_bar(*DIAG_FB_BASE.0.get(), *DIAG_FB_STRIDE.0.get(), 2, DIAG_CYAN);
+        if !EARLY_GUI_SHOWN.load(Ordering::Acquire) {
+            diag_bar(*DIAG_FB_BASE.0.get(), *DIAG_FB_STRIDE.0.get(), 1, DIAG_YELLOW);
+            if *MODULES_VALIDATED.0.get() != 0 {
+                diag_bar(*DIAG_FB_BASE.0.get(), *DIAG_FB_STRIDE.0.get(), 2, DIAG_CYAN);
+            }
         }
     }
 
@@ -2583,14 +2590,16 @@ fn op_init_intc_timer_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
     ctx.steps_executed = ctx.steps_executed.saturating_add(1);
     let fb_base = unsafe { *DIAG_FB_BASE.0.get() }.max(ctx.handoff.fb.phys_addr);
     let fb_stride = unsafe { *DIAG_FB_STRIDE.0.get() }.max(ctx.handoff.fb.stride_pixels);
-    if ctx.gui_frame_seq == 0 {
+    if ctx.gui_frame_seq == 0 && !EARLY_GUI_SHOWN.load(Ordering::Acquire) {
         unsafe { diag_segment(fb_base, fb_stride, 5, 0, 6, DIAG_ORANGE) };
     }
     let intc = ctx.profile.intc_base;
     let tmr = ctx.profile.timer_base;
 
-    // Install early fault-guarded trap vectors before probing INTC/timer MMIO.
-    let _ = trap::install_early_traps();
+    // Install permanent fault-guarded trap vectors only if not already active (e.g. direct tests).
+    if !trap::traps_active() {
+        let _ = trap::install_early_traps();
+    }
 
     match ctx.profile.isa {
         IsaKind::X86_64 => {
@@ -3369,7 +3378,7 @@ fn op_bind_drivers_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
     ctx.steps_executed = ctx.steps_executed.saturating_add(1);
     let fb_base = unsafe { *DIAG_FB_BASE.0.get() }.max(ctx.handoff.fb.phys_addr);
     let fb_stride = unsafe { *DIAG_FB_STRIDE.0.get() }.max(ctx.handoff.fb.stride_pixels);
-    if ctx.gui_frame_seq == 0 {
+    if ctx.gui_frame_seq == 0 && !EARLY_GUI_SHOWN.load(Ordering::Acquire) {
         unsafe { diag_segment(fb_base, fb_stride, 5, 1, 6, DIAG_AMBER) };
     }
     let hybrid_entry = unsafe { (*DRV_HYBRID_INPUT_MOD.0.get()).entry };
@@ -3498,7 +3507,7 @@ fn op_hotplug_daemon_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
     ctx.steps_executed = ctx.steps_executed.saturating_add(1);
     let fb_base = unsafe { *DIAG_FB_BASE.0.get() }.max(ctx.handoff.fb.phys_addr);
     let fb_stride = unsafe { *DIAG_FB_STRIDE.0.get() }.max(ctx.handoff.fb.stride_pixels);
-    if ctx.gui_frame_seq == 0 {
+    if ctx.gui_frame_seq == 0 && !EARLY_GUI_SHOWN.load(Ordering::Acquire) {
         unsafe { diag_segment(fb_base, fb_stride, 5, 2, 6, DIAG_TEAL) };
     }
 
@@ -3650,7 +3659,7 @@ fn op_handoff_os_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
     ctx.steps_executed = ctx.steps_executed.saturating_add(1);
     let fb_base = unsafe { *DIAG_FB_BASE.0.get() }.max(ctx.handoff.fb.phys_addr);
     let fb_stride = unsafe { *DIAG_FB_STRIDE.0.get() }.max(ctx.handoff.fb.stride_pixels);
-    if ctx.gui_frame_seq == 0 {
+    if ctx.gui_frame_seq == 0 && !EARLY_GUI_SHOWN.load(Ordering::Acquire) {
         unsafe { diag_segment(fb_base, fb_stride, 5, 3, 6, DIAG_SKY) };
     }
     if ctx.os_entry_addr != 0 {
@@ -3674,9 +3683,9 @@ fn op_handoff_os_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
         };
         let _ = entry(&mut init_req);
 
-        // Non-blocking AFS24 cold-boot load/persist: skip disk I/O cleanly if storage is
-        // absent or quarantined so an unresponsive controller never blocks boot or GUI rendering.
-        let mut spawn_req = init_req;
+        // Non-blocking AFS24 cold-boot load/persist: if storage is absent or quarantined,
+        // perform an in-memory AFS24 commit (`block_write_addr = 0`) so VFS/generation still come up.
+        let mut spawn_req;
         let storage_live = storage_cap.active != 0
             && !SUBSYS_BLOCK_OPS.load(Ordering::Acquire).is_null()
             && !PERIPH_QUARANTINED[PERIPH_STORAGE].load(Ordering::Acquire);
@@ -3686,14 +3695,18 @@ fn op_handoff_os_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
             load_req.block_write_addr = block_read_bridge as usize as u64;
             load_req._reserved = 1;
             let _ = entry(&mut load_req);
-
-            if !PERIPH_QUARANTINED[PERIPH_STORAGE].load(Ordering::Acquire) {
-                let mut persist_req = init_req;
-                persist_req.op = OsAbiOp::Afs24Persist as u32;
-                let _ = entry(&mut persist_req);
-                spawn_req = persist_req;
-            }
         }
+        let mut persist_req = init_req;
+        persist_req.op = OsAbiOp::Afs24Persist as u32;
+        persist_req.block_write_addr = if storage_live
+            && !PERIPH_QUARANTINED[PERIPH_STORAGE].load(Ordering::Acquire)
+        {
+            block_write_bridge as usize as u64
+        } else {
+            0
+        };
+        let _ = entry(&mut persist_req);
+        spawn_req = persist_req;
 
         spawn_req.op = OsAbiOp::SpawnAep as u32;
         let _ = entry(&mut spawn_req);
@@ -3740,7 +3753,7 @@ extern "C" fn op_handoff_gui(ctx_ptr: *mut SynthRuntimeCtx, _imm: u64) -> i32 {
 fn render_gui_frame(ctx: &mut SynthRuntimeCtx, early_mode: bool) -> i32 {
     let fb_base = unsafe { *DIAG_FB_BASE.0.get() }.max(ctx.handoff.fb.phys_addr);
     let fb_stride = unsafe { *DIAG_FB_STRIDE.0.get() }.max(ctx.handoff.fb.stride_pixels);
-    if !early_mode && ctx.gui_frame_seq == 0 {
+    if !early_mode && ctx.gui_frame_seq == 0 && !EARLY_GUI_SHOWN.load(Ordering::Acquire) {
         unsafe { diag_segment(fb_base, fb_stride, 5, 4, 6, DIAG_VIOLET) };
     }
     if ctx.gui_entry_addr == 0 || ctx.handoff.fb.phys_addr == 0 {
@@ -3825,7 +3838,7 @@ fn render_gui_frame(ctx: &mut SynthRuntimeCtx, early_mode: bool) -> i32 {
 
     unsafe { *LAST_TELEMETRY.0.get() = tel };
 
-    if !early_mode && ctx.gui_frame_seq == 0 && unsafe { *APP_SURFACES_SENT.0.get() } == 0 {
+    if !early_mode && unsafe { *APP_SURFACES_SENT.0.get() } == 0 {
         let term_mod = unsafe { *APP_TERM_MOD.0.get() };
         let ff_mod = unsafe { *APP_FF_MOD.0.get() };
         let fm_mod = unsafe { *APP_FM_MOD.0.get() };
@@ -3868,7 +3881,9 @@ fn render_gui_frame(ctx: &mut SynthRuntimeCtx, early_mode: bool) -> i32 {
         ctx.gui_rc = -11;
         return -11;
     }
-    let effective_seq = if early_mode {
+    let post_early_full_sync =
+        !early_mode && !GUI_POST_EARLY_FULL_SYNC.swap(true, Ordering::AcqRel);
+    let effective_seq = if early_mode || post_early_full_sync {
         0
     } else if EARLY_GUI_SHOWN.load(Ordering::Acquire) {
         ctx.gui_frame_seq.max(1)
@@ -3886,11 +3901,6 @@ fn render_gui_frame(ctx: &mut SynthRuntimeCtx, early_mode: bool) -> i32 {
             },
             telemetry: tel,
         };
-    }
-
-    if effective_seq == 0 {
-        unsafe { diag_bar(fb_base, fb_stride, 3, DIAG_MAGENTA) };
-        unsafe { diag_segment(fb_base, fb_stride, 5, 5, 6, DIAG_WHITE) };
     }
 
     let entry: ModGuiEntryFn = unsafe { core::mem::transmute(ctx.gui_entry_addr) };
@@ -4357,13 +4367,59 @@ core::arch::global_asm!(
     ".text",
 );
 
-/// Non-UEFI Direct DTB Boot Entry compatible with U-Boot, Android Bootloader
-/// (`boot.img`), and OpenSBI. Populates `LiveDeviceRegistry` (`LDR2`), installs
-/// fault-guarded trap vectors, initializes dynamic MMU (`EL2`/`LA57`/`Sv57`),
-/// brings up secondary cores via SMP, and enters the universal kernel loop.
-#[no_mangle]
-pub extern "C" fn abanto_direct_dtb_entry(dtb_phys: usize) -> ! {
-    // 1. Install early fault-guarded trap vectors before touching any hardware register.
+#[repr(u32)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BootProtocol {
+    Uefi = 0,
+    DirectDtb = 1,
+    OpenSbi = 2,
+}
+
+#[derive(Clone, Copy)]
+struct UnifiedBootContext {
+    protocol: BootProtocol,
+    isa: IsaKind,
+    bsp_hart_id: u64,
+    dtb_phys: u64,
+    rsdp_phys: u64,
+    fb: FbInfo,
+    kaslr_active: u8,
+}
+
+static BOOT_PROTOCOL_MODE: AtomicU32 = AtomicU32::new(BootProtocol::Uefi as u32);
+static BSP_HW_CPU_ID: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn detect_bsp_hw_cpu_id() -> u64 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mpidr: u64;
+        // SAFETY: Reading `mpidr_el1` returns hardware affinity ID for BSP.
+        unsafe {
+            core::arch::asm!("mrs {}, mpidr_el1", out(reg) mpidr, options(nomem, nostack, preserves_flags));
+        }
+        mpidr & 0x00FF_00FF_FFFF
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        0
+    }
+}
+
+fn apply_unified_boot_context(uboot: &UnifiedBootContext, handoff: &mut BootHandoff) {
+    BOOT_PROTOCOL_MODE.store(uboot.protocol as u32, Ordering::Release);
+    BSP_HW_CPU_ID.store(uboot.bsp_hart_id, Ordering::Release);
+    handoff.isa = uboot.isa;
+    handoff.dtb_phys = uboot.dtb_phys;
+    handoff.rsdp_phys = uboot.rsdp_phys;
+    handoff.kaslr_active = uboot.kaslr_active;
+    if uboot.fb.phys_addr != 0 && uboot.fb.size_bytes != 0 {
+        handoff.fb = uboot.fb;
+    }
+}
+
+fn abanto_boot_direct_normalized(uboot: UnifiedBootContext) -> ! {
+    // 1. Install permanent fault-guarded trap vectors (no firmware BootServices remain).
     let _ = trap::install_early_traps();
     BOOT_SERVICES_EXITED.store(true, Ordering::Release);
     PANIC_ST.store(null_mut(), Ordering::Release);
@@ -4375,16 +4431,13 @@ pub extern "C" fn abanto_direct_dtb_entry(dtb_phys: usize) -> ! {
     MMU_PT_POOL_BASE.store(pool_ptr as u64, Ordering::Release);
     MMU_PT_POOL_SIZE.store(pool_bytes, Ordering::Release);
 
-    // 3. Populate BootHandoff & SavedHardwareProfile strictly from the passed DTB blob.
-    let (isa, _isa_id) = active_isa();
+    // 3. Populate BootHandoff & SavedHardwareProfile strictly from the normalized boot descriptor.
     let ctx = unsafe { &mut *SYNTH_CTX.0.get() };
     ctx.handoff = BootHandoff::empty();
-    ctx.handoff.isa = isa;
-    ctx.handoff.dtb_phys = dtb_phys as u64;
-    ctx.handoff.kaslr_active = 0;
+    apply_unified_boot_context(&uboot, &mut ctx.handoff);
 
-    scan::init_profile_in_place(&mut ctx.handoff, isa, &mut ctx.profile);
-    if dtb_phys != 0 {
+    scan::init_profile_in_place(&mut ctx.handoff, uboot.isa, &mut ctx.profile);
+    if ctx.handoff.dtb_phys != 0 || ctx.handoff.rsdp_phys != 0 {
         scan::scan_acpi_and_dtb(&mut ctx.handoff, &mut ctx.profile);
         if ctx.handoff.fb.phys_addr != 0 && ctx.profile.fb.phys_addr == 0 {
             ctx.profile.fb = ctx.handoff.fb;
@@ -4392,6 +4445,13 @@ pub extern "C" fn abanto_direct_dtb_entry(dtb_phys: usize) -> ! {
     }
     scan::normalize_and_merge_regions(&mut ctx.handoff);
     let reg_ptr = live_registry_mut_ptr();
+    unsafe {
+        (*reg_ptr).magic = abanto_abi::LIVE_REGISTRY_MAGIC;
+        (*reg_ptr).version = abanto_abi::LIVE_REGISTRY_VERSION;
+        (*reg_ptr).capacity = 1;
+        (*reg_ptr).total_bytes = core::mem::size_of::<LiveDeviceRegistry>() as u32;
+        (*reg_ptr).active_count = 0;
+    }
     scan::populate_live_registry(unsafe { &mut *reg_ptr }, &ctx.handoff, &ctx.profile, 1, 0);
 
     // 4. Bring up dynamic MMU (including EL2, LA57, Sv57), INTC/timer, SMP, and capabilities.
@@ -4403,7 +4463,7 @@ pub extern "C" fn abanto_direct_dtb_entry(dtb_phys: usize) -> ! {
     scan::emit_dynamic_serial(
         ctx.handoff.serial_addr_space,
         ctx.handoff.serial_base,
-        b"[AK v9.0] Direct DTB boot complete; LDR2 sealed & SMP online.\r\n",
+        b"[AK v9.0] Unified direct boot complete; LDR2 sealed & SMP online.\r\n",
     );
 
     // 5. Enter non-blocking universal idle loop.
@@ -4418,6 +4478,36 @@ pub extern "C" fn abanto_direct_dtb_entry(dtb_phys: usize) -> ! {
     }
 }
 
+/// Non-UEFI Direct DTB Boot Entry compatible with U-Boot and Android Bootloader (`boot.img`).
+#[no_mangle]
+pub extern "C" fn abanto_direct_dtb_entry(dtb_phys: usize) -> ! {
+    let (isa, _isa_id) = active_isa();
+    abanto_boot_direct_normalized(UnifiedBootContext {
+        protocol: BootProtocol::DirectDtb,
+        isa,
+        bsp_hart_id: detect_bsp_hw_cpu_id(),
+        dtb_phys: dtb_phys as u64,
+        rsdp_phys: 0,
+        fb: FbInfo::empty(),
+        kaslr_active: 0,
+    })
+}
+
+/// Non-UEFI OpenSBI Boot Entry (`a0 = hart_id`, `a1 = dtb_phys`).
+#[no_mangle]
+pub extern "C" fn abanto_opensbi_entry(hart_id: usize, dtb_phys: usize) -> ! {
+    let (isa, _isa_id) = active_isa();
+    abanto_boot_direct_normalized(UnifiedBootContext {
+        protocol: BootProtocol::OpenSbi,
+        isa,
+        bsp_hart_id: hart_id as u64,
+        dtb_phys: dtb_phys as u64,
+        rsdp_phys: 0,
+        fb: FbInfo::empty(),
+        kaslr_active: 0,
+    })
+}
+
 #[no_mangle]
 pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -> Status {
     if st.is_null() {
@@ -4429,7 +4519,8 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
     }
     PANIC_ST.store(st, Ordering::Release);
     BOOT_SERVICES_EXITED.store(false, Ordering::Release);
-    let _ = trap::install_early_traps();
+    // Keep UEFI firmware IDT/VBAR/stvec intact until ExitBootServices; pre-EBS MMIO probes
+    // save & restore firmware trap vectors tightly per instruction.
     // Capture UEFI RuntimeServices.ResetSystem before ExitBootServices.
     let rt_ptr = unsafe { (*st).runtime_services };
     if !rt_ptr.is_null() {
@@ -4447,8 +4538,15 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
     }
 
     let ctx = unsafe { &mut *SYNTH_CTX.0.get() };
-    ctx.handoff.isa = isa;
-    ctx.handoff.kaslr_active = 1;
+    let mut uboot = UnifiedBootContext {
+        protocol: BootProtocol::Uefi,
+        isa,
+        bsp_hart_id: detect_bsp_hw_cpu_id(),
+        dtb_phys: 0,
+        rsdp_phys: 0,
+        fb: FbInfo::empty(),
+        kaslr_active: 1,
+    };
 
     // 1. Capture GOP framebuffer descriptor.
     let mut gop_ptr: *mut c_void = null_mut();
@@ -4464,7 +4562,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
                 .saturating_mul(info.vertical_resolution as u64)
                 .saturating_mul(4);
             let reported_bytes = unsafe { (*mode).frame_buffer_size as u64 };
-            ctx.handoff.fb = FbInfo {
+            uboot.fb = FbInfo {
                 phys_addr: unsafe { (*mode).frame_buffer_base },
                 size_bytes: reported_bytes.max(min_bytes),
                 width: info.horizontal_resolution,
@@ -4473,9 +4571,9 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
                 pixel_format: pack_gop_pixel_format(info),
             };
             unsafe {
-                *DIAG_FB_BASE.0.get() = ctx.handoff.fb.phys_addr;
-                *DIAG_FB_STRIDE.0.get() = ctx.handoff.fb.stride_pixels;
-                *DIAG_FB_SIZE.0.get() = ctx.handoff.fb.size_bytes;
+                *DIAG_FB_BASE.0.get() = uboot.fb.phys_addr;
+                *DIAG_FB_STRIDE.0.get() = uboot.fb.stride_pixels;
+                *DIAG_FB_SIZE.0.get() = uboot.fb.size_bytes;
             }
         }
     }
@@ -4488,15 +4586,18 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
         while i < tbl_count {
             let ent = unsafe { &*tbl_ptr.add(i) };
             if ent.vendor_guid == ACPI_20_GUID {
-                ctx.handoff.rsdp_phys = ent.vendor_table as u64;
-            } else if ent.vendor_guid == ACPI_10_GUID && ctx.handoff.rsdp_phys == 0 {
-                ctx.handoff.rsdp_phys = ent.vendor_table as u64;
+                uboot.rsdp_phys = ent.vendor_table as u64;
+            } else if ent.vendor_guid == ACPI_10_GUID && uboot.rsdp_phys == 0 {
+                uboot.rsdp_phys = ent.vendor_table as u64;
             } else if ent.vendor_guid == DTB_TABLE_GUID {
-                ctx.handoff.dtb_phys = ent.vendor_table as u64;
+                uboot.dtb_phys = ent.vendor_table as u64;
             }
             i += 1;
         }
     }
+    apply_unified_boot_context(&uboot, &mut ctx.handoff);
+    // Capture initial UEFI memory map so pre-EBS firmware/ECAM scans validate physical addresses.
+    let _ = capture_mmap(bs, &mut ctx.handoff);
 
     // 3. Open boot ESP volume via LoadedImage -> SimpleFileSystem.
     let mut li_ptr: *mut c_void = null_mut();

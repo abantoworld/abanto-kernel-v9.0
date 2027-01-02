@@ -27,31 +27,8 @@ pub mod trash;
 pub mod window;
 pub mod xml_ui;
 
-use abanto_abi::{AbiStatus, GuiAbiHandshake};
+use abanto_abi::{AbiStatus, CapPerm, GuiAbiHandshake};
 use core::panic::PanicInfo;
-
-#[inline(always)]
-fn draw_entry_green_bar(fb: &abanto_abi::FbInfo) {
-    let width = fb.width.min(fb.stride_pixels).min(2048);
-    let max_px = (fb.size_bytes / 4) as usize;
-    let base = fb.phys_addr as *mut u32;
-    let y_start = 24usize; // Row index 6 (4px tall), below loader diagnostic bars
-    let mut dy = 0usize;
-    while dy < 4 {
-        let row_off = (y_start.saturating_add(dy)).saturating_mul(fb.stride_pixels as usize);
-        let mut x = 0u32;
-        while x < width {
-            let idx = row_off.saturating_add(x as usize);
-            if max_px != 0 && idx >= max_px {
-                return;
-            }
-            // SAFETY: Caller verified `CapPerm::FB_PRESENT`, non-null `phys_addr`, and `idx < max_px`.
-            unsafe { core::ptr::write_volatile(base.add(idx), 0x0000_FF00) };
-            x += 1;
-        }
-        dy += 1;
-    }
-}
 
 /// Capability-gated ABI entry point matching `abanto_abi::GuiAbiEntryFn`.
 /// Invoked strictly through the `abanto-abi` boundary with zero direct kernel linkage.
@@ -67,17 +44,15 @@ pub extern "C" fn asutra_gui_abi_entry(handshake: *const GuiAbiHandshake) -> i32
     if abi_rc != AbiStatus::Ok as i32 {
         return abi_rc;
     }
+    if !hs.surface.cap.has_perm(CapPerm::FB_PRESENT) {
+        return AbiStatus::MissingProfileOrCap as i32;
+    }
     if hs.surface.fb.phys_addr == 0
         || hs.surface.fb.width == 0
         || hs.surface.fb.height == 0
         || hs.surface.fb.stride_pixels < hs.surface.fb.width
     {
         return AbiStatus::InvalidRingOrStorage as i32;
-    }
-
-    // Immediate Green (0x0000FF00) checkpoint on initial frame confirming entry into `asutra_gui_abi_entry`.
-    if hs.frame_seq == 0 {
-        draw_entry_green_bar(&hs.surface.fb);
     }
 
     compositor::sync_telemetry(&hs.telemetry);

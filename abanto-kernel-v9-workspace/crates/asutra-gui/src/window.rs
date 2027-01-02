@@ -6,7 +6,7 @@
 //! Zero heap, pure integer & Q16.16 fixed-point math.
 
 use crate::core_util::{find_bytes, Q16_ONE};
-use crate::layout::{usable_desktop_rect, Rect, ShellParadigm, MIN_WIN_H, MIN_WIN_W, TITLE_H, WORKSPACE_COUNT};
+use crate::layout::{usable_desktop_rect, Rect, ShellParadigm, TITLE_H, WORKSPACE_COUNT};
 
 pub const MAX_WINDOWS: usize = 32;
 pub const MAX_GUI_DAMAGE: usize = 32;
@@ -383,13 +383,77 @@ impl WindowManager {
 
         let desk = usable_desktop_rect(self.screen_w, self.screen_h, paradigm);
         let pad = if desk.w >= 900 { 16 } else { 8 };
+        if desk.w < 760 {
+            let win_w = (desk.w - pad * 2).max(200);
+            let stack_h3 = ((desk.h - pad * 4) / 3).max(96);
+            let stack_h2 = ((desk.h - pad * 3) / 2).max(110);
+            self.spawn_window(
+                WindowKind::Telemetry,
+                0,
+                Rect::new(desk.x + pad, desk.y + pad, win_w, stack_h3),
+                b"AK v9.0 Hardware Telemetry",
+                0xFF3D_AEE9,
+                -1,
+            );
+            self.spawn_window(
+                WindowKind::Terminal,
+                0,
+                Rect::new(desk.x + pad, desk.y + pad * 2 + stack_h3, win_w, stack_h3),
+                b"terminal.aep  [Ring-3 Sandbox | PID 5]",
+                0xFF10_B981,
+                1,
+            );
+            self.spawn_window(
+                WindowKind::Firefox,
+                0,
+                Rect::new(desk.x + pad, desk.y + pad * 3 + stack_h3 * 2, win_w, stack_h3),
+                b"firefox.aep  [Ring-3 Sandbox | PID 4]",
+                0xFF3D_AEE9,
+                0,
+            );
+            self.spawn_window(
+                WindowKind::Personalize,
+                1,
+                Rect::new(desk.x + pad, desk.y + pad, win_w, stack_h2),
+                b"ASUTRA XML Personalize & Themes",
+                0xFF14_B8A6,
+                -1,
+            );
+            self.spawn_window(
+                WindowKind::RecycleBin,
+                1,
+                Rect::new(desk.x + pad, desk.y + pad * 2 + stack_h2, win_w, stack_h2),
+                b"Recycle Bin  [abanto://trash | 30d]",
+                0xFFA7_8BFA,
+                -1,
+            );
+            self.spawn_window(
+                WindowKind::Explorer,
+                2,
+                Rect::new(desk.x + pad, desk.y + pad, win_w, stack_h2),
+                b"filemanager.aep  [Ring-3 AFS24 | PID 6]",
+                0xFF3B_82F6,
+                2,
+            );
+            self.spawn_window(
+                WindowKind::ApmCenter,
+                2,
+                Rect::new(desk.x + pad, desk.y + pad * 2 + stack_h2, win_w, stack_h2),
+                b"AEP8 Surface Loader & Sandbox",
+                0xFF10_B981,
+                3,
+            );
+            self.damage.mark_full();
+            return;
+        }
+
         let icon_gutter = if paradigm == ShellParadigm::BreezePlasma { 184 } else { 0 };
-        let avail_w = desk.w.saturating_sub(pad * 3 + icon_gutter);
-        let left_w = (avail_w * 42) / 100;
-        let right_w = avail_w.saturating_sub(left_w);
-        let total_h = desk.h.saturating_sub(pad * 2);
-        let term_h = (total_h * 52) / 100;
-        let ff_h = total_h.saturating_sub(term_h + 10);
+        let avail_w = desk.w.saturating_sub(pad * 3 + icon_gutter).max(400);
+        let left_w = ((avail_w * 42) / 100).max(200);
+        let right_w = avail_w.saturating_sub(left_w).max(200);
+        let total_h = desk.h.saturating_sub(pad * 2).max(220);
+        let term_h = ((total_h * 52) / 100).max(110);
+        let ff_h = total_h.saturating_sub(term_h + 10).max(100);
         let base_x = desk.x + icon_gutter;
 
         // Workspace 0: Telemetry + terminal.aep + firefox.aep (clear of top-left desktop icon grid)
@@ -419,7 +483,8 @@ impl WindowManager {
         );
 
         // Workspace 1: XML Personalize + Recycle Bin (30-day)
-        let half_w = avail_w / 2;
+        let ws_avail_w = desk.w.saturating_sub(pad * 3).max(400);
+        let half_w = ws_avail_w / 2;
         self.spawn_window(
             WindowKind::Personalize,
             1,
@@ -431,7 +496,7 @@ impl WindowManager {
         self.spawn_window(
             WindowKind::RecycleBin,
             1,
-            Rect::new(desk.x + pad * 2 + half_w, desk.y + pad, avail_w - half_w, total_h.min(340)),
+            Rect::new(desk.x + pad * 2 + half_w, desk.y + pad, ws_avail_w - half_w, total_h.min(340)),
             b"Recycle Bin  [abanto://trash | 30d]",
             0xFFA7_8BFA,
             -1,
@@ -449,7 +514,7 @@ impl WindowManager {
         self.spawn_window(
             WindowKind::ApmCenter,
             2,
-            Rect::new(desk.x + pad * 2 + half_w, desk.y + pad, avail_w - half_w, total_h.min(320)),
+            Rect::new(desk.x + pad * 2 + half_w, desk.y + pad, ws_avail_w - half_w, total_h.min(320)),
             b"AEP8 Surface Loader & Sandbox",
             0xFF10_B981,
             3,
@@ -515,7 +580,11 @@ impl WindowManager {
             i += 1;
         }
         let desk = usable_desktop_rect(self.screen_w, self.screen_h, paradigm);
-        let rect = Rect::new(desk.x + 40, desk.y + 32, (desk.w - 80).clamp(MIN_WIN_W, 560), (desk.h - 64).clamp(MIN_WIN_H, 360));
+        let w = (desk.w - 16).clamp(180, 560);
+        let h = (desk.h - 16).clamp(120, 360);
+        let x = desk.x + ((desk.w - w) / 2).max(4);
+        let y = desk.y + ((desk.h - h) / 2).max(4);
+        let rect = Rect::new(x, y, w, h);
         let (title, accent, aep_slot) = match kind {
             WindowKind::Telemetry => (&b"AK v9.0 Hardware Telemetry"[..], 0xFF0E_A5E9, -1),
             WindowKind::Terminal => (&b"terminal.aep  [Ring-3 Sandbox | PID 5]"[..], 0xFF10_B981, 1),
@@ -716,6 +785,27 @@ impl WindowManager {
             self.windows[s].rect = desk.inset(gap);
             self.windows[s].snap = SnapMode::None;
             self.windows[s].maximized = false;
+            self.damage.mark_full();
+            return;
+        }
+        if desk.w < 600 {
+            let full_w = (desk.w - gap * 2).max(160);
+            let rows = count as i32;
+            let row_h = ((desk.h - gap * (rows + 1)) / rows).max(80);
+            let mut row = 0usize;
+            while row < count {
+                let s = slots[row];
+                let ry = desk.y + gap + (row as i32) * (row_h + gap);
+                let rh = if row == count - 1 {
+                    (desk.bottom() - gap - ry).max(80)
+                } else {
+                    row_h
+                };
+                self.windows[s].rect = Rect::new(desk.x + gap, ry, full_w, rh);
+                self.windows[s].snap = SnapMode::None;
+                self.windows[s].maximized = false;
+                row += 1;
+            }
             self.damage.mark_full();
             return;
         }

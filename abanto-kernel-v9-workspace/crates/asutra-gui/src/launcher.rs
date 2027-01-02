@@ -414,8 +414,8 @@ pub fn desktop_icon_rect(spec: &XmlDesktopSpec, screen_h: i32, panel_h: i32, idx
 
 #[inline]
 pub fn launcher_popup_rect(spec: &XmlLauncherSpec, screen_w: i32, screen_h: i32, panel_h: i32) -> Rect {
-    let w = spec.width.min((screen_w - 16).max(360));
-    let h = spec.height.min((screen_h - panel_h - 16).max(260));
+    let w = spec.width.min((screen_w - 12).max(200));
+    let h = spec.height.min((screen_h - panel_h - 16).max(160));
     Rect {
         x: 6,
         y: (screen_h - panel_h - h - 6).max(8),
