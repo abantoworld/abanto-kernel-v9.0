@@ -1252,7 +1252,7 @@ fn parse_dtb_full(dtb_phys: u64, handoff: &mut BootHandoff, prof: &mut SavedHard
                                 width: w,
                                 height: h,
                                 stride_pixels: stride_px,
-                                pixel_format: sc.fb_format,
+                                pixel_format: sc.fb_format as u32,
                             };
                         }
                     }

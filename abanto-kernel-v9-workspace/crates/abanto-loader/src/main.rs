@@ -404,14 +404,12 @@ static STORAGE_CAP: StaticCell<CapabilityToken> = StaticCell(UnsafeCell::new(Cap
 const DIAG_BLUE: u32 = 0x0000_55FF;    // Milestone 1: ExitBootServices returned EFI_SUCCESS
 const DIAG_YELLOW: u32 = 0x00FF_CC00;  // Milestone 2: op_init_mmu loaded CR3 + paging/NXE
 const DIAG_CYAN: u32 = 0x0000_FFFF;    // Milestone 3: AOS9, ADM9, AUI9 relocated & validated
-const DIAG_MAGENTA: u32 = 0x00FF_00FF; // Milestone 4: Right before asutra_gui_abi_entry(&handshake)
 const DIAG_RED: u32 = 0x00FF_0000;     // Error: missing gui_entry, missing FB_PRESENT, or rc < 0
 const DIAG_ORANGE: u32 = 0x00FF_8800;  // Sub-step 0: entering op_init_intc_timer
 const DIAG_AMBER: u32 = 0x00FF_BB00;   // Sub-step 1: entering op_bind_drivers
 const DIAG_TEAL: u32 = 0x0000_CCAA;    // Sub-step 2: entering op_hotplug_daemon
 const DIAG_SKY: u32 = 0x0033_99FF;     // Sub-step 3: entering op_handoff_os
 const DIAG_VIOLET: u32 = 0x0099_33FF;  // Sub-step 4: entering op_handoff_gui
-const DIAG_WHITE: u32 = 0x00FF_FFFF;   // Sub-step 5: immediately before calling asutra_gui_abi_entry
 
 static DIAG_FB_BASE: StaticCell<u64> = StaticCell(UnsafeCell::new(0));
 static DIAG_FB_STRIDE: StaticCell<u32> = StaticCell(UnsafeCell::new(0));
