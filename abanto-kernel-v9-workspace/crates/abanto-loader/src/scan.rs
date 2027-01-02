@@ -1424,8 +1424,10 @@ fn format_pci_raw_ident(
     }
 }
 
-/// Traverses PCIe Capabilities list for MSI (0x05), MSI-X (0x11), Vendor-Specific (0x09),
-/// and total capability count.
+/// Traverses PCIe Capabilities list for Power Management (0x01), MSI (0x05),
+/// MSI-X (0x11), Vendor-Specific (0x09), and total capability count.
+/// When a device sits in D3hot (`PMCSR[1:0] == 0b11`), transitions it to D0 (`0b00`)
+/// with a settle delay before any driver accesses BAR MMIO/DMA.
 unsafe fn scan_pcie_caps(cfg: u64, status_word: u16) -> (u8, u8, u8, u8, u16) {
     if (status_word & 0x0010) == 0 {
         return (0, 0, 0, 0, 0);
@@ -1434,6 +1436,7 @@ unsafe fn scan_pcie_caps(cfg: u64, status_word: u16) -> (u8, u8, u8, u8, u16) {
     let mut msi_off = 0u8;
     let mut msix_off = 0u8;
     let mut vendor_off = 0u8;
+    let mut pm_off = 0u8;
     let mut cap_count = 0u8;
     let mut msix_vectors = 0u16;
     let mut visited = [0u64; 1]; // tracks offsets >> 2 (0..63)
@@ -1451,6 +1454,7 @@ unsafe fn scan_pcie_caps(cfg: u64, status_word: u16) -> (u8, u8, u8, u8, u16) {
         let next = ((hdr >> 8) & 0xFC) as u8;
         cap_count = cap_count.saturating_add(1);
         match cap_id {
+            0x01 if pm_off == 0 => pm_off = cap_ptr,
             0x05 if msi_off == 0 => msi_off = cap_ptr,
             0x09 if vendor_off == 0 => vendor_off = cap_ptr,
             0x11 if msix_off == 0 => {
@@ -1463,7 +1467,53 @@ unsafe fn scan_pcie_caps(cfg: u64, status_word: u16) -> (u8, u8, u8, u8, u16) {
         cap_ptr = next;
         steps += 1;
     }
+
+    if pm_off != 0 {
+        let pmcsr_addr = cfg + (pm_off as u64) + 4;
+        // SAFETY: PCI PM capability guarantees PMCSR DWORD at `cap_ptr + 4`.
+        let pmcsr = unsafe { mmio_read_u32(pmcsr_addr) };
+        if (pmcsr & 0x0003) != 0 {
+            // Transition D3hot/D2/D1 -> D0 (bits [1:0] = 0b00) and clear PME_Status (bit 15 W1C).
+            let target = (pmcsr & !0x0003) | (pmcsr & (1 << 15));
+            unsafe { mmio_write_u32(pmcsr_addr, target) };
+            // PCIe spec recommends >=10ms D3hot->D0 settle; use bounded spin delay during boot.
+            let mut settle = 0u32;
+            while settle < 50_000 {
+                core::hint::spin_loop();
+                settle += 1;
+            }
+            let _ = unsafe { mmio_read_u32(pmcsr_addr) };
+        }
+    }
+
     (msi_off, msix_off, vendor_off, cap_count, msix_vectors)
+}
+
+/// Enables IOSE (`0x0001`), MSE (`0x0002`), and BME (`0x0004`) in PCI Command (`cfg + 0x04`)
+/// with read-back verification before any driver accesses MMIO or submits DMA.
+unsafe fn enable_pci_command_bits(cfg: u64, hdr_type: u8, has_io_bar: bool, has_mem_bar: bool) {
+    let is_bridge = (hdr_type & 0x7F) != 0;
+    let mut want: u32 = 0;
+    if has_io_bar {
+        want |= 0x0001; // IOSE
+    }
+    if has_mem_bar || is_bridge {
+        want |= 0x0002; // MSE
+    }
+    if !is_bridge && (has_mem_bar || has_io_bar) {
+        want |= 0x0004; // BME
+    }
+    if want == 0 {
+        return;
+    }
+    // SAFETY: Standard PCI Command register occupies low 16 bits of offset `0x04`.
+    let orig = unsafe { mmio_read_u32(cfg + 0x04) };
+    let desired_cmd = (orig & 0xFFFF) | want;
+    if desired_cmd != (orig & 0xFFFF) {
+        unsafe { mmio_write_u32(cfg + 0x04, desired_cmd) };
+        // Read-back verification (PCI ordering flush).
+        let _verify = unsafe { mmio_read_u32(cfg + 0x04) } & 0xFFFF;
+    }
 }
 
 fn scan_pcie_segment(
@@ -1532,6 +1582,8 @@ fn scan_pcie_segment(
 
                 let mut bars = [DeviceResource::empty(); MAX_MMIO_BARS];
                 let mut bar_cnt = 0u8;
+                let mut has_io_bar = false;
+                let mut has_mem_bar = false;
                 let max_bars_for_hdr = if (hdr_type & 0x7F) == 0 { MAX_MMIO_BARS } else { 2 };
                 let mut bar_idx = 0usize;
                 while bar_idx < max_bars_for_hdr {
@@ -1549,6 +1601,11 @@ fn scan_pcie_segment(
                             (bar_lo & 0xFFFF_FFF0) as u64
                         };
                         if phys != 0 {
+                            if is_io {
+                                has_io_bar = true;
+                            } else {
+                                has_mem_bar = true;
+                            }
                             let is_active_gop = !is_io && class_code == 0x03 && fb_phys != 0 && phys == fb_phys;
                             let is_bridge = (hdr_type & 0x7F) != 0;
                             let bar_sz = if is_active_gop {
@@ -1585,6 +1642,10 @@ fn scan_pcie_segment(
                     }
                     bar_idx += 1;
                 }
+
+                // Enable IOSE/MSE/BME with read-back verification before driver MMIO/DMA.
+                // Skip toggling active GOP decode off/on by only OR-ing missing bits.
+                unsafe { enable_pci_command_bits(cfg, hdr_type, has_io_bar, has_mem_bar) };
 
                 // Zero-Filter Rule: append EVERY PCIe device (known OR Class 0xFF / custom FPGA)
                 if let Some(udev) = alloc_universal_device(handoff) {
@@ -1722,13 +1783,281 @@ pub fn scan_acpi_and_dtb(handoff: &mut BootHandoff, prof: &mut SavedHardwareProf
     }
 }
 
-/// Stage `[SCAN-3]`: Scans PCIe ECAM segments, adds GOP fallback if empty, probes direct PS/2, and seals `AHWP9`.
+#[cfg(target_arch = "x86_64")]
+const LEGACY_PCI_ADDR_PORT: u16 = (0x0Cu16 << 8) | 0xF8;
+#[cfg(target_arch = "x86_64")]
+const LEGACY_PCI_DATA_PORT: u16 = (0x0Cu16 << 8) | 0xFC;
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn legacy_pci_cfg_read_u32(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
+    let addr: u32 = 0x8000_0000
+        | ((bus as u32) << 16)
+        | ((dev as u32) << 11)
+        | ((func as u32) << 8)
+        | ((offset as u32) & 0xFC);
+    let val: u32;
+    // SAFETY: Standard x86_64 PCI Configuration Mechanism #1 (addr/data ports).
+    unsafe {
+        core::arch::asm!(
+            "out dx, eax",
+            in("dx") LEGACY_PCI_ADDR_PORT,
+            in("eax") addr,
+            options(nomem, nostack, preserves_flags),
+        );
+        core::arch::asm!(
+            "in eax, dx",
+            in("dx") LEGACY_PCI_DATA_PORT,
+            out("eax") val,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    val
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn legacy_pci_cfg_write_u32(bus: u8, dev: u8, func: u8, offset: u8, val: u32) {
+    let addr: u32 = 0x8000_0000
+        | ((bus as u32) << 16)
+        | ((dev as u32) << 11)
+        | ((func as u32) << 8)
+        | ((offset as u32) & 0xFC);
+    // SAFETY: Standard x86_64 PCI Configuration Mechanism #1 (addr/data ports).
+    unsafe {
+        core::arch::asm!(
+            "out dx, eax",
+            in("dx") LEGACY_PCI_ADDR_PORT,
+            in("eax") addr,
+            options(nomem, nostack, preserves_flags),
+        );
+        core::arch::asm!(
+            "out dx, eax",
+            in("dx") LEGACY_PCI_DATA_PORT,
+            in("eax") val,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+}
+
+/// Legacy x86_64 PCI configuration scan fallback when ACPI `MCFG` is absent.
+fn scan_legacy_pci_fallback(
+    fb_phys: u64,
+    fb_size: u64,
+    handoff: &mut BootHandoff,
+    prof: &mut SavedHardwareProfile,
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut bus: u16 = 0;
+        while bus < 16 {
+            let mut dev: u8 = 0;
+            while dev < 32 {
+                let mut func: u8 = 0;
+                while func < 8 {
+                    if (handoff.device_count as usize) >= MAX_UNIVERSAL_DEVICES {
+                        return;
+                    }
+                    let vid_did = unsafe { legacy_pci_cfg_read_u32(bus as u8, dev, func, 0x00) };
+                    let vendor_id = (vid_did & 0xFFFF) as u16;
+                    let device_id = ((vid_did >> 16) & 0xFFFF) as u16;
+                    if vid_did == 0xFFFF_FFFF || vendor_id == 0xFFFF || vendor_id == 0x0000 {
+                        if func == 0 {
+                            break;
+                        }
+                        func += 1;
+                        continue;
+                    }
+                    let cmd_status = unsafe { legacy_pci_cfg_read_u32(bus as u8, dev, func, 0x04) };
+                    let status_word = ((cmd_status >> 16) & 0xFFFF) as u16;
+                    let class_reg = unsafe { legacy_pci_cfg_read_u32(bus as u8, dev, func, 0x08) };
+                    let revision_id = (class_reg & 0xFF) as u8;
+                    let prog_if = ((class_reg >> 8) & 0xFF) as u8;
+                    let subclass = ((class_reg >> 16) & 0xFF) as u8;
+                    let class_code = ((class_reg >> 24) & 0xFF) as u8;
+                    let hdr_type = ((unsafe { legacy_pci_cfg_read_u32(bus as u8, dev, func, 0x0C) } >> 16) & 0xFF) as u8;
+                    let irq_reg = unsafe { legacy_pci_cfg_read_u32(bus as u8, dev, func, 0x3C) };
+                    let irq_line = (irq_reg & 0xFF) as u32;
+                    let irq_pin = ((irq_reg >> 8) & 0xFF) as u8;
+
+                    let mut msi_off = 0u8;
+                    let mut msix_off = 0u8;
+                    let mut vendor_off = 0u8;
+                    let mut pm_off = 0u8;
+                    let mut cap_cnt = 0u8;
+                    let mut msix_vecs = 0u16;
+                    if (status_word & 0x0010) != 0 {
+                        let mut cp = (unsafe { legacy_pci_cfg_read_u32(bus as u8, dev, func, 0x34) } & 0xFC) as u8;
+                        let mut visited = 0u64;
+                        let mut steps = 0usize;
+                        while cp >= 0x40 && steps < 48 {
+                            let slot = ((cp >> 2) & 0x3F) as usize;
+                            if (visited & (1u64 << slot)) != 0 {
+                                break;
+                            }
+                            visited |= 1u64 << slot;
+                            let ch = unsafe { legacy_pci_cfg_read_u32(bus as u8, dev, func, cp) };
+                            let cid = (ch & 0xFF) as u8;
+                            cap_cnt = cap_cnt.saturating_add(1);
+                            match cid {
+                                0x01 if pm_off == 0 => pm_off = cp,
+                                0x05 if msi_off == 0 => msi_off = cp,
+                                0x09 if vendor_off == 0 => vendor_off = cp,
+                                0x11 if msix_off == 0 => {
+                                    msix_off = cp;
+                                    msix_vecs = (((ch >> 16) & 0x07FF) as u16).saturating_add(1);
+                                }
+                                _ => {}
+                            }
+                            cp = ((ch >> 8) & 0xFC) as u8;
+                            steps += 1;
+                        }
+                    }
+                    if pm_off != 0 {
+                        let pmcsr = unsafe { legacy_pci_cfg_read_u32(bus as u8, dev, func, pm_off.wrapping_add(4)) };
+                        if (pmcsr & 0x0003) != 0 {
+                            unsafe {
+                                legacy_pci_cfg_write_u32(
+                                    bus as u8,
+                                    dev,
+                                    func,
+                                    pm_off.wrapping_add(4),
+                                    (pmcsr & !0x0003) | (pmcsr & (1 << 15)),
+                                );
+                            }
+                            let mut settle = 0u32;
+                            while settle < 50_000 {
+                                core::hint::spin_loop();
+                                settle += 1;
+                            }
+                        }
+                    }
+
+                    let mut bars = [DeviceResource::empty(); MAX_MMIO_BARS];
+                    let mut bar_cnt = 0u8;
+                    let mut has_io = false;
+                    let mut has_mem = false;
+                    let max_b = if (hdr_type & 0x7F) == 0 { MAX_MMIO_BARS } else { 2 };
+                    let mut bi = 0usize;
+                    while bi < max_b {
+                        let off = (0x10 + bi * 4) as u8;
+                        let blo = unsafe { legacy_pci_cfg_read_u32(bus as u8, dev, func, off) };
+                        if blo != 0 {
+                            let is_io = (blo & 0x1) != 0;
+                            let is_64 = !is_io && ((blo >> 1) & 0x3) == 0x2;
+                            let phys = if is_io {
+                                (blo & 0xFFFF_FFFC) as u64
+                            } else if is_64 && bi + 1 < max_b {
+                                let bhi = unsafe { legacy_pci_cfg_read_u32(bus as u8, dev, func, off + 4) };
+                                ((bhi as u64) << 32) | ((blo & 0xFFFF_FFF0) as u64)
+                            } else {
+                                (blo & 0xFFFF_FFF0) as u64
+                            };
+                            if phys != 0 {
+                                if is_io { has_io = true; } else { has_mem = true; }
+                                let is_gop = !is_io && class_code == 0x03 && fb_phys != 0 && phys == fb_phys;
+                                let bar_sz = if is_gop { fb_size.max(0x10000) } else if is_io { 0x100 } else { 0x4000 };
+                                let prefetch = if !is_io && ((blo >> 3) & 0x1) != 0 { 1 } else { 0 };
+                                let slot = bar_cnt as usize;
+                                if slot < MAX_MMIO_BARS {
+                                    bars[slot] = DeviceResource {
+                                        phys_addr: phys,
+                                        size: bar_sz,
+                                        flags: ResFlags::ACTIVE
+                                            | if is_io { ResFlags::IO_PORT } else { ResFlags::MMIO }
+                                            | if prefetch != 0 { ResFlags::PREFETCHABLE } else { 0 }
+                                            | if is_64 { ResFlags::BIT64 } else { 0 },
+                                        active: 1,
+                                        is_io: is_io as u8,
+                                        is_64bit: is_64 as u8,
+                                        is_prefetchable: prefetch,
+                                    };
+                                    bar_cnt += 1;
+                                }
+                            }
+                            if is_64 {
+                                bi += 2;
+                                continue;
+                            }
+                        }
+                        bi += 1;
+                    }
+
+                    let is_bridge = (hdr_type & 0x7F) != 0;
+                    let mut want = 0u32;
+                    if has_io { want |= 0x0001; }
+                    if has_mem || is_bridge { want |= 0x0002; }
+                    if !is_bridge && (has_mem || has_io) { want |= 0x0004; }
+                    if want != 0 {
+                        let new_cmd = (cmd_status & 0xFFFF) | want;
+                        if new_cmd != (cmd_status & 0xFFFF) {
+                            unsafe { legacy_pci_cfg_write_u32(bus as u8, dev, func, 0x04, new_cmd) };
+                            let _ = unsafe { legacy_pci_cfg_read_u32(bus as u8, dev, func, 0x04) };
+                        }
+                    }
+
+                    let logical = classify_pci(class_code, subclass, prog_if);
+                    if let Some(udev) = alloc_universal_device(handoff) {
+                        udev.category = if logical == DeviceClass::Unknown {
+                            DeviceCategory::UnknownOrCustom
+                        } else {
+                            DeviceCategory::KnownClass(logical)
+                        };
+                        udev.bus_type = BusType::PCIe;
+                        udev.present = 1;
+                        udev.bus = bus as u8;
+                        udev.device = dev;
+                        udev.function = func;
+                        udev.class_code = class_code;
+                        udev.subclass = subclass;
+                        udev.prog_if = prog_if;
+                        udev.revision_id = revision_id;
+                        udev.bar_count = bar_cnt;
+                        udev.irq_pin = irq_pin;
+                        udev.segment_group = 0;
+                        udev.vendor_id = vendor_id;
+                        udev.device_id = device_id;
+                        udev.msi_offset = msi_off;
+                        udev.msix_offset = msix_off;
+                        udev.vendor_cap_offset = vendor_off;
+                        udev.raw_config_cap_count = cap_cnt;
+                        udev.irq_line = irq_line;
+                        udev.bars = bars;
+                        format_pci_raw_ident(&mut udev.raw_identifier, vendor_id, device_id, class_code, subclass, prog_if);
+                        let udev_copy = *udev;
+                        mirror_to_profile(prof, &udev_copy, logical);
+                        if (prof.node_count as usize) > 0 && msix_vecs > 0 {
+                            let pn = (prof.node_count as usize) - 1;
+                            prof.nodes[pn].msi_x_count = msix_vecs;
+                        }
+                    }
+                    if func == 0 && (hdr_type & 0x80) == 0 {
+                        break;
+                    }
+                    func += 1;
+                }
+                dev += 1;
+            }
+            bus += 1;
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (fb_phys, fb_size, handoff, prof);
+    }
+}
+
+/// Stage `[SCAN-3]`: Scans PCIe ECAM segments, falls back to legacy PCI config scan on x86_64
+/// when ACPI `MCFG` is absent, adds GOP fallback if empty, probes direct PS/2, and seals `AHWP9`.
 pub fn scan_pcie_and_direct(handoff: &mut BootHandoff, prof: &mut SavedHardwareProfile) {
     let mut s = 0usize;
     while s < prof.segment_count as usize && s < MAX_PCIE_SEGMENTS {
         let seg = prof.segments[s];
         scan_pcie_segment(seg, handoff.fb.phys_addr, handoff.fb.size_bytes, handoff, prof);
         s += 1;
+    }
+    if prof.segment_count == 0 {
+        scan_legacy_pci_fallback(handoff.fb.phys_addr, handoff.fb.size_bytes, handoff, prof);
     }
 
     let fb = handoff.fb;

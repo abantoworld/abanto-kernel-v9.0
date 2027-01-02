@@ -100,6 +100,18 @@ pub extern "C" fn abanto_os_abi_entry(req_ptr: *mut OsAbiRequest) -> i32 {
         return 0;
     }
     if req.op == OsAbiOp::Afs24Persist as u32 {
+        if req._reserved == 1 {
+            let br: Option<afs24::BlockReadFn> = if req.block_write_addr != 0 {
+                // SAFETY: Caller passes the verified OS->Driver block read trampoline.
+                Some(unsafe { core::mem::transmute::<usize, afs24::BlockReadFn>(req.block_write_addr as usize) })
+            } else {
+                None
+            };
+            let ok = afs24::cold_boot_load_system_files(&req.storage_cap, br);
+            req.afs24_generation = afs24::current_generation();
+            req.result = if ok { 0 } else { -6 };
+            return req.result;
+        }
         if req.profile_ptr.is_null() {
             req.result = -3;
             return -3;

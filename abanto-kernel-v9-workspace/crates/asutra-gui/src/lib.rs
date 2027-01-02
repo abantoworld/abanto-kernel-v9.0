@@ -75,8 +75,10 @@ pub extern "C" fn asutra_gui_abi_entry(handshake: *const GuiAbiHandshake) -> i32
         return AbiStatus::InvalidRingOrStorage as i32;
     }
 
-    // Immediate Green (0x0000FF00) checkpoint confirming execution entered `asutra_gui_abi_entry`.
-    draw_entry_green_bar(&hs.surface.fb);
+    // Immediate Green (0x0000FF00) checkpoint on initial frame confirming entry into `asutra_gui_abi_entry`.
+    if hs.frame_seq == 0 {
+        draw_entry_green_bar(&hs.surface.fb);
+    }
 
     compositor::sync_telemetry(&hs.telemetry);
     if !compositor::is_initialized() || hs.frame_seq == 0 {

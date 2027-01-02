@@ -36,6 +36,61 @@ pub static ADM8_NET_HEADER: Adm8Header = Adm8Header {
     name: *b"net_eth_wifi.adm\0\0\0\0",
 };
 
+const NET_DESC_COUNT: usize = 8;
+const NET_BUF_SIZE: usize = 2048;
+// Total DMA pool: 8*16B TX desc + 8*16B RX desc + 8*2048B TX bufs + 8*2048B RX bufs = ~33KB -> 36KB
+const NET_DMA_SIZE: usize = 36864;
+const OFF_TX_DESC: usize = 0x0000;
+const OFF_RX_DESC: usize = 0x0100;
+const OFF_TX_BUFS: usize = 0x0400;
+const OFF_RX_BUFS: usize = 0x4400;
+
+// Intel e1000/e1000e register offsets
+const E1000_CTRL: u64 = 0x0000;
+const E1000_STATUS: u64 = 0x0008;
+const E1000_ICR: u64 = 0x00C0;
+const E1000_RCTL: u64 = 0x0100;
+const E1000_TCTL: u64 = 0x0400;
+const E1000_RDBAL: u64 = 0x2800;
+const E1000_RDBAH: u64 = 0x2804;
+const E1000_RDLEN: u64 = 0x2808;
+const E1000_RDH: u64 = 0x2810;
+const E1000_RDT: u64 = 0x2818;
+const E1000_TDBAL: u64 = 0x3800;
+const E1000_TDBAH: u64 = 0x3804;
+const E1000_TDLEN: u64 = 0x3808;
+const E1000_TDH: u64 = 0x3810;
+const E1000_TDT: u64 = 0x3818;
+const E1000_RAL0: u64 = 0x5400;
+const E1000_RAH0: u64 = 0x5404;
+
+// VirtIO-Net MMIO/PCI modern register offsets (best-effort fallback detection)
+const VIRTIO_NET_STATUS: u64 = 0x70;
+const VIRTIO_NET_QUEUE_NOTIFY: u64 = 0x50;
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct E1000TxDesc {
+    addr: u64,
+    length: u16,
+    cso: u8,
+    cmd: u8,
+    status: u8,
+    css: u8,
+    special: u16,
+}
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct E1000RxDesc {
+    addr: u64,
+    length: u16,
+    checksum: u16,
+    status: u8,
+    errors: u8,
+    special: u16,
+}
+
 #[derive(Clone, Copy)]
 struct NetCtrlState {
     token: CapabilityToken,
@@ -46,6 +101,10 @@ struct NetCtrlState {
     rx_packets: u64,
     mac_addr: [u8; 6],
     is_wireless: u8,
+    is_e1000: u8,
+    is_virtio: u8,
+    tx_tail: usize,
+    rx_head: usize,
 }
 
 impl NetCtrlState {
@@ -59,6 +118,10 @@ impl NetCtrlState {
             rx_packets: 0,
             mac_addr: [0x02, 0xAB, 0x90, 0x00, 0x00, 0x01],
             is_wireless: 0,
+            is_e1000: 0,
+            is_virtio: 0,
+            tx_tail: 0,
+            rx_head: 0,
         }
     }
 }
@@ -124,7 +187,7 @@ pub extern "C" fn adm_device_detach(driver_id: u32) -> i32 {
             let slots = unsafe { &mut *NET_SLOTS.0.get() };
             let st = &mut slots[idx];
             if !st.tx_ring_virt.is_null() {
-                let _ = KSVC.free_dma(st.tx_ring_virt, 4096);
+                let _ = KSVC.free_dma(st.tx_ring_virt, NET_DMA_SIZE);
             }
             *st = NetCtrlState::empty();
             AbiStatus::Ok as i32
@@ -186,9 +249,17 @@ extern "C" fn net_get_link_status(ctx: *mut c_void, out_up: *mut u32) -> i32 {
     };
     let mut link = if st.token.active != 0 { 1u32 } else { 0u32 };
     if st.mmio.is_valid() {
-        if let Some(status) = st.mmio.read_u32(0x08) {
-            if status != 0xFFFF_FFFF {
-                link = ((status & 0x02) != 0 || status != 0) as u32;
+        if st.is_e1000 != 0 {
+            if let Some(status) = st.mmio.read_u32(E1000_STATUS) {
+                if status != 0xFFFF_FFFF {
+                    link = ((status & (1 << 1)) != 0) as u32; // LU bit
+                }
+            }
+        } else if st.is_virtio != 0 {
+            if let Some(status) = st.mmio.read_u32(VIRTIO_NET_STATUS) {
+                if status != 0xFFFF_FFFF {
+                    link = ((status & 0x04) != 0) as u32; // DRIVER_OK
+                }
             }
         }
     }
@@ -211,9 +282,35 @@ extern "C" fn net_tx_packet(ctx: *mut c_void, pkt_ptr: *const u8, pkt_len: usize
         return AbiStatus::MissingProfileOrCap as i32;
     }
     if !st.tx_ring_virt.is_null() {
-        // SAFETY: `tx_ring_virt` holds a 4096-byte DMA descriptor + packet buffer allocated via `alloc_dma`.
+        let idx = st.tx_tail % NET_DESC_COUNT;
+        let buf_off = OFF_TX_BUFS + idx * NET_BUF_SIZE;
+        let buf_phys = st.tx_ring_phys + buf_off as u64;
+        // SAFETY: `tx_ring_virt` holds `NET_DMA_SIZE` bytes allocated via `alloc_dma`.
         unsafe {
-            core::ptr::copy_nonoverlapping(pkt_ptr, st.tx_ring_virt, pkt_len);
+            core::ptr::copy_nonoverlapping(pkt_ptr, st.tx_ring_virt.add(buf_off), pkt_len);
+            let desc = st.tx_ring_virt.add(OFF_TX_DESC + idx * 16).cast::<E1000TxDesc>();
+            core::ptr::write_volatile(
+                desc,
+                E1000TxDesc {
+                    addr: buf_phys,
+                    length: pkt_len as u16,
+                    cso: 0,
+                    cmd: 0x0B, // EOP | IFCS | RS
+                    status: 0,
+                    css: 0,
+                    special: 0,
+                },
+            );
+        }
+        core::sync::atomic::fence(Ordering::SeqCst);
+        let next = (idx + 1) % NET_DESC_COUNT;
+        st.tx_tail = next;
+        if st.mmio.is_valid() {
+            if st.is_e1000 != 0 {
+                let _ = st.mmio.write_u32(E1000_TDT, next as u32);
+            } else if st.is_virtio != 0 {
+                let _ = st.mmio.write_u32(VIRTIO_NET_QUEUE_NOTIFY, 1); // TX virtqueue
+            }
         }
     }
     st.tx_packets = st.tx_packets.saturating_add(1);
@@ -235,12 +332,40 @@ extern "C" fn net_rx_packet(
     let Some(st) = active_net_slot(ctx) else {
         return AbiStatus::NullPointer as i32;
     };
-    if st.mmio.is_valid() {
+    let mut rx_len = 0usize;
+    if st.is_e1000 != 0 && !st.tx_ring_virt.is_null() {
+        let idx = st.rx_head % NET_DESC_COUNT;
+        let desc_ptr = unsafe { st.tx_ring_virt.add(OFF_RX_DESC + idx * 16).cast::<E1000RxDesc>() };
+        let desc = unsafe { core::ptr::read_volatile(desc_ptr) };
+        if (desc.status & 0x01) != 0 {
+            // DD bit set: packet received
+            let plen = (desc.length as usize).min(max_len).min(NET_BUF_SIZE);
+            let buf_off = OFF_RX_BUFS + idx * NET_BUF_SIZE;
+            unsafe {
+                core::ptr::copy_nonoverlapping(st.tx_ring_virt.add(buf_off), pkt_ptr, plen);
+                core::ptr::write_volatile(
+                    desc_ptr,
+                    E1000RxDesc {
+                        addr: st.tx_ring_phys + buf_off as u64,
+                        length: 0,
+                        checksum: 0,
+                        status: 0,
+                        errors: 0,
+                        special: 0,
+                    },
+                );
+            }
+            core::sync::atomic::fence(Ordering::SeqCst);
+            let _ = st.mmio.write_u32(E1000_RDT, idx as u32);
+            st.rx_head = (idx + 1) % NET_DESC_COUNT;
+            st.rx_packets = st.rx_packets.saturating_add(1);
+            rx_len = plen;
+        }
+    } else if st.mmio.is_valid() {
         let _ = st.mmio.read_u32(0x00);
     }
-    st.rx_packets = st.rx_packets.saturating_add(0);
     // SAFETY: Caller supplies valid `out_len` pointer.
-    unsafe { core::ptr::write_volatile(out_len, 0) };
+    unsafe { core::ptr::write_volatile(out_len, rx_len) };
     AbiStatus::Ok as i32
 }
 
@@ -350,23 +475,80 @@ fn bind_net_controller_slot(
     let st = &mut slots[slot_idx];
     if st.tx_ring_virt.is_null() {
         let mut tx_phys = 0u64;
-        let tx_virt = KSVC.alloc_dma(4096, 4096, &mut tx_phys);
+        let tx_virt = KSVC.alloc_dma(NET_DMA_SIZE, 4096, &mut tx_phys);
         st.tx_ring_virt = tx_virt;
-        st.tx_ring_phys = tx_phys;
+        st.tx_ring_phys = if tx_phys != 0 { tx_phys } else { tx_virt as u64 };
+        if !tx_virt.is_null() {
+            unsafe { core::ptr::write_bytes(tx_virt, 0, NET_DMA_SIZE) };
+        }
     }
     st.token = *token;
     st.mmio = mmio;
+    st.tx_tail = 0;
+    st.rx_head = 0;
+    st.is_e1000 = 0;
+    st.is_virtio = 0;
     st.is_wireless =
         (subclass == PciClass::NET_WIFI_SUB || logical == DeviceClass::NetworkWifi) as u8;
     let nonce_bytes = ieee_crc32(&token.nonce.to_le_bytes()).to_le_bytes();
     st.mac_addr = [0x02, 0xAB, nonce_bytes[0], nonce_bytes[1], nonce_bytes[2], nonce_bytes[3]];
+
     if mmio.is_valid() {
-        if let Some(lo) = mmio.read_u32(0x5400) {
-            if lo != 0 && lo != 0xFFFF_FFFF {
-                st.mac_addr[0] = (lo & 0xFF) as u8;
-                st.mac_addr[1] = ((lo >> 8) & 0xFF) as u8;
-                st.mac_addr[2] = ((lo >> 16) & 0xFF) as u8;
-                st.mac_addr[3] = ((lo >> 24) & 0xFF) as u8;
+        let magic = mmio.read_u32(0x00).unwrap_or(0);
+        if magic == 0x7472_6976 {
+            // VirtIO-Net MMIO ("virt")
+            st.is_virtio = 1;
+            let _ = mmio.write_u32(VIRTIO_NET_STATUS, 0x01 | 0x02 | 0x04); // ACK | DRIVER | DRIVER_OK
+        } else if token.mmio_size >= 0x5800 {
+            let ral = mmio.read_u32(E1000_RAL0).unwrap_or(0);
+            let rah = mmio.read_u32(E1000_RAH0).unwrap_or(0);
+            if ral != 0 && ral != 0xFFFF_FFFF && rah != 0xFFFF_FFFF {
+                st.mac_addr[0] = (ral & 0xFF) as u8;
+                st.mac_addr[1] = ((ral >> 8) & 0xFF) as u8;
+                st.mac_addr[2] = ((ral >> 16) & 0xFF) as u8;
+                st.mac_addr[3] = ((ral >> 24) & 0xFF) as u8;
+                st.mac_addr[4] = (rah & 0xFF) as u8;
+                st.mac_addr[5] = ((rah >> 8) & 0xFF) as u8;
+            }
+            if !st.tx_ring_virt.is_null() {
+                // Initialize RX descriptors with contiguous DMA buffers
+                let mut r = 0usize;
+                while r < NET_DESC_COUNT {
+                    let buf_phys = st.tx_ring_phys + (OFF_RX_BUFS + r * NET_BUF_SIZE) as u64;
+                    let desc_ptr = unsafe { st.tx_ring_virt.add(OFF_RX_DESC + r * 16).cast::<E1000RxDesc>() };
+                    unsafe {
+                        core::ptr::write_volatile(
+                            desc_ptr,
+                            E1000RxDesc {
+                                addr: buf_phys,
+                                length: 0,
+                                checksum: 0,
+                                status: 0,
+                                errors: 0,
+                                special: 0,
+                            },
+                        );
+                    }
+                    r += 1;
+                }
+                let _ = mmio.write_u32(E1000_CTRL, mmio.read_u32(E1000_CTRL).unwrap_or(0) | (1 << 6)); // SLU
+                let _ = mmio.read_u32(E1000_ICR);
+                let rd_phys = st.tx_ring_phys + OFF_RX_DESC as u64;
+                let _ = mmio.write_u32(E1000_RDBAL, rd_phys as u32);
+                let _ = mmio.write_u32(E1000_RDBAH, (rd_phys >> 32) as u32);
+                let _ = mmio.write_u32(E1000_RDLEN, (NET_DESC_COUNT * 16) as u32);
+                let _ = mmio.write_u32(E1000_RDH, 0);
+                let _ = mmio.write_u32(E1000_RDT, (NET_DESC_COUNT - 1) as u32);
+                let _ = mmio.write_u32(E1000_RCTL, (1 << 1) | (1 << 3) | (1 << 4) | (1 << 15) | (1 << 26)); // EN|UPE|MPE|BAM|SECRC
+
+                let td_phys = st.tx_ring_phys + OFF_TX_DESC as u64;
+                let _ = mmio.write_u32(E1000_TDBAL, td_phys as u32);
+                let _ = mmio.write_u32(E1000_TDBAH, (td_phys >> 32) as u32);
+                let _ = mmio.write_u32(E1000_TDLEN, (NET_DESC_COUNT * 16) as u32);
+                let _ = mmio.write_u32(E1000_TDH, 0);
+                let _ = mmio.write_u32(E1000_TDT, 0);
+                let _ = mmio.write_u32(E1000_TCTL, (1 << 1) | (1 << 3) | (0x10 << 4) | (0x40 << 12)); // EN|PSP|CT|COLD
+                st.is_e1000 = 1;
             }
         }
     }

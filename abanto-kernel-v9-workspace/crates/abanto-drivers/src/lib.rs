@@ -686,6 +686,11 @@ pub extern "C" fn adm_module_init(
         return svc_rc;
     }
     DRV_DMA_ALLOC.attach_vtable(svc_ptr);
+    // SAFETY: `KSVC.bind_vtable` already validated `svc_ptr` version and struct_size.
+    let uefi_reset_addr = unsafe { (*svc_ptr)._reserved[0] };
+    if uefi_reset_addr != 0 {
+        platform_conduit::register_uefi_reset_system(uefi_reset_addr);
+    }
 
     // SAFETY: Caller passes a valid sealed `SavedHardwareProfile`.
     let prof = unsafe { &*prof_ptr };

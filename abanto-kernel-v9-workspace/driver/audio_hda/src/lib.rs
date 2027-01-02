@@ -36,6 +36,45 @@ pub static ADM8_AUDIO_HDA_HEADER: Adm8Header = Adm8Header {
     name: *b"audio_hda.adm\0\0\0\0\0\0\0",
 };
 
+const HDA_DMA_SIZE: usize = 8192; // Page 0: CORB (0x000), RIRB (0x400), BDL (0x800); Page 1: PCM staging
+const OFF_CORB: usize = 0x0000;
+const OFF_RIRB: usize = 0x0400;
+const OFF_BDL: usize = 0x0800;
+const OFF_PCM: usize = 0x1000;
+
+// Intel HDA register offsets
+const HDA_GCAP: u64 = 0x00;
+const HDA_GCTL: u64 = 0x08;
+const HDA_STATESTS: u64 = 0x0E;
+const HDA_CORBLBASE: u64 = 0x40;
+const HDA_CORBUBASE: u64 = 0x44;
+const HDA_CORBWP: u64 = 0x48;
+const HDA_CORBRP: u64 = 0x4A;
+const HDA_CORBCTL: u64 = 0x4C;
+const HDA_CORBSIZE: u64 = 0x4E;
+const HDA_RIRBLBASE: u64 = 0x50;
+const HDA_RIRBUBASE: u64 = 0x54;
+const HDA_RIRBWP: u64 = 0x58;
+const HDA_RINTCNT: u64 = 0x5A;
+const HDA_RIRBCTL: u64 = 0x5C;
+const HDA_RIRBSIZE: u64 = 0x5E;
+
+// Output stream descriptor base offset (after ISS input streams)
+const HDA_SD_CTL: u64 = 0x00;
+const HDA_SD_CBL: u64 = 0x08;
+const HDA_SD_LVI: u64 = 0x0C;
+const HDA_SD_FMT: u64 = 0x12;
+const HDA_SD_BDPL: u64 = 0x18;
+const HDA_SD_BDPU: u64 = 0x1C;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct HdaBdlEntry {
+    addr: u64,
+    length: u32,
+    ioc: u32,
+}
+
 #[derive(Clone, Copy)]
 struct AudioCtrlState {
     token: CapabilityToken,
@@ -46,6 +85,14 @@ struct AudioCtrlState {
     channels: u8,
     bits_per_sample: u8,
     running: u8,
+    hda_ready: u8,
+    virtio_snd: u8,
+    codec_addr: u8,
+    dac_nid: u8,
+    pin_nid: u8,
+    corb_wp: u16,
+    rirb_rp: u16,
+    out_sd_base: u64,
     periods_submitted: u64,
 }
 
@@ -60,9 +107,190 @@ impl AudioCtrlState {
             channels: 2,
             bits_per_sample: 16,
             running: 0,
+            hda_ready: 0,
+            virtio_snd: 0,
+            codec_addr: 0,
+            dac_nid: 0,
+            pin_nid: 0,
+            corb_wp: 0,
+            rirb_rp: 0,
+            out_sd_base: 0x80,
             periods_submitted: 0,
         }
     }
+}
+
+fn hda_encode_fmt(sample_rate: u32, channels: u8, bits: u8) -> u16 {
+    let base_44 = sample_rate == 44_100 || sample_rate == 88_200 || sample_rate == 22_050;
+    let bits_code: u16 = match bits {
+        24 => 0x03,
+        32 => 0x04,
+        _ => 0x01, // 16-bit
+    };
+    let ch_code = (channels.saturating_sub(1) & 0x0F) as u16;
+    ((base_44 as u16) << 14) | (bits_code << 4) | ch_code
+}
+
+fn hda_send_verb(st: &mut AudioCtrlState, codec: u8, nid: u8, verb: u32, payload: u32) -> Option<u32> {
+    if st.corb_rirb_virt.is_null() || !st.mmio.is_valid() {
+        return None;
+    }
+    let cmd: u32 = ((codec as u32 & 0x0F) << 28)
+        | ((nid as u32 & 0x7F) << 20)
+        | if verb <= 0x0F {
+            ((verb & 0x0F) << 16) | (payload & 0xFFFF)
+        } else {
+            ((verb & 0xFFF) << 8) | (payload & 0xFF)
+        };
+    let wp = (st.corb_wp + 1) & 0xFF;
+    let corb_ptr = unsafe { st.corb_rirb_virt.add(OFF_CORB + (wp as usize) * 4).cast::<u32>() };
+    unsafe { core::ptr::write_volatile(corb_ptr, cmd) };
+    core::sync::atomic::fence(Ordering::SeqCst);
+    let _ = st.mmio.write_u16(HDA_CORBWP, wp);
+    st.corb_wp = wp;
+
+    let mut spins = 0u32;
+    while spins < 50_000 {
+        let rirb_wp = st.mmio.read_u16(HDA_RIRBWP).unwrap_or(st.rirb_rp);
+        if rirb_wp != st.rirb_rp {
+            let rp = (st.rirb_rp + 1) & 0xFF;
+            let rirb_ent = unsafe { st.corb_rirb_virt.add(OFF_RIRB + (rp as usize) * 8).cast::<u64>() };
+            let resp = unsafe { core::ptr::read_volatile(rirb_ent) };
+            st.rirb_rp = rp;
+            return Some(resp as u32);
+        }
+        core::hint::spin_loop();
+        spins += 1;
+    }
+    None
+}
+
+fn init_hda_controller(st: &mut AudioCtrlState) -> bool {
+    if !st.mmio.is_valid() || st.corb_rirb_virt.is_null() || st.corb_rirb_phys == 0 {
+        return false;
+    }
+    let gcap = st.mmio.read_u16(HDA_GCAP).unwrap_or(0);
+    if gcap == 0xFFFF {
+        return false;
+    }
+    let iss = ((gcap >> 8) & 0x0F) as u64;
+    st.out_sd_base = 0x80 + iss * 0x20;
+
+    // De-assert GCTL.CRST (exit reset) and wait until controller reports CRST=1.
+    let gctl = st.mmio.read_u32(HDA_GCTL).unwrap_or(0);
+    let _ = st.mmio.write_u32(HDA_GCTL, gctl | 1);
+    let mut spins = 0u32;
+    let mut ready = false;
+    while spins < 100_000 {
+        if (st.mmio.read_u32(HDA_GCTL).unwrap_or(0) & 1) != 0 {
+            ready = true;
+            break;
+        }
+        core::hint::spin_loop();
+        spins += 1;
+    }
+    if !ready {
+        return false;
+    }
+
+    // Small settle delay for codec enumeration (`STATESTS`).
+    let mut d = 0u32;
+    while d < 20_000 {
+        core::hint::spin_loop();
+        d += 1;
+    }
+    let statests = st.mmio.read_u16(HDA_STATESTS).unwrap_or(0);
+    let mut codec = 0u8;
+    while codec < 15 {
+        if (statests & (1u16 << codec)) != 0 {
+            break;
+        }
+        codec += 1;
+    }
+    if codec >= 15 {
+        return false;
+    }
+    st.codec_addr = codec;
+
+    // Stop CORB/RIRB engines, program DMA bases, set 256-entry ring size, and start.
+    let _ = st.mmio.write_u8(HDA_CORBCTL, 0);
+    let _ = st.mmio.write_u8(HDA_RIRBCTL, 0);
+    unsafe { core::ptr::write_bytes(st.corb_rirb_virt, 0, HDA_DMA_SIZE) };
+
+    let corb_phys = st.corb_rirb_phys + OFF_CORB as u64;
+    let rirb_phys = st.corb_rirb_phys + OFF_RIRB as u64;
+    let _ = st.mmio.write_u32(HDA_CORBLBASE, corb_phys as u32);
+    let _ = st.mmio.write_u32(HDA_CORBUBASE, (corb_phys >> 32) as u32);
+    let _ = st.mmio.write_u8(HDA_CORBSIZE, 0x02); // 256 entries
+    let _ = st.mmio.write_u16(HDA_CORBRP, 0x8000);
+    let _ = st.mmio.write_u16(HDA_CORBRP, 0x0000);
+    let _ = st.mmio.write_u16(HDA_CORBWP, 0);
+
+    let _ = st.mmio.write_u32(HDA_RIRBLBASE, rirb_phys as u32);
+    let _ = st.mmio.write_u32(HDA_RIRBUBASE, (rirb_phys >> 32) as u32);
+    let _ = st.mmio.write_u8(HDA_RIRBSIZE, 0x02); // 256 entries
+    let _ = st.mmio.write_u16(HDA_RIRBWP, 0x8000);
+    let _ = st.mmio.write_u16(HDA_RINTCNT, 1);
+
+    let _ = st.mmio.write_u8(HDA_CORBCTL, 0x02); // CORBRUN
+    let _ = st.mmio.write_u8(HDA_RIRBCTL, 0x02); // RIRBDMAEN
+    st.corb_wp = 0;
+    st.rirb_rp = 0;
+
+    // Discover AFG subordinate node range and locate first Output DAC + Pin Complex.
+    if let Some(sub) = hda_send_verb(st, codec, 0, 0xF00, 0x04) {
+        let start_nid = ((sub >> 16) & 0xFF) as u8;
+        let count = (sub & 0xFF) as u8;
+        let mut g = start_nid;
+        let mut afg_nid = 1u8;
+        let mut gi = 0u8;
+        while gi < count {
+            if let Some(ft) = hda_send_verb(st, codec, g, 0xF00, 0x05) {
+                if (ft & 0xFF) == 0x01 {
+                    afg_nid = g;
+                    break;
+                }
+            }
+            g = g.wrapping_add(1);
+            gi += 1;
+        }
+        // Power on AFG (D0).
+        let _ = hda_send_verb(st, codec, afg_nid, 0x705, 0x00);
+        if let Some(wsub) = hda_send_verb(st, codec, afg_nid, 0xF00, 0x04) {
+            let ws = ((wsub >> 16) & 0xFF) as u8;
+            let wc = (wsub & 0xFF) as u8;
+            let mut wi = 0u8;
+            while wi < wc {
+                let nid = ws.wrapping_add(wi);
+                if let Some(wcap) = hda_send_verb(st, codec, nid, 0xF00, 0x09) {
+                    let wtype = (wcap >> 20) & 0x0F;
+                    if wtype == 0x0 && st.dac_nid == 0 {
+                        st.dac_nid = nid; // Audio Output Converter (DAC)
+                    } else if wtype == 0x4 && st.pin_nid == 0 {
+                        st.pin_nid = nid; // Pin Complex
+                    }
+                }
+                wi += 1;
+            }
+        }
+    }
+
+    if st.dac_nid != 0 {
+        let _ = hda_send_verb(st, codec, st.dac_nid, 0x705, 0x00); // D0
+        let _ = hda_send_verb(st, codec, st.dac_nid, 0x706, 0x10); // Stream 1, Channel 0
+        let _ = hda_send_verb(st, codec, st.dac_nid, 0x3, 0xB07F); // Unmute output amp
+        let fmt = hda_encode_fmt(st.sample_rate, st.channels, st.bits_per_sample) as u32;
+        let _ = hda_send_verb(st, codec, st.dac_nid, 0x2, fmt);
+    }
+    if st.pin_nid != 0 {
+        let _ = hda_send_verb(st, codec, st.pin_nid, 0x705, 0x00); // D0
+        let _ = hda_send_verb(st, codec, st.pin_nid, 0x707, 0x40); // Pin OUT enable
+        let _ = hda_send_verb(st, codec, st.pin_nid, 0x70C, 0x02); // EAPD enable
+        let _ = hda_send_verb(st, codec, st.pin_nid, 0x3, 0xB07F); // Unmute pin
+    }
+
+    st.hda_ready = 1;
+    true
 }
 
 struct SyncAudioSlots(UnsafeCell<[AudioCtrlState; MAX_DRIVER_SLOTS]>);
@@ -126,7 +354,7 @@ pub extern "C" fn adm_device_detach(driver_id: u32) -> i32 {
             let slots = unsafe { &mut *AUDIO_SLOTS.0.get() };
             let st = &mut slots[idx];
             if !st.corb_rirb_virt.is_null() {
-                let _ = KSVC.free_dma(st.corb_rirb_virt, 4096);
+                let _ = KSVC.free_dma(st.corb_rirb_virt, HDA_DMA_SIZE);
             }
             *st = AudioCtrlState::empty();
             AbiStatus::Ok as i32
@@ -201,6 +429,13 @@ extern "C" fn audio_configure_pcm(
     st.sample_rate = sample_rate;
     st.channels = channels;
     st.bits_per_sample = bits_per_sample;
+    let fmt = hda_encode_fmt(sample_rate, channels, bits_per_sample);
+    if st.hda_ready != 0 {
+        let _ = st.mmio.write_u16(st.out_sd_base + HDA_SD_FMT, fmt);
+        if st.dac_nid != 0 {
+            let _ = hda_send_verb(st, st.codec_addr, st.dac_nid, 0x2, fmt as u32);
+        }
+    }
     AbiStatus::Ok as i32
 }
 
@@ -217,13 +452,39 @@ extern "C" fn audio_submit_dma_period(ctx: *mut c_void, buf_phys: u64, frames: u
     if st.token.active == 0 || !st.token.has_perm(CapPerm::MMIO_READ | CapPerm::MMIO_WRITE) {
         return AbiStatus::MissingProfileOrCap as i32;
     }
+    let bytes = frames.saturating_mul((st.channels as u32) * ((st.bits_per_sample as u32) / 8)).max(16);
     if !st.corb_rirb_virt.is_null() {
-        // Record BDL descriptor entry `(buf_phys, byte_len)` in DMA buffer.
-        let bytes = frames.saturating_mul((st.channels as u32) * ((st.bits_per_sample as u32) / 8));
-        // SAFETY: `corb_rirb_virt` is a 4096-byte page allocated via `alloc_dma`.
+        // Populate 2-entry HDA BDL pointing at caller's physical PCM buffer & staging fallback.
+        let bdl_ptr = unsafe { st.corb_rirb_virt.add(OFF_BDL).cast::<HdaBdlEntry>() };
         unsafe {
-            core::ptr::write_volatile(st.corb_rirb_virt.cast::<u64>(), buf_phys);
-            core::ptr::write_volatile(st.corb_rirb_virt.add(8).cast::<u32>(), bytes);
+            core::ptr::write_volatile(
+                bdl_ptr,
+                HdaBdlEntry {
+                    addr: buf_phys,
+                    length: bytes,
+                    ioc: 1,
+                },
+            );
+            core::ptr::write_volatile(
+                bdl_ptr.add(1),
+                HdaBdlEntry {
+                    addr: st.corb_rirb_phys + OFF_PCM as u64,
+                    length: 4096,
+                    ioc: 0,
+                },
+            );
+        }
+        core::sync::atomic::fence(Ordering::SeqCst);
+        if st.hda_ready != 0 {
+            let bdl_phys = st.corb_rirb_phys + OFF_BDL as u64;
+            let _ = st.mmio.write_u32(st.out_sd_base + HDA_SD_BDPL, bdl_phys as u32);
+            let _ = st.mmio.write_u32(st.out_sd_base + HDA_SD_BDPU, (bdl_phys >> 32) as u32);
+            let _ = st.mmio.write_u32(st.out_sd_base + HDA_SD_CBL, bytes);
+            let _ = st.mmio.write_u16(st.out_sd_base + HDA_SD_LVI, 1);
+            let fmt = hda_encode_fmt(st.sample_rate, st.channels, st.bits_per_sample);
+            let _ = st.mmio.write_u16(st.out_sd_base + HDA_SD_FMT, fmt);
+        } else if st.virtio_snd != 0 {
+            let _ = st.mmio.write_u32(0x50, 2); // VirtIO-Sound TX virtqueue notify
         }
     }
     st.periods_submitted = st.periods_submitted.saturating_add(1);
@@ -254,6 +515,16 @@ extern "C" fn audio_set_playback_state(ctx: *mut c_void, running: u8) -> i32 {
         return AbiStatus::NullPointer as i32;
     };
     st.running = (running != 0) as u8;
+    if st.hda_ready != 0 {
+        let ctl = st.mmio.read_u32(st.out_sd_base + HDA_SD_CTL).unwrap_or(0);
+        if running != 0 {
+            // Stream 1 (bits 23:20 = 1), RUN (bit 1), IOCE (bit 2)
+            let val = (ctl & 0xFF0F_FFFF) | (1 << 20) | (1 << 2) | (1 << 1);
+            let _ = st.mmio.write_u32(st.out_sd_base + HDA_SD_CTL, val);
+        } else {
+            let _ = st.mmio.write_u32(st.out_sd_base + HDA_SD_CTL, ctl & !(1 << 1));
+        }
+    }
     AbiStatus::Ok as i32
 }
 
@@ -348,16 +619,20 @@ fn bind_audio_controller_slot(slot_idx: usize, token: &CapabilityToken) -> bool 
     let st = &mut slots[slot_idx];
     if st.corb_rirb_virt.is_null() {
         let mut dma_phys = 0u64;
-        let dma_virt = KSVC.alloc_dma(4096, 4096, &mut dma_phys);
+        let dma_virt = KSVC.alloc_dma(HDA_DMA_SIZE, 4096, &mut dma_phys);
         st.corb_rirb_virt = dma_virt;
-        st.corb_rirb_phys = dma_phys;
+        st.corb_rirb_phys = if dma_phys != 0 { dma_phys } else { dma_virt as u64 };
     }
     st.token = *token;
     st.mmio = mmio;
+    st.hda_ready = 0;
+    st.virtio_snd = 0;
     if mmio.is_valid() {
-        // Probe HDA GCAP (0x00) / GCTL (0x08) safely.
-        let _gcap = mmio.read_u16(0x00);
-        let _gctl = mmio.read_u32(0x08);
+        if mmio.read_u32(0x00).unwrap_or(0) == 0x7472_6976 {
+            st.virtio_snd = 1;
+        } else {
+            let _ = init_hda_controller(st);
+        }
     }
     if token.irq_vector != 0 {
         let _ = KSVC.register_irq(

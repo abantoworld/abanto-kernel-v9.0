@@ -118,17 +118,17 @@ impl Window {
 
     #[inline]
     pub fn close_btn_rect(&self) -> Rect {
-        Rect { x: self.rect.right() - 18, y: self.rect.y + 8, w: 10, h: 10 }
+        Rect { x: self.rect.right() - 22, y: self.rect.y + (TITLE_H - 14) / 2, w: 14, h: 14 }
     }
 
     #[inline]
     pub fn max_btn_rect(&self) -> Rect {
-        Rect { x: self.rect.right() - 33, y: self.rect.y + 8, w: 10, h: 10 }
+        Rect { x: self.rect.right() - 40, y: self.rect.y + (TITLE_H - 14) / 2, w: 14, h: 14 }
     }
 
     #[inline]
     pub fn min_btn_rect(&self) -> Rect {
-        Rect { x: self.rect.right() - 48, y: self.rect.y + 8, w: 10, h: 10 }
+        Rect { x: self.rect.right() - 58, y: self.rect.y + (TITLE_H - 14) / 2, w: 14, h: 14 }
     }
 }
 

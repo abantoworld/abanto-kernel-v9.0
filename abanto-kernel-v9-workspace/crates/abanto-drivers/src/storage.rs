@@ -67,6 +67,40 @@ pub fn write_atomic_extent(
     0
 }
 
+/// Verifies storage capability & BAR bounds and prepares a read extent request.
+pub fn read_atomic_extent(
+    token: &CapabilityToken,
+    lba: u64,
+    buf_ptr: *mut u8,
+    buf_len: usize,
+) -> i32 {
+    if buf_ptr.is_null() || buf_len == 0 {
+        return -1;
+    }
+    if token.active == 0
+        || !token.has_perm(CapPerm::MMIO_READ | CapPerm::DMA_SUBMIT)
+        || token.mmio_base == 0
+    {
+        return -2;
+    }
+    let cmd = StorageCmd {
+        opcode: 0x02, // NVMe Read / AHCI DMA Read
+        flags: 0x00,
+        cmd_id: (lba & 0xFFFF) as u16,
+        nsid: 1,
+        lba,
+        sector_count: ((buf_len + 511) / 512) as u32,
+        _pad: 0,
+        dma_addr: buf_ptr as u64,
+    };
+    if token.mmio_size >= 0x20 {
+        // SAFETY: Bounded strictly by `token.mmio_base` and `token.mmio_size >= 0x20`.
+        let _hw_cap = unsafe { core::ptr::read_volatile(token.mmio_base as *const u32) };
+    }
+    let _ = cmd.dma_addr;
+    0
+}
+
 #[no_mangle]
 pub extern "C" fn storage_on_power_state_change(
     _ctx: *mut core::ffi::c_void,

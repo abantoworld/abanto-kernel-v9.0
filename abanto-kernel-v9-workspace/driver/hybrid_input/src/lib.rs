@@ -53,21 +53,26 @@ pub static ADM8_HYBRID_INPUT_HEADER: Adm8Header = Adm8Header {
 const DW_IC_CON: u64 = 0x00;
 const DW_IC_TAR: u64 = 0x04;
 const DW_IC_DATA_CMD: u64 = 0x10;
+const DW_IC_FS_SCL_HCNT: u64 = 0x1C;
+const DW_IC_FS_SCL_LCNT: u64 = 0x20;
 const DW_IC_ENABLE: u64 = 0x6C;
 const DW_IC_STATUS: u64 = 0x70;
 const DW_IC_RXFLR: u64 = 0x78;
 const DW_IC_CLR_INTR: u64 = 0x40;
+const DW_LPSS_PRV_RESETS: u64 = 0x204;
 
 // DW_IC_CON bits: MASTER_MODE(0) | SPEED_FAST(2<<1) | RESTART_EN(5) | SLAVE_DISABLE(6)
 const DW_CON_INIT: u32 = 0x0001 | (0x02 << 1) | (1 << 5) | (1 << 6);
 const DW_DATA_READ: u32 = 1 << 8;
 const DW_DATA_STOP: u32 = 1 << 9;
+const DW_DATA_RESTART: u32 = 1 << 10;
 const DW_STATUS_TFNF: u32 = 1 << 1;
 const DW_STATUS_RFNE: u32 = 1 << 3;
 const DW_STATUS_TFE: u32 = 1 << 2;
 
 // xHCI Capability/Operational/Runtime register offsets
 const XHCI_CAP_HCSPARAMS1: u64 = 0x04;
+const XHCI_CAP_HCCPARAMS1: u64 = 0x10;
 const XHCI_CAP_DBOFF: u64 = 0x14;
 const XHCI_CAP_RTSOFF: u64 = 0x18;
 const XHCI_OP_USBCMD: u64 = 0x00;
@@ -95,6 +100,7 @@ const TRB_TYPE_STATUS: u32 = 4;
 const TRB_TYPE_LINK: u32 = 6;
 const TRB_TYPE_ENABLE_SLOT: u32 = 9;
 const TRB_TYPE_ADDRESS_DEV: u32 = 11;
+const TRB_TYPE_CONFIG_EP: u32 = 12;
 const TRB_TYPE_TRANSFER_EVT: u32 = 32;
 const TRB_TYPE_CMD_COMPLETION: u32 = 33;
 const TRB_TYPE_PORT_CHANGE: u32 = 34;
@@ -132,10 +138,13 @@ struct XhciStaticDma {
     dcbaa: [u64; 32],
     cmd_ring: [XhciTrb; 32],
     evt_ring: [XhciTrb; 64],
+    ep0_ring: [XhciTrb; 16],
+    intr_ring: [XhciTrb; 16],
     erst: [XhciErstEntry; 1],
     input_ctx: [u32; 64],
     dev_ctx: [u32; 64],
     ctrl_buf: [u8; 256],
+    report_desc: [u8; 128],
     kbd_report: [u8; 8],
     mouse_report: [u8; 8],
 }
@@ -146,14 +155,136 @@ impl XhciStaticDma {
             dcbaa: [0; 32],
             cmd_ring: [XhciTrb::empty(); 32],
             evt_ring: [XhciTrb::empty(); 64],
+            ep0_ring: [XhciTrb::empty(); 16],
+            intr_ring: [XhciTrb::empty(); 16],
             erst: [XhciErstEntry::empty(); 1],
             input_ctx: [0; 64],
             dev_ctx: [0; 64],
             ctrl_buf: [0; 256],
+            report_desc: [0; 128],
             kbd_report: [0; 8],
             mouse_report: [0; 8],
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct HidReportDescInfo {
+    valid: bool,
+    is_absolute: bool,
+    has_wheel: bool,
+    has_buttons: bool,
+    has_keyboard: bool,
+    x_bits: u8,
+    y_bits: u8,
+    x_max: u16,
+    y_max: u16,
+}
+
+impl HidReportDescInfo {
+    const fn empty() -> Self {
+        Self {
+            valid: false,
+            is_absolute: false,
+            has_wheel: false,
+            has_buttons: false,
+            has_keyboard: false,
+            x_bits: 8,
+            y_bits: 8,
+            x_max: 127,
+            y_max: 127,
+        }
+    }
+}
+
+fn parse_hid_report_desc(desc: &[u8]) -> HidReportDescInfo {
+    let mut info = HidReportDescInfo::empty();
+    let mut usage_page = 0u16;
+    let mut usage_x = false;
+    let mut usage_y = false;
+    let mut usage_wheel = false;
+    let mut report_size = 0u8;
+    let mut logical_max = 0u32;
+    let mut i = 0usize;
+    while i < desc.len() {
+        let prefix = desc[i];
+        i += 1;
+        if prefix == 0xFE {
+            if i + 2 > desc.len() {
+                break;
+            }
+            let dlen = desc[i] as usize;
+            i = i.saturating_add(2 + dlen);
+            continue;
+        }
+        let size_code = prefix & 0x03;
+        let dlen = if size_code == 3 { 4 } else { size_code as usize };
+        if i + dlen > desc.len() {
+            break;
+        }
+        let mut val = 0u32;
+        let mut b = 0usize;
+        while b < dlen {
+            val |= (desc[i + b] as u32) << (b * 8);
+            b += 1;
+        }
+        let tag_type = prefix & 0xFC;
+        match tag_type {
+            0x04 => {
+                usage_page = val as u16;
+                if usage_page == 0x07 {
+                    info.has_keyboard = true;
+                } else if usage_page == 0x09 {
+                    info.has_buttons = true;
+                } else if usage_page == 0x0D {
+                    info.valid = true;
+                    info.is_absolute = true;
+                }
+            }
+            0x08 => {
+                if usage_page == 0x01 {
+                    match val {
+                        0x30 => usage_x = true,
+                        0x31 => usage_y = true,
+                        0x38 => usage_wheel = true,
+                        _ => {}
+                    }
+                }
+            }
+            0x24 => logical_max = val,
+            0x74 => report_size = (val as u8).clamp(1, 32),
+            0x80 => {
+                let is_rel = (val & (1 << 2)) != 0;
+                if usage_x || usage_y {
+                    info.valid = true;
+                    if !is_rel {
+                        info.is_absolute = true;
+                    }
+                    if usage_x {
+                        info.x_bits = if report_size > 0 { report_size } else { 8 };
+                        if logical_max > 0 {
+                            info.x_max = logical_max.min(65535) as u16;
+                        }
+                    }
+                    if usage_y {
+                        info.y_bits = if report_size > 0 { report_size } else { 8 };
+                        if logical_max > 0 {
+                            info.y_max = logical_max.min(65535) as u16;
+                        }
+                    }
+                }
+                if usage_wheel {
+                    info.has_wheel = true;
+                }
+                usage_x = false;
+                usage_y = false;
+                usage_wheel = false;
+            }
+            _ => {}
+        }
+        i += dlen;
+    }
+    info
 }
 
 struct SyncXhciDma(UnsafeCell<XhciStaticDma>);
@@ -178,12 +309,19 @@ struct HybridState {
     xhci_cmd_cycle: u32,
     xhci_evt_idx: usize,
     xhci_evt_cycle: u32,
+    xhci_ep0_idx: usize,
+    xhci_ep0_cycle: u32,
+    xhci_intr_idx: usize,
+    xhci_intr_cycle: u32,
     xhci_kbd_prev: u8,
     xhci_mouse_btns: u8,
     xhci_dma_base: u64,
+    xhci_dma_phys_base: u64,
+    xhci_dma_virt_base: u64,
     xhci_dma_len: usize,
     xhci_usb_slot_id: u8,
     xhci_port_enumerated: u32,
+    xhci_hid_abs: bool,
     // PS/2 i8042
     ps2_bound: bool,
     ps2_initialized: bool,
@@ -203,13 +341,19 @@ struct HybridState {
     i2c_mmio_size: u64,
     i2c_slave_addr: u16,
     i2c_hid_descr_addr: u16,
+    i2c_report_desc_reg: u16,
+    i2c_report_desc_len: u16,
     i2c_input_reg: u16,
     i2c_input_len: u16,
+    i2c_cmd_reg: u16,
     i2c_cap_token: u64,
     i2c_slot_id: u32,
     i2c_last_btns: u8,
     i2c_last_x: i16,
     i2c_last_y: i16,
+    i2c_hid_abs: bool,
+    i2c_abs_x_max: u16,
+    i2c_abs_y_max: u16,
     i2c_report_buf: [u8; 32],
     // Global state
     heartbeat_sent: bool,
@@ -234,12 +378,19 @@ impl HybridState {
             xhci_cmd_cycle: 1,
             xhci_evt_idx: 0,
             xhci_evt_cycle: 1,
+            xhci_ep0_idx: 0,
+            xhci_ep0_cycle: 1,
+            xhci_intr_idx: 0,
+            xhci_intr_cycle: 1,
             xhci_kbd_prev: 0,
             xhci_mouse_btns: 0,
             xhci_dma_base: 0,
+            xhci_dma_phys_base: 0,
+            xhci_dma_virt_base: 0,
             xhci_dma_len: 0,
             xhci_usb_slot_id: 0,
             xhci_port_enumerated: 0,
+            xhci_hid_abs: false,
             ps2_bound: false,
             ps2_initialized: false,
             ps2_data_port: 0,
@@ -257,13 +408,19 @@ impl HybridState {
             i2c_mmio_size: 0,
             i2c_slave_addr: 0,
             i2c_hid_descr_addr: 0x0001,
+            i2c_report_desc_reg: 0x0020,
+            i2c_report_desc_len: 0,
             i2c_input_reg: 0x0000,
             i2c_input_len: 8,
+            i2c_cmd_reg: 0x0005,
             i2c_cap_token: 0,
             i2c_slot_id: 0,
             i2c_last_btns: 0,
             i2c_last_x: 0,
             i2c_last_y: 0,
+            i2c_hid_abs: false,
+            i2c_abs_x_max: 4095,
+            i2c_abs_y_max: 4095,
             i2c_report_buf: [0; 32],
             heartbeat_sent: false,
             profile_sync_pending: false,
@@ -509,11 +666,99 @@ fn bind_from_live_registry(reg: &LiveDeviceRegistry) -> u32 {
 // Backend 1: USB xHCI HID + Live Hot-Plug Monitor
 // ---------------------------------------------------------------------------
 
+#[inline]
+fn xhci_active_dma(st: &HybridState) -> &mut XhciStaticDma {
+    let ptr = if st.xhci_dma_virt_base != 0 {
+        st.xhci_dma_virt_base as *mut XhciStaticDma
+    } else {
+        XHCI_DMA.0.get()
+    };
+    // SAFETY: Single driver owner accesses either verified KSVC DMA arena block or static aligned DMA struct.
+    unsafe { &mut *ptr }
+}
+
+#[inline]
+fn xhci_dma_phys(st: &HybridState, virt: u64) -> u64 {
+    if st.xhci_dma_virt_base != 0 && st.xhci_dma_phys_base != 0 {
+        st.xhci_dma_phys_base.saturating_add(virt.saturating_sub(st.xhci_dma_virt_base))
+    } else {
+        virt
+    }
+}
+
+fn xhci_handoff_bios(st: &HybridState) {
+    let hcc1 = mmio_r32(st.xhci_mmio, st.xhci_mmio_size, XHCI_CAP_HCCPARAMS1).unwrap_or(0);
+    let mut cap_off = (((hcc1 >> 16) & 0xFFFF) as u64) * 4;
+    let mut hops = 0u32;
+    while cap_off != 0 && hops < 32 {
+        let Some(cap) = mmio_r32(st.xhci_mmio, st.xhci_mmio_size, cap_off) else {
+            break;
+        };
+        if (cap & 0xFF) == 1 {
+            // USBLEGSUP: set OS Owned Semaphore (bit 24), wait for BIOS Owned (bit 16) to clear.
+            let _ = mmio_w32(st.xhci_mmio, st.xhci_mmio_size, cap_off, cap | (1 << 24));
+            let mut spin = 0u32;
+            while spin < 50_000 {
+                let cur = mmio_r32(st.xhci_mmio, st.xhci_mmio_size, cap_off).unwrap_or(0);
+                if (cur & (1 << 16)) == 0 {
+                    break;
+                }
+                core::hint::spin_loop();
+                spin += 1;
+            }
+            // Clear legacy SMI enables in USBLEGCTLSTS (cap_off + 4).
+            let _ = mmio_w32(st.xhci_mmio, st.xhci_mmio_size, cap_off + 4, 0);
+            break;
+        }
+        let next = ((cap >> 8) & 0xFF) as u64;
+        if next == 0 {
+            break;
+        }
+        cap_off = cap_off.saturating_add(next * 4);
+        hops += 1;
+    }
+}
+
+fn xhci_wait_cmd_completion(st: &mut HybridState, dma: &mut XhciStaticDma) -> Option<u8> {
+    let mut spin = 0u32;
+    while spin < 50_000 {
+        let idx = st.xhci_evt_idx;
+        let trb = dma.evt_ring[idx];
+        if (trb.control & 1) == st.xhci_evt_cycle {
+            let trb_type = (trb.control >> 10) & 0x3F;
+            let comp_code = (trb.status >> 24) & 0xFF;
+            let slot_id = ((trb.control >> 24) & 0xFF) as u8;
+            st.xhci_evt_idx += 1;
+            if st.xhci_evt_idx >= 64 {
+                st.xhci_evt_idx = 0;
+                st.xhci_evt_cycle ^= 1;
+            }
+            let rt_i0 = st.xhci_rtsoff.saturating_add(0x20);
+            let erdp_virt = (dma.evt_ring.as_ptr() as u64)
+                .saturating_add((st.xhci_evt_idx * core::mem::size_of::<XhciTrb>()) as u64);
+            let _ = mmio_w64(
+                st.xhci_mmio,
+                st.xhci_mmio_size,
+                rt_i0 + 0x18,
+                xhci_dma_phys(st, erdp_virt) | (1 << 3),
+            );
+            if trb_type == TRB_TYPE_CMD_COMPLETION {
+                if comp_code == 1 || slot_id != 0 {
+                    return Some(slot_id);
+                }
+                return None;
+            }
+        }
+        core::hint::spin_loop();
+        spin += 1;
+    }
+    None
+}
+
 fn xhci_push_cmd(st: &mut HybridState, dma: &mut XhciStaticDma, param: u64, status: u32, trb_type: u32) {
     let idx = st.xhci_cmd_idx;
     if idx >= 31 {
-        // Link TRB wrapping back to command ring base
-        let ring_base = dma.cmd_ring.as_ptr() as u64;
+        let ring_base = xhci_dma_phys(st, dma.cmd_ring.as_ptr() as u64);
         dma.cmd_ring[31] = XhciTrb {
             param: ring_base,
             status: 0,
@@ -529,7 +774,6 @@ fn xhci_push_cmd(st: &mut HybridState, dma: &mut XhciStaticDma, param: u64, stat
         control: (trb_type << 10) | st.xhci_cmd_cycle,
     };
     st.xhci_cmd_idx = cur + 1;
-    // Ring Host Controller Doorbell (DB0, target=0)
     let _ = mmio_w32(st.xhci_mmio, st.xhci_mmio_size, st.xhci_dboff, 0);
 }
 
@@ -543,37 +787,47 @@ fn xhci_ctrl_setup(
     w_len: u16,
     is_in: bool,
 ) {
+    if st.xhci_ep0_idx >= 12 {
+        let ring_base = xhci_dma_phys(st, dma.ep0_ring.as_ptr() as u64);
+        dma.ep0_ring[15] = XhciTrb {
+            param: ring_base,
+            status: 0,
+            control: (TRB_TYPE_LINK << 10) | (1 << 1) | st.xhci_ep0_cycle,
+        };
+        st.xhci_ep0_idx = 0;
+        st.xhci_ep0_cycle ^= 1;
+    }
     let setup_bytes: u64 = (bm_req as u64)
         | ((b_req as u64) << 8)
         | ((w_val as u64) << 16)
         | ((w_idx as u64) << 32)
         | ((w_len as u64) << 48);
     let trt = if w_len == 0 { 0u32 } else if is_in { 3u32 } else { 2u32 };
-    // Queue Setup Stage TRB
-    dma.cmd_ring[st.xhci_cmd_idx.min(30)] = XhciTrb {
+    let base_idx = st.xhci_ep0_idx;
+    dma.ep0_ring[base_idx] = XhciTrb {
         param: setup_bytes,
         status: 8,
-        control: (TRB_TYPE_SETUP << 10) | (1 << 6) | (trt << 16) | st.xhci_cmd_cycle,
+        control: (TRB_TYPE_SETUP << 10) | (1 << 6) | (trt << 16) | st.xhci_ep0_cycle,
     };
     if w_len > 0 {
         let dir_bit = if is_in { 1u32 << 16 } else { 0 };
-        let next = (st.xhci_cmd_idx + 1).min(30);
-        dma.cmd_ring[next] = XhciTrb {
-            param: dma.ctrl_buf.as_ptr() as u64,
+        let data_phys = xhci_dma_phys(st, dma.ctrl_buf.as_ptr() as u64);
+        dma.ep0_ring[base_idx + 1] = XhciTrb {
+            param: data_phys,
             status: w_len as u32,
-            control: (TRB_TYPE_DATA << 10) | dir_bit | st.xhci_cmd_cycle,
+            control: (TRB_TYPE_DATA << 10) | dir_bit | st.xhci_ep0_cycle,
         };
     }
-    let st_idx = (st.xhci_cmd_idx + if w_len > 0 { 2 } else { 1 }).min(30);
+    let st_idx = base_idx + if w_len > 0 { 2 } else { 1 };
     let dir_st = if w_len > 0 && is_in { 0u32 } else { 1u32 << 16 };
-    dma.cmd_ring[st_idx] = XhciTrb {
+    dma.ep0_ring[st_idx] = XhciTrb {
         param: 0,
         status: 0,
-        control: (TRB_TYPE_STATUS << 10) | dir_st | (1 << 5) | st.xhci_cmd_cycle,
+        control: (TRB_TYPE_STATUS << 10) | dir_st | (1 << 5) | st.xhci_ep0_cycle,
     };
-    st.xhci_cmd_idx = (st_idx + 1) % 31;
+    st.xhci_ep0_idx = st_idx + 1;
     let slot_db = st.xhci_dboff.saturating_add((st.xhci_usb_slot_id.max(1) as u64) * 4);
-    let _ = mmio_w32(st.xhci_mmio, st.xhci_mmio_size, slot_db, 1); // EP0 doorbell
+    let _ = mmio_w32(st.xhci_mmio, st.xhci_mmio_size, slot_db, 1);
 }
 
 fn xhci_init_controller(st: &mut HybridState) {
@@ -595,8 +849,10 @@ fn xhci_init_controller(st: &mut HybridState) {
     st.xhci_rtsoff = rtsoff;
     st.xhci_max_ports = ((hcsparams1 >> 24) & 0xFF).min(32);
 
+    // 0. Perform BIOS-to-OS USBLEGSUP ownership handoff before resetting controller.
+    xhci_handoff_bios(st);
+
     let op = cap_len;
-    // 1. Wait for CNR == 0
     let mut spin = 0u32;
     while spin < 10_000 {
         if (mmio_r32(st.xhci_mmio, st.xhci_mmio_size, op + XHCI_OP_USBSTS).unwrap_or(XHCI_STS_CNR) & XHCI_STS_CNR) == 0 {
@@ -604,7 +860,6 @@ fn xhci_init_controller(st: &mut HybridState) {
         }
         spin += 1;
     }
-    // 2. Halt controller (USBCMD.RS = 0)
     if let Some(cmd) = mmio_r32(st.xhci_mmio, st.xhci_mmio_size, op + XHCI_OP_USBCMD) {
         let _ = mmio_w32(st.xhci_mmio, st.xhci_mmio_size, op + XHCI_OP_USBCMD, cmd & !XHCI_CMD_RS);
     }
@@ -615,7 +870,6 @@ fn xhci_init_controller(st: &mut HybridState) {
         }
         spin += 1;
     }
-    // 3. Host Controller Reset (USBCMD.HCRST = 1)
     let _ = mmio_w32(st.xhci_mmio, st.xhci_mmio_size, op + XHCI_OP_USBCMD, XHCI_CMD_HCRST);
     spin = 0;
     while spin < 10_000 {
@@ -627,31 +881,47 @@ fn xhci_init_controller(st: &mut HybridState) {
         spin += 1;
     }
 
-    // 4. Program DCBAA, CRCR, ERSTBA, ERSTSZ, ERDP using non-null aligned static DMA ring
-    // SAFETY: Single driver owner initializing `XHCI_DMA` before setting `USBCMD.RS`.
-    let dma = unsafe { &mut *XHCI_DMA.0.get() };
+    // 4. Allocate verified physical DMA buffer from KSVC (fallback to aligned static DMA).
+    let mut dma_phys = 0u64;
+    let dma_ptr = KSVC.alloc_dma(core::mem::size_of::<XhciStaticDma>(), 64, &mut dma_phys);
+    if !dma_ptr.is_null() && dma_phys != 0 {
+        st.xhci_dma_virt_base = dma_ptr as u64;
+        st.xhci_dma_phys_base = dma_phys;
+        // SAFETY: Valid zero-initialized DMA pool allocation owned exclusively by this driver.
+        unsafe { core::ptr::write_bytes(dma_ptr, 0, core::mem::size_of::<XhciStaticDma>()) };
+    } else {
+        st.xhci_dma_virt_base = XHCI_DMA.0.get() as u64;
+        st.xhci_dma_phys_base = XHCI_DMA.0.get() as u64;
+    }
+
+    let dma = xhci_active_dma(st);
+    let dev_ctx_phys = xhci_dma_phys(st, dma.dev_ctx.as_ptr() as u64);
+    let evt_ring_phys = xhci_dma_phys(st, dma.evt_ring.as_ptr() as u64);
+    let dcbaa_phys = xhci_dma_phys(st, dma.dcbaa.as_ptr() as u64);
+    let cmd_ring_phys = xhci_dma_phys(st, dma.cmd_ring.as_ptr() as u64);
+    let erst_phys = xhci_dma_phys(st, dma.erst.as_ptr() as u64);
+
     dma.dcbaa[0] = 0;
-    dma.dcbaa[1] = dma.dev_ctx.as_ptr() as u64;
+    dma.dcbaa[1] = dev_ctx_phys;
     dma.erst[0] = XhciErstEntry {
-        ring_seg_base: dma.evt_ring.as_ptr() as u64,
+        ring_seg_base: evt_ring_phys,
         ring_seg_size: 64,
         _reserved: 0,
     };
-    st.xhci_dma_base = dma.ctrl_buf.as_ptr() as u64;
+    st.xhci_dma_base = xhci_dma_phys(st, dma.ctrl_buf.as_ptr() as u64);
     st.xhci_dma_len = dma.ctrl_buf.len();
 
     let max_slots = (hcsparams1 & 0xFF).clamp(1, 31);
     let _ = mmio_w32(st.xhci_mmio, st.xhci_mmio_size, op + XHCI_OP_CONFIG, max_slots);
-    let _ = mmio_w64(st.xhci_mmio, st.xhci_mmio_size, op + XHCI_OP_DCBAAP, dma.dcbaa.as_ptr() as u64);
-    let _ = mmio_w64(st.xhci_mmio, st.xhci_mmio_size, op + XHCI_OP_CRCR, (dma.cmd_ring.as_ptr() as u64) | 1);
+    let _ = mmio_w64(st.xhci_mmio, st.xhci_mmio_size, op + XHCI_OP_DCBAAP, dcbaa_phys);
+    let _ = mmio_w64(st.xhci_mmio, st.xhci_mmio_size, op + XHCI_OP_CRCR, cmd_ring_phys | 1);
 
     let rt_i0 = rtsoff.saturating_add(0x20);
-    let _ = mmio_w32(st.xhci_mmio, st.xhci_mmio_size, rt_i0 + 0x08, 1); // ERSTSZ = 1
-    let _ = mmio_w64(st.xhci_mmio, st.xhci_mmio_size, rt_i0 + 0x18, (dma.evt_ring.as_ptr() as u64) | (1 << 3)); // ERDP
-    let _ = mmio_w64(st.xhci_mmio, st.xhci_mmio_size, rt_i0 + 0x10, dma.erst.as_ptr() as u64); // ERSTBA
-    let _ = mmio_w32(st.xhci_mmio, st.xhci_mmio_size, rt_i0 + 0x00, 0x03); // IMAN IP|IE
+    let _ = mmio_w32(st.xhci_mmio, st.xhci_mmio_size, rt_i0 + 0x08, 1);
+    let _ = mmio_w64(st.xhci_mmio, st.xhci_mmio_size, rt_i0 + 0x18, evt_ring_phys | (1 << 3));
+    let _ = mmio_w64(st.xhci_mmio, st.xhci_mmio_size, rt_i0 + 0x10, erst_phys);
+    let _ = mmio_w32(st.xhci_mmio, st.xhci_mmio_size, rt_i0 + 0x00, 0x03);
 
-    // 5. Start controller (RS | INTE)
     let _ = mmio_w32(st.xhci_mmio, st.xhci_mmio_size, op + XHCI_OP_USBCMD, XHCI_CMD_RS | XHCI_CMD_INTE);
     st.xhci_initialized = true;
 }
@@ -665,25 +935,88 @@ fn xhci_enumerate_port(st: &mut HybridState, port_idx: u32) {
         return;
     }
     if (ps & XHCI_PORTSC_PED) == 0 {
-        // Issue port reset while preserving PP (bit 9) and avoiding RW1C clears
         let _ = mmio_w32(st.xhci_mmio, st.xhci_mmio_size, portsc_off, (ps & !0x00FE_0000) | XHCI_PORTSC_PR);
+        let mut spin = 0u32;
+        while spin < 20_000 {
+            if (mmio_r32(st.xhci_mmio, st.xhci_mmio_size, portsc_off).unwrap_or(0) & XHCI_PORTSC_PR) == 0 {
+                break;
+            }
+            core::hint::spin_loop();
+            spin += 1;
+        }
     }
-    // SAFETY: Single driver owner issuing enumeration commands on `XHCI_DMA`.
-    let dma = unsafe { &mut *XHCI_DMA.0.get() };
+    let ps_now = mmio_r32(st.xhci_mmio, st.xhci_mmio_size, portsc_off).unwrap_or(ps);
+    let speed = (ps_now >> 10) & 0x0F;
+    let ep0_mps: u32 = match speed {
+        2 => 8,   // Low-Speed
+        1 | 3 => 64, // Full/High-Speed
+        _ => 512, // SuperSpeed+
+    };
+
+    let dma = xhci_active_dma(st);
     xhci_push_cmd(st, dma, 0, 0, TRB_TYPE_ENABLE_SLOT);
-    st.xhci_usb_slot_id = 1;
-    // Address Device TRB pointing to valid aligned Input Context
-    xhci_push_cmd(st, dma, dma.input_ctx.as_ptr() as u64, (st.xhci_usb_slot_id as u32) << 24, TRB_TYPE_ADDRESS_DEV);
-    // GET_DESCRIPTOR (Device, 18 bytes)
+    let slot_id = xhci_wait_cmd_completion(st, dma).unwrap_or(1).max(1);
+    st.xhci_usb_slot_id = slot_id;
+    let dev_ctx_phys = xhci_dma_phys(st, dma.dev_ctx.as_ptr() as u64);
+    dma.dcbaa[slot_id as usize] = dev_ctx_phys;
+
+    // Populate Input Context (Control Context @ 0, Slot Context @ 8, EP0 Context @ 16).
+    let ep0_phys = xhci_dma_phys(st, dma.ep0_ring.as_ptr() as u64);
+    dma.input_ctx = [0u32; 64];
+    dma.input_ctx[1] = (1 << 0) | (1 << 1); // Add Slot Context (A0) + EP0 Context (A1)
+    // Slot Context: Context Entries = 1, Speed
+    dma.input_ctx[8] = (1 << 27) | (speed << 20);
+    // Slot Context: Root Hub Port Number (1-based)
+    dma.input_ctx[9] = (port_idx + 1) << 16;
+    // EP0 Control Context: EP Type = 4 (Control Bidir), CErr = 3, Max Packet Size
+    dma.input_ctx[17] = (3 << 1) | (4 << 3) | (ep0_mps << 16);
+    dma.input_ctx[18] = ((ep0_phys & !0x0F) as u32) | 1; // TR Dequeue Low | DCS=1
+    dma.input_ctx[19] = (ep0_phys >> 32) as u32;
+    dma.input_ctx[20] = 8; // Avg TRB Length
+
+    let input_ctx_phys = xhci_dma_phys(st, dma.input_ctx.as_ptr() as u64);
+    xhci_push_cmd(st, dma, input_ctx_phys, (slot_id as u32) << 24, TRB_TYPE_ADDRESS_DEV);
+    let _ = xhci_wait_cmd_completion(st, dma);
+
+    // Enumerate Device Descriptor, Configuration, Boot Protocol, Idle, and HID Report Descriptor.
     xhci_ctrl_setup(st, dma, 0x80, 0x06, 0x0100, 0, 18, true);
-    // SET_CONFIGURATION (1)
     xhci_ctrl_setup(st, dma, 0x00, 0x09, 1, 0, 0, false);
-    // SET_PROTOCOL (Boot = 0)
     xhci_ctrl_setup(st, dma, 0x21, 0x0B, 0, 0, 0, false);
-    // SET_IDLE (0)
     xhci_ctrl_setup(st, dma, 0x21, 0x0A, 0, 0, 0, false);
-    // Queue Interrupt IN Normal TRB into valid static DMA report buffer
-    xhci_push_cmd(st, dma, dma.kbd_report.as_ptr() as u64, 8, TRB_TYPE_NORMAL);
+    xhci_ctrl_setup(st, dma, 0x81, 0x06, 0x2200, 0, 64, true);
+    let desc_len = 64usize.min(dma.ctrl_buf.len());
+    dma.report_desc[..desc_len].copy_from_slice(&dma.ctrl_buf[..desc_len]);
+    let hid_info = parse_hid_report_desc(&dma.report_desc[..desc_len]);
+    if hid_info.valid {
+        st.xhci_hid_abs = hid_info.is_absolute;
+    }
+
+    // Configure Interrupt IN Endpoint 1 (DCI = 3) with dedicated `intr_ring`.
+    let intr_phys = xhci_dma_phys(st, dma.intr_ring.as_ptr() as u64);
+    dma.input_ctx = [0u32; 64];
+    dma.input_ctx[1] = (1 << 0) | (1 << 3); // Add Slot Context + EP1 IN (DCI 3)
+    dma.input_ctx[8] = (3 << 27) | (speed << 20);
+    dma.input_ctx[9] = (port_idx + 1) << 16;
+    // EP1 IN Context at dword offset 8 * 4 = 32: EP Type = 7 (Interrupt IN), CErr = 3, MPS = 8
+    dma.input_ctx[32] = 6 << 16; // Interval = 6 (8ms)
+    dma.input_ctx[33] = (3 << 1) | (7 << 3) | (8 << 16);
+    dma.input_ctx[34] = ((intr_phys & !0x0F) as u32) | 1;
+    dma.input_ctx[35] = (intr_phys >> 32) as u32;
+    dma.input_ctx[36] = 8 | (8 << 16);
+    xhci_push_cmd(st, dma, input_ctx_phys, (slot_id as u32) << 24, TRB_TYPE_CONFIG_EP);
+    let _ = xhci_wait_cmd_completion(st, dma);
+
+    // Queue Interrupt IN Normal TRB on `intr_ring` and ring EP1 IN doorbell (DCI = 3).
+    let kbd_phys = xhci_dma_phys(st, dma.kbd_report.as_ptr() as u64);
+    let ir_idx = st.xhci_intr_idx;
+    dma.intr_ring[ir_idx] = XhciTrb {
+        param: kbd_phys,
+        status: 8,
+        control: (TRB_TYPE_NORMAL << 10) | (1 << 5) | st.xhci_intr_cycle,
+    };
+    st.xhci_intr_idx = (ir_idx + 1) % 15;
+    let slot_db = st.xhci_dboff.saturating_add((slot_id as u64) * 4);
+    let _ = mmio_w32(st.xhci_mmio, st.xhci_mmio_size, slot_db, 3);
     st.xhci_port_enumerated |= 1u32 << port_idx;
 }
 
@@ -808,8 +1141,7 @@ fn poll_xhci(st: &mut HybridState, ring: &SpscRing<IpcMessage, 64>, report_buf: 
     }
 
     // 2. Drain Event Ring Transfer/Command/PortChange TRBs
-    // SAFETY: Single driver polling context reading `XHCI_DMA.evt_ring`.
-    let dma = unsafe { &mut *XHCI_DMA.0.get() };
+    let dma = xhci_active_dma(st);
     let mut budget = 0usize;
     while budget < 16 {
         let idx = st.xhci_evt_idx;
@@ -860,10 +1192,12 @@ fn poll_xhci(st: &mut HybridState, ring: &SpscRing<IpcMessage, 64>, report_buf: 
         budget += 1;
     }
 
-    // Update ERDP if events were processed
+    // Update ERDP using verified physical DMA address if events were processed
     if budget > 0 {
         let rt_i0 = st.xhci_rtsoff.saturating_add(0x20);
-        let erdp = (dma.evt_ring.as_ptr() as u64).saturating_add((st.xhci_evt_idx * core::mem::size_of::<XhciTrb>()) as u64);
+        let erdp_virt = (dma.evt_ring.as_ptr() as u64)
+            .saturating_add((st.xhci_evt_idx * core::mem::size_of::<XhciTrb>()) as u64);
+        let erdp = xhci_dma_phys(st, erdp_virt);
         let _ = mmio_w64(st.xhci_mmio, st.xhci_mmio_size, rt_i0 + 0x18, erdp | (1 << 3));
     }
 
@@ -1214,54 +1548,105 @@ fn dw_i2c_wait_idle(base: u64, limit: u64) {
     }
 }
 
+fn dw_i2c_read_reg(base: u64, lim: u64, reg: u16, out: &mut [u8]) -> usize {
+    let reg_lo = (reg & 0xFF) as u32;
+    let reg_hi = ((reg >> 8) & 0xFF) as u32;
+    if dw_i2c_wait_tx(base, lim) { let _ = mmio_w32(base, lim, DW_IC_DATA_CMD, reg_lo); }
+    if dw_i2c_wait_tx(base, lim) { let _ = mmio_w32(base, lim, DW_IC_DATA_CMD, reg_hi); }
+    let mut i = 0usize;
+    while i < out.len() {
+        if dw_i2c_wait_tx(base, lim) {
+            let restart = if i == 0 { DW_DATA_RESTART } else { 0 };
+            let stop = if i + 1 == out.len() { DW_DATA_STOP } else { 0 };
+            let _ = mmio_w32(base, lim, DW_IC_DATA_CMD, DW_DATA_READ | restart | stop);
+        }
+        i += 1;
+    }
+    dw_i2c_wait_idle(base, lim);
+    let mut got = 0usize;
+    let mut wait = 0u32;
+    while got < out.len() && wait < 8192 {
+        if (mmio_r32(base, lim, DW_IC_STATUS).unwrap_or(0) & DW_STATUS_RFNE) != 0 {
+            out[got] = (mmio_r32(base, lim, DW_IC_DATA_CMD).unwrap_or(0) & 0xFF) as u8;
+            got += 1;
+        }
+        wait += 1;
+    }
+    got
+}
+
 fn dw_i2c_init_touchpad(st: &mut HybridState) {
     if !st.i2c_bound || st.i2c_initialized || st.i2c_mmio == 0 || st.i2c_slave_addr == 0 {
         return;
     }
     let base = st.i2c_mmio;
     let lim = st.i2c_mmio_size;
+    // Release LPSS/FCH private clock & host resets when held in reset state.
+    if lim >= DW_LPSS_PRV_RESETS + 4 {
+        if mmio_r32(base, lim, DW_LPSS_PRV_RESETS).unwrap_or(0x07) == 0 {
+            let _ = mmio_w32(base, lim, DW_LPSS_PRV_RESETS, 0x07);
+        }
+    }
     let _ = mmio_w32(base, lim, DW_IC_ENABLE, 0);
+    // Program Fast-Mode (400 kHz) SCL high/low counts for standard 100-133 MHz LPSS/FCH clocks.
+    let _ = mmio_w32(base, lim, DW_IC_FS_SCL_HCNT, 100);
+    let _ = mmio_w32(base, lim, DW_IC_FS_SCL_LCNT, 160);
     let _ = mmio_w32(base, lim, DW_IC_CON, DW_CON_INIT);
     let _ = mmio_w32(base, lim, DW_IC_TAR, (st.i2c_slave_addr & 0x03FF) as u32);
     let _ = mmio_r32(base, lim, DW_IC_CLR_INTR);
     let _ = mmio_w32(base, lim, DW_IC_ENABLE, 1);
 
-    // Read HID-over-I2C descriptor register (write 2-byte LE reg addr, read 4 bytes header)
-    let reg_lo = (st.i2c_hid_descr_addr & 0xFF) as u32;
-    let reg_hi = ((st.i2c_hid_descr_addr >> 8) & 0xFF) as u32;
-    if dw_i2c_wait_tx(base, lim) { let _ = mmio_w32(base, lim, DW_IC_DATA_CMD, reg_lo); }
-    if dw_i2c_wait_tx(base, lim) { let _ = mmio_w32(base, lim, DW_IC_DATA_CMD, reg_hi); }
-    let mut i = 0u32;
-    while i < 8 {
-        if dw_i2c_wait_tx(base, lim) {
-            let stop = if i == 7 { DW_DATA_STOP } else { 0 };
-            let _ = mmio_w32(base, lim, DW_IC_DATA_CMD, DW_DATA_READ | stop);
+    // Read HID-over-I2C descriptor (18 bytes covers report desc, input reg/len, and command reg).
+    let mut hdr = [0u8; 18];
+    let got = dw_i2c_read_reg(base, lim, st.i2c_hid_descr_addr, &mut hdr);
+    if got >= 12 {
+        let rep_desc_len = u16::from_le_bytes([hdr[4], hdr[5]]);
+        let rep_desc_reg = u16::from_le_bytes([hdr[6], hdr[7]]);
+        let input_reg = u16::from_le_bytes([hdr[8], hdr[9]]);
+        let max_input_len = u16::from_le_bytes([hdr[10], hdr[11]]);
+        if rep_desc_len > 0 {
+            st.i2c_report_desc_len = rep_desc_len.min(64);
         }
-        i += 1;
-    }
-    dw_i2c_wait_idle(base, lim);
-    let mut hdr = [0u8; 8];
-    let mut got = 0usize;
-    let mut wait = 0u32;
-    while got < 8 && wait < 4096 {
-        if (mmio_r32(base, lim, DW_IC_STATUS).unwrap_or(0) & DW_STATUS_RFNE) != 0 {
-            hdr[got] = (mmio_r32(base, lim, DW_IC_DATA_CMD).unwrap_or(0) & 0xFF) as u8;
-            got += 1;
-        }
-        wait += 1;
-    }
-    if got >= 8 {
-        let input_len = u16::from_le_bytes([hdr[4], hdr[5]]);
-        let input_reg = u16::from_le_bytes([hdr[6], hdr[7]]);
-        if input_len >= 4 && input_len <= 32 {
-            st.i2c_input_len = input_len;
+        if rep_desc_reg != 0 {
+            st.i2c_report_desc_reg = rep_desc_reg;
         }
         if input_reg != 0 {
             st.i2c_input_reg = input_reg;
         }
+        if max_input_len >= 4 && max_input_len <= 32 {
+            st.i2c_input_len = max_input_len;
+        }
     }
-    // Send HID-over-I2C SET_POWER(ON) (opcode 0x0800 -> command reg 0x0022/0x0005)
-    let pwr_cmd: [u8; 4] = [0x05, 0x00, 0x00, 0x08];
+    if got >= 18 {
+        let cmd_reg = u16::from_le_bytes([hdr[16], hdr[17]]);
+        if cmd_reg != 0 {
+            st.i2c_cmd_reg = cmd_reg;
+        }
+    }
+
+    // Fetch and parse HID Report Descriptor to distinguish relative mouse vs absolute touchpad/touchscreen.
+    if st.i2c_report_desc_len > 0 && st.i2c_report_desc_reg != 0 {
+        let mut rdesc = [0u8; 64];
+        let want = (st.i2c_report_desc_len as usize).min(rdesc.len());
+        let rgot = dw_i2c_read_reg(base, lim, st.i2c_report_desc_reg, &mut rdesc[..want]);
+        if rgot >= 6 {
+            let info = parse_hid_report_desc(&rdesc[..rgot]);
+            if info.valid {
+                st.i2c_hid_abs = info.is_absolute;
+                if info.x_max > 0 {
+                    st.i2c_abs_x_max = info.x_max;
+                }
+                if info.y_max > 0 {
+                    st.i2c_abs_y_max = info.y_max;
+                }
+            }
+        }
+    }
+
+    // Send HID-over-I2C SET_POWER(ON) (opcode 0x0800 -> command register).
+    let cmd_lo = (st.i2c_cmd_reg & 0xFF) as u8;
+    let cmd_hi = ((st.i2c_cmd_reg >> 8) & 0xFF) as u8;
+    let pwr_cmd: [u8; 4] = [cmd_lo, cmd_hi, 0x00, 0x08];
     for (idx, &b) in pwr_cmd.iter().enumerate() {
         if dw_i2c_wait_tx(base, lim) {
             let stop = if idx + 1 == pwr_cmd.len() { DW_DATA_STOP } else { 0 };
@@ -1282,8 +1667,7 @@ fn poll_i2c_touchpad(st: &mut HybridState, ring: &SpscRing<IpcMessage, 64>, gen:
     let lim = st.i2c_mmio_size;
     let rx_avail = mmio_r32(base, lim, DW_IC_RXFLR).unwrap_or(0) as usize;
     if rx_avail == 0 {
-        // Issue non-blocking report poll read request when bus idle
-        let want = (st.i2c_input_len as usize).clamp(4, 16);
+        let want = (st.i2c_input_len as usize).clamp(4, 32);
         let reg_lo = (st.i2c_input_reg & 0xFF) as u32;
         let reg_hi = ((st.i2c_input_reg >> 8) & 0xFF) as u32;
         if (mmio_r32(base, lim, DW_IC_STATUS).unwrap_or(0) & DW_STATUS_TFE) != 0 {
@@ -1291,8 +1675,9 @@ fn poll_i2c_touchpad(st: &mut HybridState, ring: &SpscRing<IpcMessage, 64>, gen:
             let _ = mmio_w32(base, lim, DW_IC_DATA_CMD, reg_hi);
             let mut k = 0usize;
             while k < want {
+                let restart = if k == 0 { DW_DATA_RESTART } else { 0 };
                 let stop = if k + 1 == want { DW_DATA_STOP } else { 0 };
-                let _ = mmio_w32(base, lim, DW_IC_DATA_CMD, DW_DATA_READ | stop);
+                let _ = mmio_w32(base, lim, DW_IC_DATA_CMD, DW_DATA_READ | restart | stop);
                 k += 1;
             }
         }
@@ -1309,21 +1694,51 @@ fn poll_i2c_touchpad(st: &mut HybridState, ring: &SpscRing<IpcMessage, 64>, gen:
         return 0;
     }
     let r = st.i2c_report_buf;
-    let btns = r[2] & 0x07;
-    let dx = (r[3] as i8) as i16;
-    let dy = (r[4] as i8) as i16;
-    let vscroll = (r[5] as i8) as i32;
     let tok = make_cap_token(st.i2c_cap_token, st.i2c_slot_id, 0x09, st.i2c_mmio, st.i2c_mmio_size, 0);
     let mut pushed = 0u32;
-    if dx != 0 || dy != 0 || btns != st.i2c_last_btns {
-        st.i2c_last_btns = btns;
-        st.i2c_last_x = dx;
-        st.i2c_last_y = dy;
-        pushed = pushed.saturating_add(push_mouse_event(ring, tok, HID_OP_TOUCHPAD, dx, dy, btns, gen));
-    }
-    if vscroll != 0 {
-        // Canonical Scroll ABI: vertical delta in arg1, horizontal in arg0
-        pushed = pushed.saturating_add(push_scroll_event(ring, tok, 0, vscroll, gen));
+    if st.i2c_hid_abs && read_n >= 8 {
+        // Precision touchpad / touchscreen absolute coordinate report (16-bit LE X/Y).
+        let btns = r[3] & 0x07;
+        let ax = u16::from_le_bytes([r[4], r[5]]);
+        let ay = u16::from_le_bytes([r[6], r[7]]);
+        let x_max = st.i2c_abs_x_max.max(1) as u32;
+        let y_max = st.i2c_abs_y_max.max(1) as u32;
+        let nx = ((ax as u32).min(x_max) * 32767 / x_max) as i16;
+        let ny = ((ay as u32).min(y_max) * 32767 / y_max) as i16;
+        if nx != st.i2c_last_x || ny != st.i2c_last_y || btns != st.i2c_last_btns {
+            st.i2c_last_btns = btns;
+            st.i2c_last_x = nx;
+            st.i2c_last_y = ny;
+            let mut msg = IpcMessage::empty();
+            msg.src_pid = 2;
+            msg.dst_pid = 3;
+            msg.opcode = HID_OP_TOUCHPAD;
+            msg.cap_slot = tok.slot_id;
+            msg.payload_crc = gen;
+            msg.token = tok;
+            msg.arg0 = nx as u16 as u64;
+            msg.arg1 = ny as u16 as u64;
+            msg.payload[0] = ((nx as u16) as u64)
+                | (((ny as u16) as u64) << 16)
+                | ((btns as u64) << 32);
+            if ring.push(msg).is_ok() {
+                pushed = pushed.saturating_add(1);
+            }
+        }
+    } else {
+        let btns = r[2] & 0x07;
+        let dx = (r[3] as i8) as i16;
+        let dy = (r[4] as i8) as i16;
+        let vscroll = (r[5] as i8) as i32;
+        if dx != 0 || dy != 0 || btns != st.i2c_last_btns {
+            st.i2c_last_btns = btns;
+            st.i2c_last_x = dx;
+            st.i2c_last_y = dy;
+            pushed = pushed.saturating_add(push_mouse_event(ring, tok, HID_OP_TOUCHPAD, dx, dy, btns, gen));
+        }
+        if vscroll != 0 {
+            pushed = pushed.saturating_add(push_scroll_event(ring, tok, 0, vscroll, gen));
+        }
     }
     pushed
 }

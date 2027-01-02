@@ -32,7 +32,7 @@ use core::ptr::{
     copy_nonoverlapping, null_mut, read_unaligned, read_volatile, write_bytes, write_unaligned,
     write_volatile,
 };
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use synth::{SynthEntryFn, SynthOps, SynthRuntimeCtx};
 
 type Status = usize;
@@ -198,6 +198,22 @@ struct EfiBootServices {
 }
 
 #[repr(C)]
+struct EfiRuntimeServices {
+    hdr: EfiTableHeader,
+    get_time: *const c_void,
+    set_time: *const c_void,
+    get_wakeup_time: *const c_void,
+    set_wakeup_time: *const c_void,
+    set_virtual_address_map: *const c_void,
+    convert_pointer: *const c_void,
+    get_variable: *const c_void,
+    get_next_variable_name: *const c_void,
+    set_variable: *const c_void,
+    get_next_high_monotonic_count: *const c_void,
+    reset_system: *const c_void,
+}
+
+#[repr(C)]
 struct EfiSystemTable {
     hdr: EfiTableHeader,
     firmware_vendor: *const u16,
@@ -209,7 +225,7 @@ struct EfiSystemTable {
     con_out: *mut EfiSimpleTextOutput,
     standard_error_handle: Handle,
     std_err: *mut EfiSimpleTextOutput,
-    runtime_services: *mut c_void,
+    runtime_services: *mut EfiRuntimeServices,
     boot_services: *mut EfiBootServices,
     number_of_table_entries: usize,
     configuration_table: *const EfiConfigurationTable,
@@ -397,6 +413,125 @@ const DIAG_WHITE: u32 = 0x00FF_FFFF;   // Sub-step 5: immediately before calling
 static DIAG_FB_BASE: StaticCell<u64> = StaticCell(UnsafeCell::new(0));
 static DIAG_FB_STRIDE: StaticCell<u32> = StaticCell(UnsafeCell::new(0));
 static DIAG_FB_SIZE: StaticCell<u64> = StaticCell(UnsafeCell::new(0));
+static UEFI_RESET_SYSTEM_PTR: AtomicU64 = AtomicU64::new(0);
+static ABI_CONTRACT_VALID: AtomicBool = AtomicBool::new(false);
+static ABI_CONTRACT_STRUCTS: AtomicU32 = AtomicU32::new(0);
+
+const ABI9_MAGIC: [u8; 4] = *b"ABI9";
+
+fn read_u16_le(buf: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([buf[off], buf[off + 1]])
+}
+
+fn read_u32_le(buf: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+fn read_u64_le(buf: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes([
+        buf[off],
+        buf[off + 1],
+        buf[off + 2],
+        buf[off + 3],
+        buf[off + 4],
+        buf[off + 5],
+        buf[off + 6],
+        buf[off + 7],
+    ])
+}
+
+fn verify_abi9_contract(data: &[u8]) -> bool {
+    if data.len() < 64 {
+        return false;
+    }
+    if data[0..4] != ABI9_MAGIC {
+        return false;
+    }
+    let ver = read_u32_le(data, 4);
+    let hdr_sz = read_u32_le(data, 8);
+    let cnt = read_u32_le(data, 12);
+    let ent_sz = read_u32_le(data, 16);
+    let pay_sz = read_u32_le(data, 20);
+    let pay_crc = read_u32_le(data, 24);
+    let isa_mask = read_u64_le(data, 28);
+    let total_sz = read_u64_le(data, 36);
+    let hdr_crc = read_u32_le(data, 60);
+    if ver != 9 || hdr_sz != 64 || ent_sz != 40 || isa_mask != 0x7 {
+        return false;
+    }
+    if (total_sz as usize) != data.len()
+        || (pay_sz as usize) != (cnt as usize).saturating_mul(ent_sz as usize)
+        || 64usize.saturating_add(pay_sz as usize) != data.len()
+    {
+        return false;
+    }
+    if ieee_crc32(&data[0..60]) != hdr_crc || ieee_crc32(&data[64..]) != pay_crc {
+        return false;
+    }
+    let required: [(&[u8], usize); 11] = [
+        (b"SavedHardwareProfile", core::mem::size_of::<SavedHardwareProfile>()),
+        (b"BootHandoff", core::mem::size_of::<BootHandoff>()),
+        (b"DriverAbiRequest", core::mem::size_of::<DriverAbiRequest>()),
+        (b"OsAbiRequest", core::mem::size_of::<OsAbiRequest>()),
+        (b"GuiAbiHandshake", core::mem::size_of::<GuiAbiHandshake>()),
+        (b"KernelServiceVTable", core::mem::size_of::<KernelServiceVTable>()),
+        (b"FbInfo", core::mem::size_of::<FbInfo>()),
+        (b"BlockDeviceOps", core::mem::size_of::<BlockDeviceOps>()),
+        (b"NetDeviceOps", core::mem::size_of::<NetDeviceOps>()),
+        (b"AudioDeviceOps", core::mem::size_of::<AudioDeviceOps>()),
+        (b"PowerDeviceOps", core::mem::size_of::<PowerDeviceOps>()),
+    ];
+    let mut matched = 0usize;
+    let mut i = 0usize;
+    while i < cnt as usize {
+        let base = 64 + i * 40;
+        let name_raw = &data[base..base + 24];
+        let mut nlen = 0usize;
+        while nlen < 24 && name_raw[nlen] != 0 {
+            nlen += 1;
+        }
+        let sz = read_u32_le(data, base + 24) as usize;
+        let ent_ver = read_u16_le(data, base + 34);
+        let name_crc = read_u32_le(data, base + 36);
+        if ent_ver != 9 || ieee_crc32(name_raw) != name_crc {
+            return false;
+        }
+        let mut r = 0usize;
+        while r < required.len() {
+            if &name_raw[..nlen] == required[r].0 {
+                if sz != required[r].1 {
+                    return false;
+                }
+                matched += 1;
+                break;
+            }
+            r += 1;
+        }
+        i += 1;
+    }
+    if matched != required.len() {
+        return false;
+    }
+    ABI_CONTRACT_STRUCTS.store(cnt, Ordering::Release);
+    ABI_CONTRACT_VALID.store(true, Ordering::Release);
+    true
+}
+
+fn pack_gop_pixel_format(info: &EfiGopModeInfo) -> u32 {
+    match info.pixel_format {
+        0 | 1 | 3 => info.pixel_format,
+        2 => {
+            let r_mask = read_u32_le(&info._pixel_info, 0);
+            let g_mask = read_u32_le(&info._pixel_info, 4);
+            let b_mask = read_u32_le(&info._pixel_info, 8);
+            let r_shift = if r_mask != 0 { r_mask.trailing_zeros() } else { 16 } & 0x1F;
+            let g_shift = if g_mask != 0 { g_mask.trailing_zeros() } else { 8 } & 0x1F;
+            let b_shift = if b_mask != 0 { b_mask.trailing_zeros() } else { 0 } & 0x1F;
+            0x8000_0000 | (r_shift << 16) | (g_shift << 8) | b_shift
+        }
+        _ => 1,
+    }
+}
 
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
@@ -725,6 +860,11 @@ static SUBSYS_NET_OPS: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut())
 static SUBSYS_AUDIO_OPS: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static SUBSYS_DISPLAY_OPS: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
 static SUBSYS_POWER_OPS: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+
+#[cfg(target_arch = "x86_64")]
+type SysvBlockReadSectorsFn = extern "sysv64" fn(*mut c_void, u64, u32, *mut u8, usize) -> i32;
+#[cfg(not(target_arch = "x86_64"))]
+type SysvBlockReadSectorsFn = extern "C" fn(*mut c_void, u64, u32, *mut u8, usize) -> i32;
 
 #[cfg(target_arch = "x86_64")]
 type SysvBlockWriteSectorsFn = extern "sysv64" fn(*mut c_void, u64, u32, *const u8, usize) -> i32;
@@ -1113,8 +1253,14 @@ fn ensure_ksvc_vtable() -> *const KernelServiceVTable {
             sleep_ns: unsafe { core::mem::transmute(ksvc_sleep_ns as usize) },
             klog: unsafe { core::mem::transmute(ksvc_klog as usize) },
             register_subsystem: unsafe { core::mem::transmute(ksvc_register_subsystem as usize) },
-            _reserved: [0; 4],
+            _reserved: [UEFI_RESET_SYSTEM_PTR.load(Ordering::Acquire), 0, 0, 0],
         };
+    } else {
+        let vt = unsafe { &mut *KSVC_VTABLE_STORAGE.0.get() };
+        let reset_fn = UEFI_RESET_SYSTEM_PTR.load(Ordering::Acquire);
+        if vt._reserved[0] == 0 && reset_fn != 0 {
+            vt._reserved[0] = reset_fn;
+        }
     }
     KSVC_VTABLE_STORAGE.0.get() as *const KernelServiceVTable
 }
@@ -1139,6 +1285,34 @@ static SMP_RUNQUEUE_LOAD: StaticCell<[u32; MAX_SMP_CORES]> = StaticCell(UnsafeCe
 // ---------------------------------------------------------------------------
 // Cross-Module Driver Block Bridge (OS -> Bootloader -> BlockDeviceOps / .adm)
 // ---------------------------------------------------------------------------
+
+#[cfg(target_arch = "x86_64")]
+extern "sysv64" fn block_read_bridge(tok: *const CapabilityToken, lba: u64, buf: *mut u8, len: usize) -> i32 {
+    block_read_bridge_impl(tok, lba, buf, len)
+}
+#[cfg(not(target_arch = "x86_64"))]
+extern "C" fn block_read_bridge(tok: *const CapabilityToken, lba: u64, buf: *mut u8, len: usize) -> i32 {
+    block_read_bridge_impl(tok, lba, buf, len)
+}
+
+fn block_read_bridge_impl(tok: *const CapabilityToken, lba: u64, buf: *mut u8, len: usize) -> i32 {
+    if tok.is_null() || buf.is_null() || len == 0 {
+        return -1;
+    }
+    let blk_ptr = SUBSYS_BLOCK_OPS.load(Ordering::Acquire).cast::<BlockDeviceOps>();
+    if !blk_ptr.is_null() {
+        let ops = unsafe { &*blk_ptr };
+        if ops.validate_abi() == AbiStatus::Ok as i32 {
+            let sectors = ((len + 511) / 512).max(1) as u32;
+            let read_fn: SysvBlockReadSectorsFn = unsafe { core::mem::transmute(ops.read_sectors as usize) };
+            let rc = read_fn(ops.ctx, lba, sectors, buf, len);
+            if rc >= 0 {
+                return rc;
+            }
+        }
+    }
+    -2
+}
 
 #[cfg(target_arch = "x86_64")]
 extern "sysv64" fn block_write_bridge(tok: *const CapabilityToken, lba: u64, buf: *const u8, len: usize) -> i32 {
@@ -1458,7 +1632,9 @@ fn op_init_intc_timer_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
     ctx.steps_executed = ctx.steps_executed.saturating_add(1);
     let fb_base = unsafe { *DIAG_FB_BASE.0.get() }.max(ctx.handoff.fb.phys_addr);
     let fb_stride = unsafe { *DIAG_FB_STRIDE.0.get() }.max(ctx.handoff.fb.stride_pixels);
-    unsafe { diag_segment(fb_base, fb_stride, 5, 0, 6, DIAG_ORANGE) };
+    if ctx.gui_frame_seq == 0 {
+        unsafe { diag_segment(fb_base, fb_stride, 5, 0, 6, DIAG_ORANGE) };
+    }
     let intc = ctx.profile.intc_base;
     let tmr = ctx.profile.timer_base;
 
@@ -2210,7 +2386,9 @@ fn op_bind_drivers_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
     ctx.steps_executed = ctx.steps_executed.saturating_add(1);
     let fb_base = unsafe { *DIAG_FB_BASE.0.get() }.max(ctx.handoff.fb.phys_addr);
     let fb_stride = unsafe { *DIAG_FB_STRIDE.0.get() }.max(ctx.handoff.fb.stride_pixels);
-    unsafe { diag_segment(fb_base, fb_stride, 5, 1, 6, DIAG_AMBER) };
+    if ctx.gui_frame_seq == 0 {
+        unsafe { diag_segment(fb_base, fb_stride, 5, 1, 6, DIAG_AMBER) };
+    }
     let hybrid_entry = unsafe { (*DRV_HYBRID_INPUT_MOD.0.get()).entry };
     let usb_entry = unsafe { (*DRV_USB_MOD.0.get()).entry };
     let ps2_entry = unsafe { (*DRV_PS2_MOD.0.get()).entry };
@@ -2489,7 +2667,9 @@ fn op_handoff_os_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
     ctx.steps_executed = ctx.steps_executed.saturating_add(1);
     let fb_base = unsafe { *DIAG_FB_BASE.0.get() }.max(ctx.handoff.fb.phys_addr);
     let fb_stride = unsafe { *DIAG_FB_STRIDE.0.get() }.max(ctx.handoff.fb.stride_pixels);
-    unsafe { diag_segment(fb_base, fb_stride, 5, 3, 6, DIAG_SKY) };
+    if ctx.gui_frame_seq == 0 {
+        unsafe { diag_segment(fb_base, fb_stride, 5, 3, 6, DIAG_SKY) };
+    }
     if ctx.os_entry_addr != 0 {
         let storage_cap = unsafe { *STORAGE_CAP.0.get() };
         let entry: ModOsEntryFn = unsafe { core::mem::transmute(ctx.os_entry_addr) };
@@ -2510,6 +2690,13 @@ fn op_handoff_os_impl(ctx_ptr: *mut SynthRuntimeCtx) -> i32 {
             _reserved: 0,
         };
         let _ = entry(&mut init_req);
+
+        // Cold-boot load AFS24 superblock, AHWP9 profile, and AKNC9 cache via block_read_bridge.
+        let mut load_req = init_req;
+        load_req.op = OsAbiOp::Afs24Persist as u32;
+        load_req.block_write_addr = block_read_bridge as usize as u64;
+        load_req._reserved = 1;
+        let _ = entry(&mut load_req);
 
         let mut persist_req = init_req;
         persist_req.op = OsAbiOp::Afs24Persist as u32;
@@ -3168,6 +3355,14 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
     }
     PANIC_ST.store(st, Ordering::Release);
     BOOT_SERVICES_EXITED.store(false, Ordering::Release);
+    // Capture UEFI RuntimeServices.ResetSystem before ExitBootServices.
+    let rt_ptr = unsafe { (*st).runtime_services };
+    if !rt_ptr.is_null() {
+        let rst = unsafe { (*rt_ptr).reset_system };
+        if !rst.is_null() {
+            UEFI_RESET_SYSTEM_PTR.store(rst as usize as u64, Ordering::Release);
+        }
+    }
 
     puts(st, b"[AK v9.0] Self-Synthesizing AKB9-IR UEFI Bootstrapper\r\n");
     let (isa, isa_id) = active_isa();
@@ -3200,7 +3395,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
                 width: info.horizontal_resolution,
                 height: info.vertical_resolution,
                 stride_pixels: stride,
-                pixel_format: 32,
+                pixel_format: pack_gop_pixel_format(info),
             };
             unsafe {
                 *DIAG_FB_BASE.0.get() = ctx.handoff.fb.phys_addr;
@@ -3590,6 +3785,25 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, st: *mut EfiSystemTable) -
         b'l' as u16, b'e' as u16, b'm' as u16, b'a' as u16, b'n' as u16, b'a' as u16, b'g' as u16,
         b'e' as u16, b'r' as u16, b'.' as u16, b'a' as u16, b'e' as u16, b'p' as u16, 0,
     ];
+
+    const ABI_CONTRACT_PATH: [u16; 26] = [
+        b'\\' as u16, b's' as u16, b'y' as u16, b's' as u16, b't' as u16, b'e' as u16, b'm' as u16,
+        b'\\' as u16, b'a' as u16, b'b' as u16, b'a' as u16, b'n' as u16, b't' as u16, b'o' as u16,
+        b'-' as u16, b'k' as u16, b'e' as u16, b'r' as u16, b'n' as u16, b'e' as u16, b'l' as u16,
+        b'.' as u16, b'a' as u16, b'b' as u16, b'i' as u16, 0,
+    ];
+    if let Some((abi_ptr, abi_len)) = read_uefi_file(bs, root, ABI_CONTRACT_PATH.as_ptr()) {
+        // SAFETY: `read_uefi_file` returned a valid pool buffer of length `abi_len`.
+        let abi_slice = unsafe { core::slice::from_raw_parts(abi_ptr, abi_len) };
+        if verify_abi9_contract(abi_slice) {
+            puts(st, b"[ABI9 OK] Frozen abanto-kernel.abi verified\r\n");
+        } else {
+            puts(st, b"[ABI9 WARN] abanto-kernel.abi validation failed\r\n");
+        }
+        unsafe { let _ = ((*bs).free_pool)(abi_ptr); }
+    } else {
+        puts(st, b"[ABI9 WARN] \\system\\abanto-kernel.abi not found on ESP\r\n");
+    }
 
     puts(st, b"[S4.3] Preloading \\driver\\hybrid_input.adm\r\n");
     let hybrid_mod = preload_fat_module(bs, root, DRV_HYBRID_PATH.as_ptr(), ADM9_MAGIC, isa_id);

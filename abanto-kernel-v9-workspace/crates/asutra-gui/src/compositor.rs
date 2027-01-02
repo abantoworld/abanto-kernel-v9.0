@@ -362,6 +362,48 @@ pub fn init(fb: &FbInfo) {
 // ---------------------------------------------------------------------------
 
 #[inline]
+fn argb_to_fb_pixel(fb: &FbInfo, color: u32) -> u32 {
+    let r = (color >> 16) & 0xFF;
+    let g = (color >> 8) & 0xFF;
+    let b = color & 0xFF;
+    let fmt = fb.pixel_format;
+    if fmt == 0 {
+        // UEFI PixelRedGreenBlueReserved8BitPerColor (RGBX in memory on little-endian)
+        (b << 16) | (g << 8) | r
+    } else if (fmt & 0x8000_0000) != 0 {
+        // Packed UEFI BitMask shifts: bit31 | (r_shift<<16) | (g_shift<<8) | b_shift
+        let rs = (fmt >> 16) & 0x1F;
+        let gs = (fmt >> 8) & 0x1F;
+        let bs = fmt & 0x1F;
+        (r << rs) | (g << gs) | (b << bs)
+    } else {
+        // UEFI PixelBlueGreenRedReserved8BitPerColor (1) or legacy BGRX (32)
+        color & 0x00FF_FFFF
+    }
+}
+
+#[inline]
+fn fb_pixel_to_argb(fb: &FbInfo, raw: u32) -> u32 {
+    let fmt = fb.pixel_format;
+    if fmt == 0 {
+        let r = raw & 0xFF;
+        let g = (raw >> 8) & 0xFF;
+        let b = (raw >> 16) & 0xFF;
+        0xFF00_0000 | (r << 16) | (g << 8) | b
+    } else if (fmt & 0x8000_0000) != 0 {
+        let rs = (fmt >> 16) & 0x1F;
+        let gs = (fmt >> 8) & 0x1F;
+        let bs = fmt & 0x1F;
+        let r = (raw >> rs) & 0xFF;
+        let g = (raw >> gs) & 0xFF;
+        let b = (raw >> bs) & 0xFF;
+        0xFF00_0000 | (r << 16) | (g << 8) | b
+    } else {
+        0xFF00_0000 | (raw & 0x00FF_FFFF)
+    }
+}
+
+#[inline]
 fn get_pixel(fb: &FbInfo, x: i32, y: i32) -> u32 {
     if x < 0 || y < 0 || (x as u32) >= fb.width || (y as u32) >= fb.height {
         return 0xFF0B_1120;
@@ -371,7 +413,8 @@ fn get_pixel(fb: &FbInfo, x: i32, y: i32) -> u32 {
     if idx < max_px {
         let base = fb.phys_addr as *const u32;
         // SAFETY: Strictly bounded by `max_px` derived from kernel-granted `fb.size_bytes`.
-        unsafe { core::ptr::read_volatile(base.add(idx)) }
+        let raw = unsafe { core::ptr::read_volatile(base.add(idx)) };
+        fb_pixel_to_argb(fb, raw)
     } else {
         0xFF0B_1120
     }
@@ -387,7 +430,7 @@ fn put_pixel(fb: &FbInfo, x: i32, y: i32, color: u32) {
     if idx < max_px {
         let base = fb.phys_addr as *mut u32;
         // SAFETY: Strictly bounded by `max_px` derived from kernel-granted `fb.size_bytes`.
-        unsafe { core::ptr::write_volatile(base.add(idx), color & 0x00FF_FFFF) };
+        unsafe { core::ptr::write_volatile(base.add(idx), argb_to_fb_pixel(fb, color)) };
     }
 }
 
@@ -1418,28 +1461,30 @@ fn draw_window_chrome(fb: &FbInfo, win: &Window, st: &CompositorState, focused: 
         if focused {
             fill_rect_raw(fb, Rect::new(tb.x + 1, tb.y + 1, tb.w - 2, 2), st.personalize.theme.accent, 255);
         }
-        draw_text_fit(fb, win.rect.x + 10, win.rect.y + 9, win.rect.w - 64, win.title_bytes(), st.personalize.theme.text_fg);
+        let title_y = win.rect.y + (TITLE_H - 8) / 2;
+        draw_text_fit(fb, win.rect.x + 12, title_y, win.rect.w - 76, win.title_bytes(), st.personalize.theme.text_fg);
         let min_r = win.min_btn_rect();
         let max_r = win.max_btn_rect();
         let cls_r = win.close_btn_rect();
         fill_rounded_rect_raw(fb, min_r, 3, 0xFF31_363B, 240);
-        draw_text(fb, min_r.x + 3, min_r.y + 2, b"_", st.personalize.theme.text_muted, 1);
+        draw_text(fb, min_r.x + 3, min_r.y + 3, b"_", st.personalize.theme.text_muted, 1);
         fill_rounded_rect_raw(fb, max_r, 3, 0xFF31_363B, 240);
-        draw_text(fb, max_r.x + 3, max_r.y + 2, b"+", st.personalize.theme.text_muted, 1);
+        draw_text(fb, max_r.x + 3, max_r.y + 3, b"+", st.personalize.theme.text_muted, 1);
         fill_rounded_rect_raw(fb, cls_r, 3, if focused { 0xFFDA_4453 } else { 0xFF31_363B }, 240);
-        draw_text(fb, cls_r.x + 3, cls_r.y + 2, b"x", st.personalize.theme.text_fg, 1);
+        draw_text(fb, cls_r.x + 3, cls_r.y + 3, b"x", st.personalize.theme.text_fg, 1);
     } else {
-        draw_text_fit(fb, win.rect.x + 10, win.rect.y + 9, win.rect.w - 64, win.title_bytes(), COL_WHITE);
-        fill_rect_raw(fb, win.min_btn_rect(), COL_EMERALD, 255);
-        fill_rect_raw(fb, win.max_btn_rect(), COL_AMBER, 255);
-        fill_rect_raw(fb, win.close_btn_rect(), COL_MUTED_RED, 255);
+        let title_y = win.rect.y + (TITLE_H - 8) / 2;
+        draw_text_fit(fb, win.rect.x + 12, title_y, win.rect.w - 76, win.title_bytes(), COL_WHITE);
+        fill_rounded_rect_raw(fb, win.min_btn_rect(), 3, COL_EMERALD, 255);
+        fill_rounded_rect_raw(fb, win.max_btn_rect(), 3, COL_AMBER, 255);
+        fill_rounded_rect_raw(fb, win.close_btn_rect(), 3, COL_MUTED_RED, 255);
     }
 }
 
 fn draw_telemetry_window(fb: &FbInfo, win: &Window, tel: &KernelTelemetryView, st: &CompositorState, focused: bool) {
     draw_window_chrome(fb, win, st, focused);
     let lx = win.rect.x + 12;
-    let mut y = win.rect.y + 34;
+    let mut y = win.rect.y + TITLE_H + 8;
     let max_y = win.rect.bottom() - 10;
     let max_w = win.rect.w - 24;
     let mut lf = LineFmt::new();
@@ -1590,7 +1635,7 @@ fn draw_terminal_window(fb: &FbInfo, win: &Window, tel: &KernelTelemetryView, st
     }
     let lx = win.rect.x + 12;
     let max_w = win.rect.w - 24;
-    let mut y = win.rect.y + 34;
+    let mut y = win.rect.y + TITLE_H + 8;
     let mut lf = LineFmt::new();
 
     draw_text_fit(fb, lx, y, max_w, b"ASUTRA-GUI v9.0 -> Independent Core 03", COL_SKY);
@@ -1648,7 +1693,7 @@ fn draw_firefox_window(fb: &FbInfo, win: &Window, tel: &KernelTelemetryView, st:
     }
     let lx = win.rect.x + 12;
     let max_w = (win.rect.w - 24).max(20);
-    let mut y = win.rect.y + 34;
+    let mut y = win.rect.y + TITLE_H + 8;
 
     fill_rect_raw(fb, Rect::new(lx, y, max_w, 22), COL_CARD, 240);
     stroke_rect_raw(fb, Rect::new(lx, y, max_w, 22), COL_VIOLET);
@@ -1688,7 +1733,7 @@ fn draw_firefox_window(fb: &FbInfo, win: &Window, tel: &KernelTelemetryView, st:
 
 fn draw_personalize_window(fb: &FbInfo, win: &Window, st: &mut CompositorState, focused: bool) {
     draw_window_chrome(fb, win, st, focused);
-    let inner = Rect::new(win.rect.x + 8, win.rect.y + 32, win.rect.w - 16, win.rect.h - 40);
+    let inner = Rect::new(win.rect.x + 8, win.rect.y + TITLE_H + 6, win.rect.w - 16, win.rect.h - TITLE_H - 14);
     let xml = st.personalize.build_settings_xml();
     let theme = st.personalize.theme;
     let count = eval_xml_ui(xml, inner, &theme, &mut st.xml_actions, |node: XmlDrawNode<'_>| {
@@ -1732,7 +1777,7 @@ fn draw_trash_window(fb: &FbInfo, win: &Window, st: &CompositorState, focused: b
     draw_window_chrome(fb, win, st, focused);
     let lx = win.rect.x + 12;
     let max_w = win.rect.w - 24;
-    let mut y = win.rect.y + 34;
+    let mut y = win.rect.y + TITLE_H + 8;
 
     let mut lf = LineFmt::new();
     lf.push_bytes(b"abanto://trash  (");
@@ -1779,7 +1824,7 @@ fn draw_explorer_or_apm_window(fb: &FbInfo, win: &Window, st: &CompositorState, 
     draw_window_chrome(fb, win, st, focused);
     let lx = win.rect.x + 12;
     let max_w = win.rect.w - 24;
-    let mut y = win.rect.y + 34;
+    let mut y = win.rect.y + TITLE_H + 8;
 
     if win.kind == WindowKind::Explorer {
         if win.aep_slot >= 0 && blit_aep_surface(fb, win, win.aep_slot as usize) {

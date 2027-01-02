@@ -118,6 +118,16 @@ pub fn current_ecam_base() -> u64 {
     PCI_ECAM_BASE.load(Ordering::Acquire)
 }
 
+/// Safe fallback waking/resume entry address for S3 / PSCI / SBI suspend.
+#[no_mangle]
+pub extern "C" fn abanto_power_resume_trampoline() {
+    cpu_wait_low_power(false);
+}
+
+pub fn default_resume_vector() -> u64 {
+    abanto_power_resume_trampoline as usize as u64
+}
+
 /// Attempts power transition via UEFI Runtime Services `ResetSystem`.
 /// Returns `false` for `Sleep` (no UEFI reset type) or if firmware is unavailable/returns.
 pub fn try_uefi_reset(action: PowerAction, override_fn_addr: u64) -> bool {
@@ -448,9 +458,35 @@ pub fn execute_fallback_conduit(action: PowerAction, psci_conduit: u8) {
         let _ = psci_conduit;
         const SBI_SRST_EID: u64 = 0x5352_5354;
         const SBI_SRST_FID_SYSTEM_RESET: u64 = 0;
+        const SBI_SUSP_EID: u64 = 0x5355_5350;
+        const SBI_SUSP_FID_SYSTEM_SUSPEND: u64 = 0;
+        const SBI_SUSP_TYPE_RETENTIVE: u64 = 0;
+
+        if action == PowerAction::Sleep {
+            let resume_addr = default_resume_vector();
+            // SAFETY: Standard RISC-V SBI SUSP extension (`eid = 0x53555350`, `fid = 0`).
+            let err: isize;
+            unsafe {
+                core::arch::asm!(
+                    "ecall",
+                    inout("a0") SBI_SUSP_TYPE_RETENTIVE => err,
+                    in("a1") resume_addr,
+                    in("a2") 0u64,
+                    in("a6") SBI_SUSP_FID_SYSTEM_SUSPEND,
+                    in("a7") SBI_SUSP_EID,
+                    options(nomem, nostack),
+                );
+            }
+            if err < 0 {
+                cpu_wait_low_power(false);
+            }
+            return;
+        }
+
         let reset_type: u64 = match action {
-            PowerAction::PowerOff | PowerAction::Sleep => 0, // SHUTDOWN
-            PowerAction::Restart => 1,                       // COLD_REBOOT
+            PowerAction::PowerOff => 0, // SHUTDOWN
+            PowerAction::Restart => 1,  // COLD_REBOOT
+            PowerAction::Sleep => 0,
         };
         // SAFETY: Standard RISC-V SBI SRST extension (`eid = 0x53525354`, `fid = 0`).
         unsafe {

@@ -41,6 +41,7 @@ pub struct AcpiPowerPlan {
     pub slp_typa_s3: u16,
     pub slp_typb_s3: u16,
     pub ecam_base: u64,
+    pub facs_phys: u64,
     pub pm1a_cnt: GasRegister,
     pub pm1b_cnt: GasRegister,
     pub reset_reg: GasRegister,
@@ -61,6 +62,7 @@ impl AcpiPowerPlan {
             slp_typa_s3: 0,
             slp_typb_s3: 0,
             ecam_base: 0,
+            facs_phys: 0,
             pm1a_cnt: GasRegister::empty(),
             pm1b_cnt: GasRegister::empty(),
             reset_reg: GasRegister::empty(),
@@ -227,7 +229,15 @@ fn decode_aml_int(base: u64, len: usize, pos: usize) -> Option<(u16, usize)> {
     }
 }
 
-fn inspect_acpi_sdt(tbl: u64, fadt_out: &mut u64, ecam_out: &mut u64) {
+const MAX_ACPI_SSDTS: usize = 16;
+
+fn inspect_acpi_sdt(
+    tbl: u64,
+    fadt_out: &mut u64,
+    ecam_out: &mut u64,
+    ssdts: &mut [u64; MAX_ACPI_SSDTS],
+    ssdt_count: &mut usize,
+) {
     if tbl == 0 {
         return;
     }
@@ -243,7 +253,65 @@ fn inspect_acpi_sdt(tbl: u64, fadt_out: &mut u64, ecam_out: &mut u64) {
                 *ecam_out = base;
             }
         }
+    } else if sig == u32::from_le_bytes(*b"SSDT") && *ssdt_count < MAX_ACPI_SSDTS {
+        ssdts[*ssdt_count] = tbl;
+        *ssdt_count += 1;
     }
+}
+
+fn scan_aml_table_for_sleep(tbl_phys: u64, expected_sig: &[u8; 4], plan: &mut AcpiPowerPlan) {
+    if tbl_phys == 0 {
+        return;
+    }
+    // SAFETY: Table physical address came from checksummed FADT/XSDT/RSDT.
+    if unsafe { read_u32_unaligned(tbl_phys) } != u32::from_le_bytes(*expected_sig) {
+        return;
+    }
+    let tbl_len = unsafe { read_u32_unaligned(tbl_phys + 4) } as usize;
+    if tbl_len <= 36 || tbl_len > 0x0040_0000 || !verify_checksum(tbl_phys, tbl_len) {
+        return;
+    }
+    let aml_base = tbl_phys + 36;
+    let aml_len = tbl_len - 36;
+    if !plan.s5_valid {
+        if let Some((a, b)) = parse_aml_slp_object(aml_base, aml_len, b"_S5_") {
+            plan.s5_valid = true;
+            plan.slp_typa_s5 = a;
+            plan.slp_typb_s5 = b;
+        }
+    }
+    if !plan.s3_valid {
+        if let Some((a, b)) = parse_aml_slp_object(aml_base, aml_len, b"_S3_") {
+            plan.s3_valid = true;
+            plan.slp_typa_s3 = a;
+            plan.slp_typb_s3 = b;
+        }
+    }
+}
+
+/// Programs ACPI FACS `FIRMWARE_WAKING_VECTOR` (offset 12) and `X_FIRMWARE_WAKING_VECTOR` (offset 24).
+fn program_facs_waking_vector(facs_phys: u64, wake_addr: u64) -> bool {
+    if facs_phys == 0 {
+        return false;
+    }
+    // SAFETY: `facs_phys` validated from FADT FIRMWARE_CTRL / X_FIRMWARE_CTRL.
+    if unsafe { read_u32_unaligned(facs_phys) } != u32::from_le_bytes(*b"FACS") {
+        return false;
+    }
+    let facs_len = unsafe { read_u32_unaligned(facs_phys + 4) } as usize;
+    if facs_len < 32 {
+        return false;
+    }
+    unsafe {
+        if wake_addr <= 0x000F_FFFF {
+            core::ptr::write_unaligned((facs_phys + 12) as *mut u32, wake_addr as u32);
+        } else {
+            core::ptr::write_unaligned((facs_phys + 12) as *mut u32, 0u32);
+        }
+        core::ptr::write_unaligned((facs_phys + 24) as *mut u64, wake_addr);
+    }
+    core::sync::atomic::fence(Ordering::SeqCst);
+    true
 }
 
 pub fn discover_acpi_power_plan(rsdp_phys: u64) -> AcpiPowerPlan {
@@ -277,6 +345,8 @@ pub fn discover_acpi_power_plan(rsdp_phys: u64) -> AcpiPowerPlan {
 
     let mut fadt_phys = 0u64;
     let mut ecam_base = 0u64;
+    let mut ssdts = [0u64; MAX_ACPI_SSDTS];
+    let mut ssdt_count = 0usize;
     if xsdt_addr != 0 {
         let hdr_sig = unsafe { read_u32_unaligned(xsdt_addr) };
         let hdr_len = unsafe { read_u32_unaligned(xsdt_addr + 4) } as usize;
@@ -289,13 +359,13 @@ pub fn discover_acpi_power_plan(rsdp_phys: u64) -> AcpiPowerPlan {
             let mut i = 0usize;
             while i < count {
                 let tbl = unsafe { read_u64_unaligned(xsdt_addr + 36 + (i as u64) * 8) };
-                inspect_acpi_sdt(tbl, &mut fadt_phys, &mut ecam_base);
+                inspect_acpi_sdt(tbl, &mut fadt_phys, &mut ecam_base, &mut ssdts, &mut ssdt_count);
                 i += 1;
             }
         }
     }
 
-    if (fadt_phys == 0 || ecam_base == 0) && rsdt_addr != 0 {
+    if (fadt_phys == 0 || ecam_base == 0 || ssdt_count == 0) && rsdt_addr != 0 {
         let hdr_sig = unsafe { read_u32_unaligned(rsdt_addr) };
         let hdr_len = unsafe { read_u32_unaligned(rsdt_addr + 4) } as usize;
         if hdr_sig == u32::from_le_bytes(*b"RSDT")
@@ -307,7 +377,7 @@ pub fn discover_acpi_power_plan(rsdp_phys: u64) -> AcpiPowerPlan {
             let mut i = 0usize;
             while i < count {
                 let tbl = unsafe { read_u32_unaligned(rsdt_addr + 36 + (i as u64) * 4) } as u64;
-                inspect_acpi_sdt(tbl, &mut fadt_phys, &mut ecam_base);
+                inspect_acpi_sdt(tbl, &mut fadt_phys, &mut ecam_base, &mut ssdts, &mut ssdt_count);
                 i += 1;
             }
         }
@@ -363,6 +433,21 @@ pub fn discover_acpi_power_plan(rsdp_phys: u64) -> AcpiPowerPlan {
         plan.arm_boot_arch_valid = true;
     }
 
+    // FACS table pointer (ACPI spec: X_FIRMWARE_CTRL at offset 132, FIRMWARE_CTRL at offset 36).
+    let facs_phys = if fadt_len >= 140 {
+        let x_facs = unsafe { read_u64_unaligned(fadt_phys + 132) };
+        if x_facs != 0 {
+            x_facs
+        } else {
+            (unsafe { read_u32_unaligned(fadt_phys + 36) }) as u64
+        }
+    } else {
+        (unsafe { read_u32_unaligned(fadt_phys + 36) }) as u64
+    };
+    if facs_phys != 0 && unsafe { read_u32_unaligned(facs_phys) } == u32::from_le_bytes(*b"FACS") {
+        plan.facs_phys = facs_phys;
+    }
+
     // DSDT AML table (prefer X_DSDT at offset 140 if present).
     let dsdt_phys = if fadt_len >= 148 {
         let x_dsdt = unsafe { read_u64_unaligned(fadt_phys + 140) };
@@ -375,22 +460,13 @@ pub fn discover_acpi_power_plan(rsdp_phys: u64) -> AcpiPowerPlan {
         (unsafe { read_u32_unaligned(fadt_phys + 40) }) as u64
     };
 
-    if dsdt_phys != 0 && unsafe { read_u32_unaligned(dsdt_phys) } == u32::from_le_bytes(*b"DSDT") {
-        let dsdt_len = unsafe { read_u32_unaligned(dsdt_phys + 4) } as usize;
-        if dsdt_len > 36 && dsdt_len <= 0x0040_0000 && verify_checksum(dsdt_phys, dsdt_len) {
-            let aml_base = dsdt_phys + 36;
-            let aml_len = dsdt_len - 36;
-            if let Some((a, b)) = parse_aml_slp_object(aml_base, aml_len, b"_S5_") {
-                plan.s5_valid = true;
-                plan.slp_typa_s5 = a;
-                plan.slp_typb_s5 = b;
-            }
-            if let Some((a, b)) = parse_aml_slp_object(aml_base, aml_len, b"_S3_") {
-                plan.s3_valid = true;
-                plan.slp_typa_s3 = a;
-                plan.slp_typb_s3 = b;
-            }
-        }
+    scan_aml_table_for_sleep(dsdt_phys, b"DSDT", &mut plan);
+
+    // Scan all discovered SSDT tables as well (many OEMs define _S3_/_S5_ in SSDTs).
+    let mut s_idx = 0usize;
+    while s_idx < ssdt_count && (!plan.s5_valid || !plan.s3_valid) {
+        scan_aml_table_for_sleep(ssdts[s_idx], b"SSDT", &mut plan);
+        s_idx += 1;
     }
 
     plan
@@ -487,6 +563,10 @@ fn try_acpi_gas_transition(action: PowerAction, plan: &AcpiPowerPlan) -> bool {
         PowerAction::Sleep => {
             if !plan.s3_valid || !plan.pm1a_cnt.is_valid() {
                 return false;
+            }
+            if plan.facs_phys != 0 {
+                let wake_vec = platform_conduit::default_resume_vector();
+                let _ = program_facs_waking_vector(plan.facs_phys, wake_vec);
             }
             let val_a = (((plan.slp_typa_s3 & 0x07) << 10) | (1u16 << 13)) as u64;
             let ok_a = platform_conduit::write_gas_register(&plan.pm1a_cnt, val_a, 2, ecam);

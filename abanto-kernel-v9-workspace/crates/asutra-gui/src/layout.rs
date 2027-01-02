@@ -8,13 +8,81 @@ pub const TOPBAR_H: i32 = 30;
 pub const DOCK_H: i32 = 52;
 pub const WIN11_TASKBAR_H: i32 = 34;
 pub const BREEZE_PANEL_H: i32 = 44;
-pub const TITLE_H: i32 = 26;
+pub const TITLE_H: i32 = 30;
 pub const MIN_WIN_W: i32 = 260;
 pub const MIN_WIN_H: i32 = 160;
 pub const MAX_DOCK_ITEMS: usize = 10;
 pub const WIN11_PINNED_COUNT: usize = 8;
 pub const CORNER_RADIUS_DEFAULT: u8 = 6;
 pub const WORKSPACE_COUNT: usize = 4;
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+#[repr(u8)]
+pub enum FormFactor {
+    Mobile = 0,
+    Laptop = 1,
+    Desktop = 2,
+    Tv4k = 3,
+}
+
+impl FormFactor {
+    #[inline]
+    pub const fn from_width(screen_w: i32) -> Self {
+        if screen_w < 600 {
+            FormFactor::Mobile
+        } else if screen_w <= 1440 {
+            FormFactor::Laptop
+        } else if screen_w <= 2560 {
+            FormFactor::Desktop
+        } else {
+            FormFactor::Tv4k
+        }
+    }
+
+    #[inline]
+    pub const fn ui_scale(self) -> i32 {
+        match self {
+            FormFactor::Mobile => 1,
+            FormFactor::Laptop => 1,
+            FormFactor::Desktop => 1,
+            FormFactor::Tv4k => 2,
+        }
+    }
+
+    #[inline]
+    pub const fn topbar_h(self) -> i32 {
+        match self {
+            FormFactor::Mobile => 36,
+            FormFactor::Laptop => TOPBAR_H,
+            FormFactor::Desktop => TOPBAR_H + 2,
+            FormFactor::Tv4k => TOPBAR_H + 18,
+        }
+    }
+
+    #[inline]
+    pub const fn bottom_bar_h(self, paradigm: ShellParadigm) -> i32 {
+        let base = paradigm.bottom_inset();
+        if base == 0 {
+            return 0;
+        }
+        match self {
+            FormFactor::Mobile => base + 8,
+            FormFactor::Laptop => base,
+            FormFactor::Desktop => base + 4,
+            FormFactor::Tv4k => base + 20,
+        }
+    }
+
+    #[inline]
+    pub const fn pad(self) -> i32 {
+        match self {
+            FormFactor::Mobile => 6,
+            FormFactor::Laptop => 10,
+            FormFactor::Desktop => 14,
+            FormFactor::Tv4k => 24,
+        }
+    }
+}
 
 #[derive(Copy, Clone, Eq, PartialEq)]
 #[repr(C)]
@@ -375,8 +443,9 @@ pub fn breeze_clock_rect(screen_w: i32, screen_h: i32, panel_h: i32) -> Rect {
 
 #[inline]
 pub fn usable_desktop_rect(screen_w: i32, screen_h: i32, paradigm: ShellParadigm) -> Rect {
-    let top = paradigm.top_inset();
-    let bot = paradigm.bottom_inset();
+    let ff = FormFactor::from_width(screen_w);
+    let top = if paradigm.has_topbar() { ff.topbar_h() } else { 0 };
+    let bot = ff.bottom_bar_h(paradigm);
     Rect {
         x: 0,
         y: top,

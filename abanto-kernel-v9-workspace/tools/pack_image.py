@@ -8,6 +8,7 @@ GPT + FAT32 UEFI disk image containing:
   /EFI/BOOT/BOOTRISCV64.EFI
   /limine.conf
   /system/abanto-kernel.akb
+  /system/abanto-kernel.abi
   /system/abanto-os.aos
   /system/abanto-drivers.adm
   /system/asutra-gui.aui
@@ -39,6 +40,7 @@ from pathlib import Path
 from typing import Dict, List, Tuple
 
 AKB9_MAGIC = b"AKB9"
+ABI9_MAGIC = b"ABI9"
 ADM8_MAGIC = b"ADM8"
 AEP8_MAGIC = b"AEP8"
 AHWP9_MAGIC = b"AHWP9\x00\x00\x00"
@@ -643,7 +645,112 @@ def pack_image(root: Path, slices_dir: Path, out_path: Path) -> None:
         verify_fat_container(blob, magic, require_elf=all_real and require_elf)
         return blob
 
+    def build_abi9_contract() -> bytes:
+        """Exports the frozen #![no_std] C-ABI binary contract (`abanto-kernel.abi`)."""
+        # Keep strictly synchronized with const assertions in crates/abanto-abi/src/lib.rs.
+        frozen_structs = [
+            ("Akb9Header", 64, 64, 0x0001),
+            ("Akb9ArchSlice", 32, 8, 0x0002),
+            ("Akb9FatHeader", 128, 16, 0x0003),
+            ("Akb9IrHeader", 64, 4, 0x0004),
+            ("Akb9IrInst", 16, 8, 0x0005),
+            ("NativeCacheHeader", 32, 4, 0x0006),
+            ("Adm8Header", 64, 64, 0x0007),
+            ("Aep8Header", 64, 64, 0x0008),
+            ("CapabilityToken", 40, 8, 0x0009),
+            ("MmioBar", 24, 8, 0x000A),
+            ("FbInfo", 32, 8, 0x000B),
+            ("MemRegion", 24, 8, 0x000C),
+            ("BootModule", 24, 8, 0x000D),
+            ("PciSegmentDesc", 16, 8, 0x000E),
+            ("DeviceResource", 24, 8, 0x000F),
+            ("UniversalDevice", 248, 8, 0x0010),
+            ("AcpiTableSummary", 32, 8, 0x0011),
+            ("BootHandoff", 68016, 8, 0x0012),
+            ("HardwareNode", 208, 8, 0x0013),
+            ("SavedHardwareProfile", 13568, 64, 0x0014),
+            ("HotPlugEvent", 48, 8, 0x0015),
+            ("IpcMessage", 128, 64, 0x0016),
+            ("GuiSurfaceGrant", 80, 8, 0x0017),
+            ("TelemetryNodeSummary", 16, 8, 0x0018),
+            ("KernelTelemetryView", 352, 8, 0x0019),
+            ("GuiAbiHandshake", 448, 16, 0x001A),
+            ("DriverAbiRequest", 160, 8, 0x001B),
+            ("DeviceBarResource", 24, 8, 0x001C),
+            ("CpuTopologySummary", 48, 8, 0x001D),
+            ("UniversalDeviceSlot", 264, 8, 0x001E),
+            ("LiveDeviceRegistry", 192, 64, 0x001F),
+            ("OsAbiRequest", 96, 8, 0x0020),
+            ("VfsDirEntry", 48, 4, 0x0021),
+            ("VfsDirSnapshot", 1168, 4, 0x0022),
+            ("AppSurfaceGrant", 80, 8, 0x0023),
+            ("AppAbiRequest", 152, 8, 0x0024),
+            ("AbantoAbiVTable", 88, 8, 0x0025),
+            ("KernelServiceVTable", 96, 8, 0x0026),
+            ("BlockDeviceOps", 88, 8, 0x0027),
+            ("UsbHostOps", 80, 8, 0x0028),
+            ("HidInputOps", 72, 8, 0x0029),
+            ("NetDeviceOps", 88, 8, 0x002A),
+            ("AudioDeviceOps", 88, 8, 0x002B),
+            ("DisplayDeviceOps", 104, 8, 0x002C),
+            ("PowerDeviceOps", 120, 8, 0x002D),
+            ("DevIoctlRequest", 104, 8, 0x002E),
+            ("DriverHandle", 4, 4, 0x002F),
+            ("DriverSlotInfo", 72, 8, 0x0030),
+            ("OsAppEndpointDesc", 96, 8, 0x0031),
+            ("OsHotPlugBridge", 88, 8, 0x0032),
+        ]
+        abi_src = (root / "crates" / "abanto-abi" / "src" / "lib.rs").read_text(encoding="utf-8")
+        entries = bytearray()
+        for name, sz, al, tag in frozen_structs:
+            expected_assert = f"size_of::<{name}>() == {sz} && align_of::<{name}>() == {al}"
+            alt_assert = f"size_of::<driver_base::{name}>() == {sz} && align_of::<driver_base::{name}>() == {al}"
+            if expected_assert not in abi_src and alt_assert not in abi_src:
+                raise ValueError(f"ABI9 layout drift detected for {name}: expected {expected_assert}")
+            name_b = name.encode("ascii")[:24].ljust(24, b"\x00")
+            entries += struct.pack("<24sIIHHI", name_b, sz, al, tag, 9, crc32(name_b))
+        # Each ABI9 descriptor record is 40 bytes.
+        payload = bytes(entries)
+        payload_crc = crc32(payload)
+        abi_prefix = struct.pack(
+            "<4sIIIIIIQQ16s",
+            ABI9_MAGIC,        # magic = "ABI9"
+            9,                 # abi_version = 9
+            64,                # header_size = 64
+            len(frozen_structs),  # entry_count
+            40,                # entry_size
+            len(payload),      # payload_bytes
+            payload_crc,       # payload_crc32
+            0x0000_0000_0000_0007,  # isa_mask = x86_64|aarch64|riscv64
+            64 + len(payload), # total_bytes
+            b"ABANTO-ABI-V9.0\x00",
+        )
+        assert len(abi_prefix) == 60
+        hdr_crc = crc32(abi_prefix)
+        blob = abi_prefix + struct.pack("<I", hdr_crc) + payload
+        verify_abi9_contract(blob)
+        return blob
+
+    def verify_abi9_contract(data: bytes) -> None:
+        if len(data) < 64:
+            raise ValueError(f"ABI9 contract too small ({len(data)} bytes)")
+        magic, ver, hdr_sz, cnt, ent_sz, pay_sz, pay_crc, isa_mask, total_sz, _label, hdr_crc = struct.unpack_from(
+            "<4sIIIIIIQQ16sI", data, 0
+        )
+        if magic != ABI9_MAGIC or ver != 9 or hdr_sz != 64 or ent_sz != 40:
+            raise ValueError(f"Invalid ABI9 header: magic={magic!r} ver={ver} hdr={hdr_sz} ent={ent_sz}")
+        if total_sz != len(data) or pay_sz != cnt * ent_sz or 64 + pay_sz != len(data):
+            raise ValueError(f"ABI9 size mismatch: cnt={cnt} pay={pay_sz} total={total_sz} actual={len(data)}")
+        if crc32(data[:60]) != hdr_crc:
+            raise ValueError("ABI9 header CRC32 mismatch")
+        if crc32(data[64:]) != pay_crc:
+            raise ValueError("ABI9 payload CRC32 mismatch")
+        if isa_mask != 0x7:
+            raise ValueError(f"Unexpected ABI9 ISA mask: {isa_mask:#x}")
+        print(f"[ABI9 OK] Frozen binary ABI contract ({len(data)}B, structs={cnt}, crc={pay_crc:#010x})")
+
     akb_bytes = build_akb9_ir_kernel()
+    abi_bytes = build_abi9_contract()
     aos_bytes = build_universal(b"AOS9", "abanto-os", ".elf", b"AOS9-PRELINK", require_elf=True)
     adm_bytes = build_universal(b"ADM9", "abanto-drivers", ".elf", b"ADM9-PRELINK", require_elf=True)
     aui_bytes = build_universal(b"AUI9", "asutra-gui", ".elf", b"AUI9-PRELINK", require_elf=True)
@@ -662,6 +769,7 @@ def pack_image(root: Path, slices_dir: Path, out_path: Path) -> None:
     app_fm_bytes = build_universal(b"AEP9", "filemanager", ".elf", b"AEP9-FILEMGR", require_elf=True)
 
     (dist / "abanto-kernel.akb").write_bytes(akb_bytes)
+    (dist / "abanto-kernel.abi").write_bytes(abi_bytes)
     (dist / "abanto-os.aos").write_bytes(aos_bytes)
     (dist / "abanto-drivers.adm").write_bytes(adm_bytes)
     (dist / "asutra-gui.aui").write_bytes(aui_bytes)
@@ -679,6 +787,7 @@ def pack_image(root: Path, slices_dir: Path, out_path: Path) -> None:
 
     esp_files: List[Tuple[str, str, bytes]] = [
         ("system", "abanto-kernel.akb", akb_bytes),
+        ("system", "abanto-kernel.abi", abi_bytes),
         ("system", "abanto-os.aos", aos_bytes),
         ("system", "abanto-drivers.adm", adm_bytes),
         ("system", "asutra-gui.aui", aui_bytes),
