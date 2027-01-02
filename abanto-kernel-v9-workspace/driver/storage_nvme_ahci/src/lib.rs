@@ -98,6 +98,7 @@ struct StorageCtrlState {
     cmd_id: u16,
     ahci_port: u8,
     ahci_ready: u8,
+    quarantined: u8,
 }
 
 impl StorageCtrlState {
@@ -124,8 +125,104 @@ impl StorageCtrlState {
             cmd_id: 1,
             ahci_port: 0xFF,
             ahci_ready: 0,
+            quarantined: 0,
         }
     }
+}
+
+/// Architecture-neutral bounded polling deadline (wall-time budget + hard spin cap)
+/// so an absent, slow, or wedged controller can never stall boot or GUI rendering.
+struct PollDeadline {
+    start_ticks: u64,
+    budget_ticks: u64,
+    spins: u32,
+    max_spins: u32,
+}
+
+impl PollDeadline {
+    #[inline]
+    fn start_ms(ms: u64, max_spins: u32) -> Self {
+        let (now, budget) = hw_timer_budget(ms);
+        Self {
+            start_ticks: now,
+            budget_ticks: budget,
+            spins: 0,
+            max_spins,
+        }
+    }
+
+    #[inline]
+    fn step(&mut self) -> bool {
+        self.spins = self.spins.saturating_add(1);
+        if self.spins >= self.max_spins {
+            return false;
+        }
+        if self.budget_ticks != 0 && (self.spins & 0x3F) == 0 {
+            let now = hw_timer_now();
+            if now != self.start_ticks && now.wrapping_sub(self.start_ticks) >= self.budget_ticks {
+                return false;
+            }
+        }
+        core::hint::spin_loop();
+        true
+    }
+}
+
+#[inline]
+fn hw_timer_now() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let lo: u32;
+        let hi: u32;
+        // SAFETY: `rdtsc` is always available on x86_64 and has no memory side effects.
+        unsafe {
+            core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack, preserves_flags));
+        }
+        ((hi as u64) << 32) | (lo as u64)
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let v: u64;
+        // SAFETY: `cntvct_el0` is the standard ARMv8 virtual monotonic counter.
+        unsafe {
+            core::arch::asm!("mrs {}, cntvct_el0", out(reg) v, options(nomem, nostack, preserves_flags));
+        }
+        v
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        let v: u64;
+        // SAFETY: `time` CSR is the standard RISC-V monotonic timer.
+        unsafe {
+            core::arch::asm!("csrr {}, time", out(reg) v, options(nomem, nostack, preserves_flags));
+        }
+        v
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")))]
+    {
+        0
+    }
+}
+
+#[inline]
+fn hw_timer_budget(ms: u64) -> (u64, u64) {
+    let now = hw_timer_now();
+    #[cfg(target_arch = "aarch64")]
+    let budget = {
+        let freq: u64;
+        // SAFETY: `cntfrq_el0` holds the counter frequency in Hz on ARMv8.
+        unsafe {
+            core::arch::asm!("mrs {}, cntfrq_el0", out(reg) freq, options(nomem, nostack, preserves_flags));
+        }
+        if freq != 0 { (freq / 1000).max(1).saturating_mul(ms) } else { 0 }
+    };
+    #[cfg(target_arch = "x86_64")]
+    let budget = ms.saturating_mul(3_000_000); // ~3 GHz conservative TSC estimate
+    #[cfg(target_arch = "riscv64")]
+    let budget = ms.saturating_mul(50_000); // ~50 MHz conservative time CSR estimate
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")))]
+    let budget = 0;
+    (now, budget)
 }
 
 #[inline]
@@ -135,8 +232,8 @@ unsafe fn zero_region(ptr: *mut u8, len: usize) {
 }
 
 fn nvme_wait_ready(mmio: &MmioRegion, want_ready: bool) -> bool {
-    let mut spins = 0u32;
-    while spins < 200_000 {
+    let mut dl = PollDeadline::start_ms(50, 100_000);
+    loop {
         let Some(csts) = mmio.read_u32(NVME_CSTS) else {
             return false;
         };
@@ -150,10 +247,10 @@ fn nvme_wait_ready(mmio: &MmioRegion, want_ready: bool) -> bool {
         if (csts & (1 << 1)) != 0 {
             return false; // CFS fatal status
         }
-        core::hint::spin_loop();
-        spins += 1;
+        if !dl.step() {
+            return false;
+        }
     }
-    false
 }
 
 fn nvme_ring_sq_db(st: &StorageCtrlState, qid: u16, tail: u16) {
@@ -208,8 +305,8 @@ fn nvme_submit_and_poll(
     }
 
     let cqe_ptr = unsafe { st.dma_virt.add(cq_off + (cq_head as usize) * 16) };
-    let mut spins = 0u32;
-    while spins < 200_000 {
+    let mut dl = PollDeadline::start_ms(50, 100_000);
+    loop {
         let status_cid = unsafe { core::ptr::read_volatile(cqe_ptr.add(12).cast::<u32>()) };
         let phase = ((status_cid >> 16) & 1) as u8;
         if phase == cq_phase {
@@ -234,10 +331,11 @@ fn nvme_submit_and_poll(
             }
             return None;
         }
-        core::hint::spin_loop();
-        spins += 1;
+        if !dl.step() {
+            st.quarantined = 1;
+            return None;
+        }
     }
-    None
 }
 
 fn init_nvme_controller(st: &mut StorageCtrlState) -> bool {
@@ -326,26 +424,22 @@ fn ahci_stop_port(mmio: &MmioRegion, port_off: u64) {
     let mut cmd = mmio.read_u32(port_off + AHCI_PX_CMD).unwrap_or(0);
     cmd &= !((1 << 0) | (1 << 4)); // Clear ST & FRE
     let _ = mmio.write_u32(port_off + AHCI_PX_CMD, cmd);
-    let mut spins = 0u32;
-    while spins < 100_000 {
+    let mut dl = PollDeadline::start_ms(50, 50_000);
+    loop {
         let cur = mmio.read_u32(port_off + AHCI_PX_CMD).unwrap_or(0);
-        if (cur & ((1 << 14) | (1 << 15))) == 0 {
-            break; // FR=0, CR=0
+        if (cur & ((1 << 14) | (1 << 15))) == 0 || !dl.step() {
+            break; // FR=0, CR=0 or bounded timeout reached
         }
-        core::hint::spin_loop();
-        spins += 1;
     }
 }
 
 fn ahci_start_port(mmio: &MmioRegion, port_off: u64) {
-    let mut spins = 0u32;
-    while spins < 100_000 {
+    let mut dl = PollDeadline::start_ms(50, 50_000);
+    loop {
         let cur = mmio.read_u32(port_off + AHCI_PX_CMD).unwrap_or(0);
-        if (cur & (1 << 15)) == 0 {
+        if (cur & (1 << 15)) == 0 || !dl.step() {
             break;
         }
-        core::hint::spin_loop();
-        spins += 1;
     }
     let cmd = mmio.read_u32(port_off + AHCI_PX_CMD).unwrap_or(0);
     let _ = mmio.write_u32(port_off + AHCI_PX_CMD, cmd | (1 << 4) | (1 << 0)); // FRE | ST
@@ -433,8 +527,8 @@ fn ahci_rw_sectors(st: &mut StorageCtrlState, lba: u64, count: u32, is_write: bo
 
     core::sync::atomic::fence(Ordering::SeqCst);
     let _ = st.mmio.write_u32(po + AHCI_PX_CI, 1);
-    let mut spins = 0u32;
-    while spins < 200_000 {
+    let mut dl = PollDeadline::start_ms(50, 100_000);
+    loop {
         let ci = st.mmio.read_u32(po + AHCI_PX_CI).unwrap_or(1);
         let tfd = st.mmio.read_u32(po + AHCI_PX_TFD).unwrap_or(0);
         if (tfd & 0x01) != 0 {
@@ -443,10 +537,11 @@ fn ahci_rw_sectors(st: &mut StorageCtrlState, lba: u64, count: u32, is_write: bo
         if (ci & 1) == 0 {
             return true;
         }
-        core::hint::spin_loop();
-        spins += 1;
+        if !dl.step() {
+            st.quarantined = 1;
+            return false;
+        }
     }
-    false
 }
 
 struct SyncStorageSlots(UnsafeCell<[StorageCtrlState; MAX_DRIVER_SLOTS]>);
@@ -583,6 +678,9 @@ extern "C" fn blk_read_sectors(
     if st.token.active == 0 || !st.token.has_perm(CapPerm::MMIO_READ | CapPerm::DMA_SUBMIT) {
         return AbiStatus::MissingProfileOrCap as i32;
     }
+    if st.quarantined != 0 {
+        return AbiStatus::InvalidRingOrStorage as i32;
+    }
     let copy_len = need.min(8192);
     if st.nvme_ready != 0 && !st.dma_virt.is_null() {
         let prp1 = st.dma_phys + OFF_BOUNCE as u64;
@@ -630,6 +728,9 @@ extern "C" fn blk_write_sectors(
     };
     if st.token.active == 0 || !st.token.has_perm(CapPerm::MMIO_READ | CapPerm::DMA_SUBMIT) {
         return AbiStatus::MissingProfileOrCap as i32;
+    }
+    if st.quarantined != 0 {
+        return AbiStatus::InvalidRingOrStorage as i32;
     }
     // SAFETY: Caller supplies a valid contiguous payload of `buf_len` bytes.
     let bytes = unsafe { core::slice::from_raw_parts(buf_ptr, buf_len) };

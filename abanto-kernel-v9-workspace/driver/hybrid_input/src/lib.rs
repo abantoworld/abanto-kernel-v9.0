@@ -358,6 +358,10 @@ struct HybridState {
     // Global state
     heartbeat_sent: bool,
     profile_sync_pending: bool,
+    xhci_quarantined: bool,
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    ps2_quarantined: bool,
+    i2c_quarantined: bool,
 }
 
 impl HybridState {
@@ -424,7 +428,92 @@ impl HybridState {
             i2c_report_buf: [0; 32],
             heartbeat_sent: false,
             profile_sync_pending: false,
+            xhci_quarantined: false,
+            ps2_quarantined: false,
+            i2c_quarantined: false,
         }
+    }
+}
+
+struct PollDeadline {
+    start_ticks: u64,
+    budget_ticks: u64,
+    spins: u32,
+    max_spins: u32,
+}
+
+impl PollDeadline {
+    #[inline]
+    fn start_ms(ms: u64, max_spins: u32) -> Self {
+        let now = hw_timer_now();
+        #[cfg(target_arch = "aarch64")]
+        let budget = {
+            let freq: u64;
+            // SAFETY: `cntfrq_el0` reports the ARMv8 generic timer frequency in Hz.
+            unsafe {
+                core::arch::asm!("mrs {}, cntfrq_el0", out(reg) freq, options(nomem, nostack, preserves_flags));
+            }
+            if freq != 0 { (freq / 1000).max(1).saturating_mul(ms) } else { 0 }
+        };
+        #[cfg(target_arch = "x86_64")]
+        let budget = ms.saturating_mul(3_000_000);
+        #[cfg(target_arch = "riscv64")]
+        let budget = ms.saturating_mul(50_000);
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")))]
+        let budget = 0;
+        Self { start_ticks: now, budget_ticks: budget, spins: 0, max_spins }
+    }
+
+    #[inline]
+    fn step(&mut self) -> bool {
+        self.spins = self.spins.saturating_add(1);
+        if self.spins >= self.max_spins {
+            return false;
+        }
+        if self.budget_ticks != 0 && (self.spins & 0x3F) == 0 {
+            let now = hw_timer_now();
+            if now != self.start_ticks && now.wrapping_sub(self.start_ticks) >= self.budget_ticks {
+                return false;
+            }
+        }
+        core::hint::spin_loop();
+        true
+    }
+}
+
+#[inline]
+fn hw_timer_now() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let lo: u32;
+        let hi: u32;
+        // SAFETY: `rdtsc` is always available on x86_64.
+        unsafe {
+            core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack, preserves_flags));
+        }
+        ((hi as u64) << 32) | (lo as u64)
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let v: u64;
+        // SAFETY: `cntvct_el0` is the standard ARMv8 virtual monotonic counter.
+        unsafe {
+            core::arch::asm!("mrs {}, cntvct_el0", out(reg) v, options(nomem, nostack, preserves_flags));
+        }
+        v
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        let v: u64;
+        // SAFETY: `time` CSR is the standard RISC-V monotonic timer.
+        unsafe {
+            core::arch::asm!("csrr {}, time", out(reg) v, options(nomem, nostack, preserves_flags));
+        }
+        v
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")))]
+    {
+        0
     }
 }
 
@@ -693,16 +782,14 @@ fn xhci_handoff_bios(st: &HybridState) {
             break;
         };
         if (cap & 0xFF) == 1 {
-            // USBLEGSUP: set OS Owned Semaphore (bit 24), wait for BIOS Owned (bit 16) to clear.
+            // USBLEGSUP: set OS Owned Semaphore (bit 24), wait up to 50ms for BIOS Owned (bit 16) to clear.
             let _ = mmio_w32(st.xhci_mmio, st.xhci_mmio_size, cap_off, cap | (1 << 24));
-            let mut spin = 0u32;
-            while spin < 50_000 {
+            let mut dl = PollDeadline::start_ms(50, 50_000);
+            loop {
                 let cur = mmio_r32(st.xhci_mmio, st.xhci_mmio_size, cap_off).unwrap_or(0);
-                if (cur & (1 << 16)) == 0 {
+                if (cur & (1 << 16)) == 0 || !dl.step() {
                     break;
                 }
-                core::hint::spin_loop();
-                spin += 1;
             }
             // Clear legacy SMI enables in USBLEGCTLSTS (cap_off + 4).
             let _ = mmio_w32(st.xhci_mmio, st.xhci_mmio_size, cap_off + 4, 0);
@@ -718,8 +805,8 @@ fn xhci_handoff_bios(st: &HybridState) {
 }
 
 fn xhci_wait_cmd_completion(st: &mut HybridState, dma: &mut XhciStaticDma) -> Option<u8> {
-    let mut spin = 0u32;
-    while spin < 50_000 {
+    let mut dl = PollDeadline::start_ms(50, 50_000);
+    loop {
         let idx = st.xhci_evt_idx;
         let trb = dma.evt_ring[idx];
         if (trb.control & 1) == st.xhci_evt_cycle {
@@ -747,10 +834,10 @@ fn xhci_wait_cmd_completion(st: &mut HybridState, dma: &mut XhciStaticDma) -> Op
                 return None;
             }
         }
-        core::hint::spin_loop();
-        spin += 1;
+        if !dl.step() {
+            return None;
+        }
     }
-    None
 }
 
 fn xhci_push_cmd(st: &mut HybridState, dma: &mut XhciStaticDma, param: u64, status: u32, trb_type: u32) {
@@ -829,10 +916,11 @@ fn xhci_ctrl_setup(
 }
 
 fn xhci_init_controller(st: &mut HybridState) {
-    if !st.xhci_bound || st.xhci_initialized || st.xhci_mmio == 0 {
+    if !st.xhci_bound || st.xhci_initialized || st.xhci_quarantined || st.xhci_mmio == 0 {
         return;
     }
     let Some(cap_ver) = mmio_r32(st.xhci_mmio, st.xhci_mmio_size, 0x00) else {
+        st.xhci_quarantined = true;
         return;
     };
     let cap_len = (cap_ver & 0xFF) as u64;
@@ -851,32 +939,46 @@ fn xhci_init_controller(st: &mut HybridState) {
     xhci_handoff_bios(st);
 
     let op = cap_len;
-    let mut spin = 0u32;
-    while spin < 10_000 {
+    let mut dl = PollDeadline::start_ms(50, 10_000);
+    let mut ready = false;
+    loop {
         if (mmio_r32(st.xhci_mmio, st.xhci_mmio_size, op + XHCI_OP_USBSTS).unwrap_or(XHCI_STS_CNR) & XHCI_STS_CNR) == 0 {
+            ready = true;
             break;
         }
-        spin += 1;
+        if !dl.step() {
+            break;
+        }
+    }
+    if !ready {
+        st.xhci_quarantined = true;
+        return;
     }
     if let Some(cmd) = mmio_r32(st.xhci_mmio, st.xhci_mmio_size, op + XHCI_OP_USBCMD) {
         let _ = mmio_w32(st.xhci_mmio, st.xhci_mmio_size, op + XHCI_OP_USBCMD, cmd & !XHCI_CMD_RS);
     }
-    spin = 0;
-    while spin < 10_000 {
+    let mut dl_halt = PollDeadline::start_ms(50, 10_000);
+    loop {
         if (mmio_r32(st.xhci_mmio, st.xhci_mmio_size, op + XHCI_OP_USBSTS).unwrap_or(0) & XHCI_STS_HCH) != 0 {
             break;
         }
-        spin += 1;
+        if !dl_halt.step() {
+            st.xhci_quarantined = true;
+            return;
+        }
     }
     let _ = mmio_w32(st.xhci_mmio, st.xhci_mmio_size, op + XHCI_OP_USBCMD, XHCI_CMD_HCRST);
-    spin = 0;
-    while spin < 10_000 {
+    let mut dl_rst = PollDeadline::start_ms(50, 10_000);
+    loop {
         let c = mmio_r32(st.xhci_mmio, st.xhci_mmio_size, op + XHCI_OP_USBCMD).unwrap_or(XHCI_CMD_HCRST);
         let s = mmio_r32(st.xhci_mmio, st.xhci_mmio_size, op + XHCI_OP_USBSTS).unwrap_or(XHCI_STS_CNR);
         if (c & XHCI_CMD_HCRST) == 0 && (s & XHCI_STS_CNR) == 0 {
             break;
         }
-        spin += 1;
+        if !dl_rst.step() {
+            st.xhci_quarantined = true;
+            return;
+        }
     }
 
     // 4. Allocate verified physical DMA buffer from KSVC (fallback to aligned static DMA).
@@ -946,13 +1048,13 @@ fn xhci_enumerate_port(st: &mut HybridState, port_idx: u32) {
     }
     if (ps & XHCI_PORTSC_PED) == 0 {
         let _ = mmio_w32(st.xhci_mmio, st.xhci_mmio_size, portsc_off, (ps & !0x00FE_0000) | XHCI_PORTSC_PR);
-        let mut spin = 0u32;
-        while spin < 20_000 {
-            if (mmio_r32(st.xhci_mmio, st.xhci_mmio_size, portsc_off).unwrap_or(0) & XHCI_PORTSC_PR) == 0 {
+        let mut dl_pr = PollDeadline::start_ms(50, 20_000);
+        loop {
+            if (mmio_r32(st.xhci_mmio, st.xhci_mmio_size, portsc_off).unwrap_or(0) & XHCI_PORTSC_PR) == 0
+                || !dl_pr.step()
+            {
                 break;
             }
-            core::hint::spin_loop();
-            spin += 1;
         }
     }
     let ps_now = mmio_r32(st.xhci_mmio, st.xhci_mmio_size, portsc_off).unwrap_or(ps);
@@ -1120,11 +1222,14 @@ fn hid_usage_to_canon(usage: u8, mods: u8) -> (u8, u16) {
 }
 
 fn poll_xhci(st: &mut HybridState, ring: &SpscRing<IpcMessage, 64>, report_buf: Option<&[u8]>, gen: u32) -> u32 {
-    if !st.xhci_bound || st.xhci_mmio == 0 {
+    if !st.xhci_bound || st.xhci_quarantined || st.xhci_mmio == 0 {
         return 0;
     }
     if !st.xhci_initialized {
         xhci_init_controller(st);
+        if !st.xhci_initialized {
+            return 0;
+        }
     }
     let tok = make_cap_token(st.xhci_cap_token, st.xhci_slot_id, 0x0C, st.xhci_mmio, st.xhci_mmio_size, 0);
     let mut pushed = 0u32;
@@ -1288,28 +1393,30 @@ unsafe fn io_outb(port: u16, val: u8) {
 
 #[cfg(target_arch = "x86_64")]
 fn ps2_wait_write(cmd_port: u16) -> bool {
-    let mut i = 0u32;
-    while i < 10_000 {
+    let mut dl = PollDeadline::start_ms(10, 10_000);
+    loop {
         // SAFETY: Validated i8042 command/status port.
         if (unsafe { io_inb(cmd_port) } & 0x02) == 0 {
             return true;
         }
-        i += 1;
+        if !dl.step() {
+            return false;
+        }
     }
-    false
 }
 
 #[cfg(target_arch = "x86_64")]
 fn ps2_wait_read(cmd_port: u16) -> bool {
-    let mut i = 0u32;
-    while i < 10_000 {
+    let mut dl = PollDeadline::start_ms(10, 10_000);
+    loop {
         // SAFETY: Validated i8042 command/status port.
         if (unsafe { io_inb(cmd_port) } & 0x01) != 0 {
             return true;
         }
-        i += 1;
+        if !dl.step() {
+            return false;
+        }
     }
-    false
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1481,11 +1588,15 @@ fn ps2_set1_decode(sc: u8, extended: bool, mods: u8) -> (u8, u16) {
 
 #[cfg(target_arch = "x86_64")]
 fn poll_ps2(st: &mut HybridState, ring: &SpscRing<IpcMessage, 64>, gen: u32) -> u32 {
-    if !st.ps2_bound || st.ps2_cmd_port == 0 || st.ps2_data_port == 0 {
+    if !st.ps2_bound || st.ps2_quarantined || st.ps2_cmd_port == 0 || st.ps2_data_port == 0 {
         return 0;
     }
     if !st.ps2_initialized {
         ps2_init_controller(st);
+        if !st.ps2_initialized {
+            st.ps2_quarantined = true;
+            return 0;
+        }
     }
     let tok = make_cap_token(st.ps2_cap_token, st.ps2_slot_id, 0x09, 0, 0, 1);
     let mut pushed = 0u32;
@@ -1573,23 +1684,23 @@ fn poll_ps2(_st: &mut HybridState, _ring: &SpscRing<IpcMessage, 64>, _gen: u32) 
 // ---------------------------------------------------------------------------
 
 fn dw_i2c_wait_tx(base: u64, limit: u64) -> bool {
-    let mut i = 0u32;
-    while i < 4096 {
+    let mut dl = PollDeadline::start_ms(10, 4096);
+    loop {
         if (mmio_r32(base, limit, DW_IC_STATUS).unwrap_or(0) & DW_STATUS_TFNF) != 0 {
             return true;
         }
-        i += 1;
+        if !dl.step() {
+            return false;
+        }
     }
-    false
 }
 
 fn dw_i2c_wait_idle(base: u64, limit: u64) {
-    let mut i = 0u32;
-    while i < 4096 {
-        if (mmio_r32(base, limit, DW_IC_STATUS).unwrap_or(0) & DW_STATUS_TFE) != 0 {
+    let mut dl = PollDeadline::start_ms(10, 4096);
+    loop {
+        if (mmio_r32(base, limit, DW_IC_STATUS).unwrap_or(0) & DW_STATUS_TFE) != 0 || !dl.step() {
             break;
         }
-        i += 1;
     }
 }
 
@@ -1609,13 +1720,15 @@ fn dw_i2c_read_reg(base: u64, lim: u64, reg: u16, out: &mut [u8]) -> usize {
     }
     dw_i2c_wait_idle(base, lim);
     let mut got = 0usize;
-    let mut wait = 0u32;
-    while got < out.len() && wait < 8192 {
+    let mut dl_rx = PollDeadline::start_ms(20, 8192);
+    while got < out.len() {
         if (mmio_r32(base, lim, DW_IC_STATUS).unwrap_or(0) & DW_STATUS_RFNE) != 0 {
             out[got] = (mmio_r32(base, lim, DW_IC_DATA_CMD).unwrap_or(0) & 0xFF) as u8;
             got += 1;
         }
-        wait += 1;
+        if !dl_rx.step() {
+            break;
+        }
     }
     got
 }
@@ -1702,11 +1815,15 @@ fn dw_i2c_init_touchpad(st: &mut HybridState) {
 }
 
 fn poll_i2c_touchpad(st: &mut HybridState, ring: &SpscRing<IpcMessage, 64>, gen: u32) -> u32 {
-    if !st.i2c_bound || st.i2c_mmio == 0 || st.i2c_slave_addr == 0 {
+    if !st.i2c_bound || st.i2c_quarantined || st.i2c_mmio == 0 || st.i2c_slave_addr == 0 {
         return 0;
     }
     if !st.i2c_initialized {
         dw_i2c_init_touchpad(st);
+        if !st.i2c_initialized {
+            st.i2c_quarantined = true;
+            return 0;
+        }
     }
     let base = st.i2c_mmio;
     let lim = st.i2c_mmio_size;
@@ -1835,6 +1952,7 @@ pub extern "C" fn adm_device_detach(driver_id: u32) -> i32 {
     if st.xhci_bound && st.xhci_slot_id == driver_id {
         st.xhci_bound = false;
         st.xhci_initialized = false;
+        st.xhci_quarantined = false;
         st.xhci_kbd_prev = 0;
         st.xhci_mouse_btns = 0;
         return AbiStatus::Ok as i32;
@@ -1842,12 +1960,14 @@ pub extern "C" fn adm_device_detach(driver_id: u32) -> i32 {
     if st.ps2_bound && st.ps2_slot_id == driver_id {
         st.ps2_bound = false;
         st.ps2_initialized = false;
+        st.ps2_quarantined = false;
         st.ps2_mods = 0;
         return AbiStatus::Ok as i32;
     }
     if st.i2c_bound && st.i2c_slot_id == driver_id {
         st.i2c_bound = false;
         st.i2c_initialized = false;
+        st.i2c_quarantined = false;
         return AbiStatus::Ok as i32;
     }
     AbiStatus::NotFound as i32

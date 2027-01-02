@@ -431,6 +431,70 @@ pub fn emit_riscv64(
     Some(cb.len)
 }
 
+/// Universal architecture-neutral code-synthesis cache coherency barrier.
+/// Ensures freshly emitted machine code (`AKNC9`) or relocated executable slices
+/// are cleaned from data caches, invalidated in instruction caches, and ordered
+/// across the CPU pipeline before control transfers to `base`.
+#[inline]
+pub fn sync_code_cache(base: *const u8, len: usize) {
+    if base.is_null() || len == 0 {
+        return;
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: Serialize freshly emitted machine-code stores and instruction fetch pipeline;
+    // `rbx` is preserved across `cpuid` for PIC (`-C relocation-model=pic`) compliance.
+    unsafe {
+        let _ = (base, len);
+        core::arch::asm!(
+            "mfence",
+            "push rbx",
+            "xor eax, eax",
+            "cpuid",
+            "pop rbx",
+            "lfence",
+            out("eax") _,
+            out("ecx") _,
+            out("edx") _,
+            options(preserves_flags),
+        );
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: Clean D-cache lines to PoU using CTR_EL0.DminLine, then invalidate I-cache lines
+    // to PoU using CTR_EL0.IminLine with inner-shareable data/instruction barriers.
+    unsafe {
+        let ctr: u64;
+        core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags));
+        let dmin_shift = ((ctr >> 16) & 0xF) as u32;
+        let imin_shift = (ctr & 0xF) as u32;
+        let dline = (4usize << dmin_shift).max(16);
+        let iline = (4usize << imin_shift).max(16);
+        let end = (base as usize).saturating_add(len);
+
+        let mut daddr = (base as usize) & !(dline - 1);
+        while daddr < end {
+            core::arch::asm!("dc cvau, {}", in(reg) daddr, options(nostack, preserves_flags));
+            daddr = daddr.saturating_add(dline);
+        }
+        core::arch::asm!("dsb ish", options(nostack, preserves_flags));
+
+        let mut iaddr = (base as usize) & !(iline - 1);
+        while iaddr < end {
+            core::arch::asm!("ic ivau, {}", in(reg) iaddr, options(nostack, preserves_flags));
+            iaddr = iaddr.saturating_add(iline);
+        }
+        core::arch::asm!("dsb ish", "isb", options(nostack, preserves_flags));
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    // SAFETY: Order data stores before synchronizing instruction fetch stream for emitted RV64I bytes.
+    unsafe {
+        let _ = (base, len);
+        core::arch::asm!("fence rw, rw", "fence.i", options(nostack, preserves_flags));
+    }
+}
+
 /// Dispatches the active host architecture emitter and synchronizes instruction caches.
 pub fn synthesize_from_ir(
     isa: IsaKind,
@@ -447,38 +511,6 @@ pub fn synthesize_from_ir(
         IsaKind::Unknown => return None,
     };
 
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: Serialize freshly emitted machine-code stores before transferring control.
-    unsafe {
-        core::arch::asm!("mfence", options(nostack, preserves_flags));
-    }
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: Ensure freshly emitted instructions are cleaned to PoU and visible to I-cache.
-    unsafe {
-        let ctr: u64;
-        core::arch::asm!("mrs {}, ctr_el0", out(reg) ctr, options(nomem, nostack, preserves_flags));
-        let dmin_shift = ((ctr >> 16) & 0xF) as u32;
-        let line_size = (4usize << dmin_shift).max(16);
-        let start = (out_ptr as usize) & !(line_size - 1);
-        let end = (out_ptr as usize).saturating_add(written);
-        let mut addr = start;
-        while addr < end {
-            core::arch::asm!("dc cvau, {}", in(reg) addr, options(nostack, preserves_flags));
-            addr = addr.saturating_add(line_size);
-        }
-        core::arch::asm!(
-            "dsb ish",
-            "ic iallu",
-            "dsb ish",
-            "isb",
-            options(nostack, preserves_flags),
-        );
-    }
-    #[cfg(target_arch = "riscv64")]
-    // SAFETY: Order data stores before synchronizing instruction fetch stream for emitted RV64I bytes.
-    unsafe {
-        core::arch::asm!("fence rw, rw", "fence.i", options(nostack, preserves_flags));
-    }
-
+    sync_code_cache(out_ptr as *const u8, written);
     Some(written)
 }

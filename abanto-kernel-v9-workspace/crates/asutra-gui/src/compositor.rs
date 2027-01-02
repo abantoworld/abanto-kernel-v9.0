@@ -1136,12 +1136,19 @@ fn handle_pointer_down(st: &mut CompositorState, px: i32, py: i32) {
     }
 }
 
-/// Drains HID pointer, keyboard, hotplug, and heartbeat events from Ring-0 `SpscRing`.
+/// Drains HID pointer, keyboard, hotplug, and heartbeat events from Ring-0 `SpscRing`
+/// with a strict per-frame budget so a noisy peripheral never starves desktop rendering.
 pub fn process_hid_ring(ring: &SpscRing<IpcMessage, 64>) -> bool {
+    const MAX_EVENTS_PER_FRAME: usize = 64;
     // SAFETY: Single compositor owner.
     let st = unsafe { &mut *COMP.0.get() };
     let mut dirty = false;
-    while let Some(msg) = ring.pop() {
+    let mut processed = 0usize;
+    while processed < MAX_EVENTS_PER_FRAME {
+        let Some(msg) = ring.pop() else {
+            break;
+        };
+        processed += 1;
         st.hid_count = st.hid_count.saturating_add(1);
         if msg.opcode == HID_OP_MOUSE || msg.opcode == HID_OP_TOUCHPAD {
             let max_x = st.width.saturating_sub(14) as i32;

@@ -94,6 +94,7 @@ struct AudioCtrlState {
     rirb_rp: u16,
     out_sd_base: u64,
     periods_submitted: u64,
+    quarantined: u8,
 }
 
 impl AudioCtrlState {
@@ -116,7 +117,86 @@ impl AudioCtrlState {
             rirb_rp: 0,
             out_sd_base: 0x80,
             periods_submitted: 0,
+            quarantined: 0,
         }
+    }
+}
+
+struct PollDeadline {
+    start_ticks: u64,
+    budget_ticks: u64,
+    spins: u32,
+    max_spins: u32,
+}
+
+impl PollDeadline {
+    #[inline]
+    fn start_ms(ms: u64, max_spins: u32) -> Self {
+        let now = hw_timer_now();
+        #[cfg(target_arch = "aarch64")]
+        let budget = {
+            let freq: u64;
+            unsafe {
+                core::arch::asm!("mrs {}, cntfrq_el0", out(reg) freq, options(nomem, nostack, preserves_flags));
+            }
+            if freq != 0 { (freq / 1000).max(1).saturating_mul(ms) } else { 0 }
+        };
+        #[cfg(target_arch = "x86_64")]
+        let budget = ms.saturating_mul(3_000_000);
+        #[cfg(target_arch = "riscv64")]
+        let budget = ms.saturating_mul(50_000);
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")))]
+        let budget = 0;
+        Self { start_ticks: now, budget_ticks: budget, spins: 0, max_spins }
+    }
+
+    #[inline]
+    fn step(&mut self) -> bool {
+        self.spins = self.spins.saturating_add(1);
+        if self.spins >= self.max_spins {
+            return false;
+        }
+        if self.budget_ticks != 0 && (self.spins & 0x3F) == 0 {
+            let now = hw_timer_now();
+            if now != self.start_ticks && now.wrapping_sub(self.start_ticks) >= self.budget_ticks {
+                return false;
+            }
+        }
+        core::hint::spin_loop();
+        true
+    }
+}
+
+#[inline]
+fn hw_timer_now() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let lo: u32;
+        let hi: u32;
+        unsafe {
+            core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack, preserves_flags));
+        }
+        ((hi as u64) << 32) | (lo as u64)
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let v: u64;
+        unsafe {
+            core::arch::asm!("mrs {}, cntvct_el0", out(reg) v, options(nomem, nostack, preserves_flags));
+        }
+        v
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        let v: u64;
+        unsafe {
+            core::arch::asm!("csrr {}, time", out(reg) v, options(nomem, nostack, preserves_flags));
+        }
+        v
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")))]
+    {
+        0
     }
 }
 
@@ -132,7 +212,7 @@ fn hda_encode_fmt(sample_rate: u32, channels: u8, bits: u8) -> u16 {
 }
 
 fn hda_send_verb(st: &mut AudioCtrlState, codec: u8, nid: u8, verb: u32, payload: u32) -> Option<u32> {
-    if st.corb_rirb_virt.is_null() || !st.mmio.is_valid() {
+    if st.quarantined != 0 || st.corb_rirb_virt.is_null() || !st.mmio.is_valid() {
         return None;
     }
     let cmd: u32 = ((codec as u32 & 0x0F) << 28)
@@ -149,8 +229,8 @@ fn hda_send_verb(st: &mut AudioCtrlState, codec: u8, nid: u8, verb: u32, payload
     let _ = st.mmio.write_u16(HDA_CORBWP, wp);
     st.corb_wp = wp;
 
-    let mut spins = 0u32;
-    while spins < 50_000 {
+    let mut dl = PollDeadline::start_ms(50, 50_000);
+    loop {
         let rirb_wp = st.mmio.read_u16(HDA_RIRBWP).unwrap_or(st.rirb_rp);
         if rirb_wp != st.rirb_rp {
             let rp = (st.rirb_rp + 1) & 0xFF;
@@ -159,10 +239,11 @@ fn hda_send_verb(st: &mut AudioCtrlState, codec: u8, nid: u8, verb: u32, payload
             st.rirb_rp = rp;
             return Some(resp as u32);
         }
-        core::hint::spin_loop();
-        spins += 1;
+        if !dl.step() {
+            st.quarantined = 1;
+            return None;
+        }
     }
-    None
 }
 
 fn init_hda_controller(st: &mut AudioCtrlState) -> bool {
@@ -176,29 +257,28 @@ fn init_hda_controller(st: &mut AudioCtrlState) -> bool {
     let iss = ((gcap >> 8) & 0x0F) as u64;
     st.out_sd_base = 0x80 + iss * 0x20;
 
-    // De-assert GCTL.CRST (exit reset) and wait until controller reports CRST=1.
+    // De-assert GCTL.CRST (exit reset) and wait up to 50ms until controller reports CRST=1.
     let gctl = st.mmio.read_u32(HDA_GCTL).unwrap_or(0);
     let _ = st.mmio.write_u32(HDA_GCTL, gctl | 1);
-    let mut spins = 0u32;
+    let mut dl = PollDeadline::start_ms(50, 50_000);
     let mut ready = false;
-    while spins < 100_000 {
+    loop {
         if (st.mmio.read_u32(HDA_GCTL).unwrap_or(0) & 1) != 0 {
             ready = true;
             break;
         }
-        core::hint::spin_loop();
-        spins += 1;
+        if !dl.step() {
+            break;
+        }
     }
     if !ready {
+        st.quarantined = 1;
         return false;
     }
 
-    // Small settle delay for codec enumeration (`STATESTS`).
-    let mut d = 0u32;
-    while d < 20_000 {
-        core::hint::spin_loop();
-        d += 1;
-    }
+    // Small bounded settle delay for codec enumeration (`STATESTS`).
+    let mut settle = PollDeadline::start_ms(2, 10_000);
+    while settle.step() {}
     let statests = st.mmio.read_u16(HDA_STATESTS).unwrap_or(0);
     let mut codec = 0u8;
     while codec < 15 {
