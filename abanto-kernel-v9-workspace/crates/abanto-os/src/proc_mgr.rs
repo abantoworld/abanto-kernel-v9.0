@@ -5,7 +5,7 @@ use abanto_abi::{
     driver_base::DriverSlotTable, AbiStatus, AppAbiEntryFn, AppAbiOp, AppAbiRequest,
     CapabilityToken, DevIoctlRequest, DeviceEvent, DriverAbiEntryFn, DriverAbiOp, DriverAbiRequest,
     DriverHandle, HotPlugEvent, IpcMessage, OsAppEndpointDesc, OsHotPlugBridge, PowerAction,
-    PowerState, SavedHardwareProfile, SpscRing, ABANTO_ABI_VERSION, ABI_OP_POWER_STATE,
+    PowerState, ABANTO_ABI_VERSION, ABI_OP_POWER_STATE,
     DEV_IOCTL_POWER, DEV_IOCTL_POWER_PREPARE, GUI_IPC_OP_POWER_EVENT, INVALID_DRIVER_ID,
     MAX_DRIVER_SLOTS,
 };

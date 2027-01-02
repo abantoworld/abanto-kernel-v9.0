@@ -287,7 +287,7 @@ impl ShellParadigm {
     }
 
     #[inline]
-    pub fn bottom_inset(self) -> i32 {
+    pub const fn bottom_inset(self) -> i32 {
         match self {
             ShellParadigm::MacOsDock => DOCK_H,
             ShellParadigm::Windows11Bar => WIN11_TASKBAR_H,
